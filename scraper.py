@@ -1317,7 +1317,7 @@ def get_filtered_forum_posts(
             if item["is_pinned"] and filter_spec.kind != "latest_n":
                 if filter_spec.matches(item["dt_ist"], title=item.get("title")):
                     matched.append(item)
-                    if len(matched) >= filter_spec.limit:
+                    if filter_spec.limit > 0 and len(matched) >= filter_spec.limit:
                         truncated = True
                         hit_stop = True
                         break
@@ -1334,7 +1334,7 @@ def get_filtered_forum_posts(
 
             if filter_spec.matches(item["dt_ist"], title=item.get("title")):
                 matched.append(item)
-                if len(matched) >= filter_spec.limit:
+                if filter_spec.limit > 0 and len(matched) >= filter_spec.limit:
                     truncated = filter_spec.kind != "latest_n"
                     hit_stop = True
                     break

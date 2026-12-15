@@ -138,6 +138,26 @@ def mark_post_sent(post_url: str, timestamp: str = None) -> None:
         _save_json(SENT_POSTS_FILE, sent)
 
 
+def get_sent_stats() -> tuple[int, int]:
+    """Return (sent_today_ist_count, total_tracked_count) from sent_posts.json."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    today_d = datetime.now(ist).date()
+    with _lock:
+        sent = _load_json(SENT_POSTS_FILE, {})
+        total = len(sent)
+        today_count = 0
+        for ts in sent.values():
+            try:
+                dt = datetime.fromisoformat(str(ts))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt.astimezone(ist).date() == today_d:
+                    today_count += 1
+            except (ValueError, TypeError):
+                continue
+        return today_count, total
+
+
 def _cleanup_old_entries(sent: dict, days: int = 30) -> None:
     """30 din se zyada purani entries hata dein (file size badhne se bachne ke liye)."""
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
@@ -243,26 +263,88 @@ def set_user_priority(user_id: int | str, priority: list) -> None:
 # BOT STATE (Polling persistence)
 # ===============================================================
 
+def _default_polling_state() -> dict:
+    return {
+        "enabled": False,
+        "chat_id": "",
+        "last_poll_at": "",
+        "last_success_at": "",
+        "last_new_count": 0,
+        "last_duration_s": 0.0,
+        "last_status": "",
+        "last_error": "",
+        "total_sent": 0,
+    }
+
+
+def _normalize_polling_dict(polling) -> dict:
+    base = _default_polling_state()
+    if not isinstance(polling, dict):
+        return base
+    base["enabled"] = bool(polling.get("enabled", False))
+    base["chat_id"] = str(polling.get("chat_id", "") or "")
+    base["last_poll_at"] = str(polling.get("last_poll_at", "") or "")
+    base["last_success_at"] = str(polling.get("last_success_at", "") or "")
+    try:
+        base["last_new_count"] = int(polling.get("last_new_count", 0) or 0)
+    except (ValueError, TypeError):
+        base["last_new_count"] = 0
+    try:
+        base["last_duration_s"] = float(polling.get("last_duration_s", 0.0) or 0.0)
+    except (ValueError, TypeError):
+        base["last_duration_s"] = 0.0
+    base["last_status"] = str(polling.get("last_status", "") or "")
+    base["last_error"] = str(polling.get("last_error", "") or "")
+    try:
+        base["total_sent"] = int(polling.get("total_sent", 0) or 0)
+    except (ValueError, TypeError):
+        base["total_sent"] = 0
+    return base
+
+
 def get_polling_state() -> dict:
-    """Saved polling state return karein: {'enabled': bool, 'chat_id': str}."""
+    """Saved polling state + telemetry return karein."""
     with _lock:
         state = _load_json(BOT_STATE_FILE, {})
-        polling = state.get("polling")
-        if not isinstance(polling, dict):
-            return {"enabled": False, "chat_id": ""}
-        return {
-            "enabled": bool(polling.get("enabled", False)),
-            "chat_id": str(polling.get("chat_id", "") or ""),
-        }
+        return _normalize_polling_dict(state.get("polling"))
 
 
 def set_polling_state(enabled: bool, chat_id: int | str | None = None) -> None:
-    """Polling ON/OFF state aur target chat_id save karein."""
+    """Polling ON/OFF state aur target chat_id save karein (existing telemetry preserve karke)."""
     with _lock:
         state = _load_json(BOT_STATE_FILE, {})
-        current = state.get("polling") if isinstance(state.get("polling"), dict) else {}
-        state["polling"] = {
-            "enabled": bool(enabled),
-            "chat_id": str(chat_id) if chat_id is not None else str(current.get("chat_id", "") or ""),
-        }
+        polling = _normalize_polling_dict(state.get("polling"))
+        polling["enabled"] = bool(enabled)
+        if chat_id is not None:
+            polling["chat_id"] = str(chat_id)
+        state["polling"] = polling
         _save_json(BOT_STATE_FILE, state)
+
+
+def record_poll_result(
+    *,
+    status: str,
+    poll_started_iso: str,
+    new_count: int = 0,
+    duration_s: float = 0.0,
+    error: str = "",
+) -> dict:
+    """Poll run ka result aur checkpoint save karein ('ok' ya 'error')."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_iso = datetime.now(ist).isoformat()
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        polling = _normalize_polling_dict(state.get("polling"))
+        polling["last_status"] = status
+        polling["last_duration_s"] = round(max(0.0, float(duration_s)), 2)
+        if status == "ok":
+            polling["last_poll_at"] = poll_started_iso
+            polling["last_success_at"] = now_iso
+            polling["last_new_count"] = int(new_count)
+            polling["last_error"] = ""
+            polling["total_sent"] = int(polling["total_sent"]) + max(0, int(new_count))
+        else:
+            polling["last_error"] = str(error or "")[:250]
+        state["polling"] = polling
+        _save_json(BOT_STATE_FILE, state)
+        return dict(polling)

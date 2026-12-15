@@ -4,6 +4,7 @@
 # /priority, /polling command shortcuts.
 # ---------------------------------------------------------------
 
+from datetime import timezone
 import html
 import logging
 
@@ -21,11 +22,13 @@ from keyboards import (
 from polling import poll_new_posts, resolve_polling_chat_id
 from storage import (
     get_polling_state,
+    get_sent_stats,
     get_user_settings,
     set_polling_state,
     set_user_mode,
     set_user_priority,
 )
+from time_filters import IST, now_ist, parse_iso_to_ist
 
 logger = logging.getLogger(__name__)
 
@@ -149,26 +152,85 @@ async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
+def _fmt_duration_short(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    if secs < 60:
+        return f"{secs}s"
+    mins, s = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m"
+    hrs, m = divmod(mins, 60)
+    if hrs < 24:
+        return f"{hrs}h {m}m" if m else f"{hrs}h"
+    days, h = divmod(hrs, 24)
+    return f"{days}d {h}h" if h else f"{days}d"
+
+
+def _fmt_dt_short(dt_ist) -> str:
+    return dt_ist.strftime("%d %b, %I:%M %p").replace(", 0", ", ") + " IST"
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
     if not message or not user:
         return
 
-    settings = get_user_settings(user.id)
-    mode = settings["mode"]
-    priority = " > ".join(settings["priority"])
+    state = get_polling_state()
     jq_ok, poll_on, target = _polling_snapshot(context)
     polling_status = "UNAVAILABLE" if not jq_ok else ("ON" if poll_on else "OFF")
+    now = now_ist()
 
     lines = [
-        "⚙️ <b>Status</b>",
-        f"• Mode: <code>{html.escape(mode)}</code>",
-        f"• Priority: <code>{html.escape(priority)}</code>",
-        f"• Polling: <code>{polling_status}</code>",
+        "📡 <b>ButcherScraper Status</b>",
+        f"• Polling: <code>{polling_status}</code> (Every {POLL_INTERVAL_SECONDS // 60}m)",
     ]
     if is_admin(user.id):
         lines.append(f"• Target: <code>{html.escape(str(target or 'Not set'))}</code>")
+
+    last_success_dt = parse_iso_to_ist(state.get("last_success_at"))
+    checkpoint_dt = parse_iso_to_ist(state.get("last_poll_at"))
+
+    if last_success_dt is not None:
+        ago = _fmt_duration_short((now - last_success_dt).total_seconds())
+        lines.append(f"• Last Run: <code>{_fmt_dt_short(last_success_dt)}</code> ({ago} ago)")
+    elif state.get("last_status") == "error":
+        lines.append("• Last Run: <code>Failed before first success</code>")
+    else:
+        lines.append("• Last Run: <code>Not run yet</code>")
+
+    last_status = state.get("last_status")
+    dur = state.get("last_duration_s", 0.0)
+    if last_status == "ok":
+        cnt = state.get("last_new_count", 0)
+        lines.append(f"• Result: <code>✅ {cnt} new sent • {dur:.1f}s</code>")
+    elif last_status == "error":
+        err = state.get("last_error") or "Unknown error"
+        lines.append(f"• Result: <code>❌ Error • {dur:.1f}s</code>")
+        lines.append(f"• Error: <code>{html.escape(err[:180])}</code>")
+
+    if checkpoint_dt is not None:
+        lines.append(f"• Resume From: <code>{_fmt_dt_short(checkpoint_dt)}</code>")
+
+    if not jq_ok:
+        lines.append("• Next Check: <code>Unavailable</code>")
+    elif poll_on:
+        jobs = context.application.job_queue.get_jobs_by_name("polling")
+        next_t = getattr(jobs[0], "next_t", None) if jobs else None
+        if next_t is not None:
+            if next_t.tzinfo is None:
+                next_t = next_t.replace(tzinfo=timezone.utc)
+            next_ist = next_t.astimezone(IST)
+            rem = (next_ist - now).total_seconds()
+            rem_str = f"in {_fmt_duration_short(rem)}" if rem > 0 else "due now"
+            lines.append(f"• Next Check: <code>{_fmt_dt_short(next_ist)}</code> ({rem_str})")
+        else:
+            lines.append("• Next Check: <code>Scheduled</code>")
+    else:
+        lines.append("• Next Check: <code>Paused (Polling OFF)</code>")
+
+    today_sent, total_tracked = get_sent_stats()
+    lines.append(f"• Tracked: <code>{today_sent} today • {total_tracked} total</code>")
 
     await message.reply_text(
         "<blockquote>" + "\n".join(lines) + "</blockquote>",

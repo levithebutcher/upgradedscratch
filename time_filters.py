@@ -255,6 +255,23 @@ def make_search_filter(query: str) -> FilterSpec | None:
     )
 
 
+def make_catchup_filter(start_dt: datetime, end_dt: datetime) -> FilterSpec:
+    """Polling resume window (bina fixed post count cap ke, max_pages scan guard ke saath)."""
+    if end_dt < start_dt:
+        start_dt, end_dt = end_dt, start_dt
+    return FilterSpec(
+        kind="catchup",
+        label=(
+            f"{start_dt.strftime('%d %b %I:%M %p').lstrip('0')} – "
+            f"{end_dt.strftime('%I:%M %p').lstrip('0')} IST"
+        ),
+        limit=0,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        max_pages=MAX_RANGE_PAGES,
+    )
+
+
 def make_date_range_filter(start_date: date, end_date: date) -> FilterSpec:
     if end_date < start_date:
         start_date, end_date = end_date, start_date

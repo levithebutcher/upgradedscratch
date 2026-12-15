@@ -9,7 +9,10 @@
 # ---------------------------------------------------------------
 
 import asyncio
+from datetime import timedelta
+import html
 import logging
+import time
 from io import BytesIO
 from typing import Callable
 
@@ -19,10 +22,12 @@ from telegram.error import RetryAfter, TelegramError
 
 from config import (
     POLL_FORUM_URL,
+    POLL_INTERVAL_SECONDS,
     POLL_MAX_POSTS,
     POLL_TARGET_CHAT_ID,
 )
 from scraper import (
+    get_filtered_forum_posts,
     get_post_links_from_forum,
     get_post_details,
     download_image_bytes,
@@ -32,7 +37,9 @@ from storage import (
     mark_post_sent,
     get_user_settings,
     get_polling_state,
+    record_poll_result,
 )
+from time_filters import make_catchup_filter, now_ist, parse_iso_to_ist
 from formatter import (
     format_post,
     format_short_caption,
@@ -47,15 +54,17 @@ logger = logging.getLogger(__name__)
 # SHARED POST DELIVERY HELPER (bot.py + polling.py dono use karte hain)
 # ===============================================================
 
-async def _call_with_retry_after(coro_factory):
-    """Telegram RetryAfter (flood limit) aane par wait karke ek baar retry karein."""
-    try:
-        return await coro_factory()
-    except RetryAfter as e:
-        wait_s = int(getattr(e, "retry_after", 3)) + 1
-        logger.warning(f"Telegram FloodWait: sleeping {wait_s}s")
-        await asyncio.sleep(wait_s)
-        return await coro_factory()
+async def _call_with_retry_after(coro_factory, max_retries: int = 3):
+    """Telegram RetryAfter (flood limit) aane par wait karke retry karein."""
+    for attempt in range(max_retries + 1):
+        try:
+            return await coro_factory()
+        except RetryAfter as e:
+            if attempt >= max_retries:
+                raise
+            wait_s = int(getattr(e, "retry_after", 3)) + 1
+            logger.warning(f"Telegram FloodWait: sleeping {wait_s}s (retry {attempt + 1}/{max_retries})")
+            await asyncio.sleep(wait_s)
 
 
 async def _send_photo_bytes(
@@ -196,6 +205,147 @@ def resolve_polling_chat_id() -> int | str | None:
         return raw
 
 
+_poll_running = False
+_POLL_PREFETCH_CONCURRENCY = 4
+
+
+def _adaptive_post_delay(total_posts: int) -> float:
+    """Batch size ke hisaab se Telegram FloodWait-safe gap (seconds) choose karein."""
+    if total_posts <= 5:
+        return 0.5
+    if total_posts <= 20:
+        return 1.5
+    return 2.8
+
+
+async def _prefetch_poll_item(
+    sem: asyncio.Semaphore,
+    post: dict,
+    *,
+    priority: list | None,
+) -> dict:
+    """Poll post ke details + thumbnail bounded concurrency se fetch karein."""
+    post_url = post["url"]
+    async with sem:
+        try:
+            details = await asyncio.to_thread(
+                get_post_details,
+                post_url,
+                priority=priority,
+                dt_ist=post.get("dt_ist"),
+            )
+            image_bytes = await prefetch_post_thumbnail(details)
+            return {
+                "url": post_url,
+                "title": post.get("title", "Untitled"),
+                "details": details,
+                "image_bytes": image_bytes,
+                "error": None,
+            }
+        except Exception as e:
+            return {
+                "url": post_url,
+                "title": post.get("title", "Untitled"),
+                "details": None,
+                "image_bytes": None,
+                "error": e,
+            }
+
+
+async def _deliver_poll_batch(
+    bot: Bot,
+    target_chat_id: int | str,
+    posts: list[dict],
+) -> tuple[int, int]:
+    """New/catch-up posts ko fast prefetch aur adaptive delay ke saath bhejein."""
+    settings = get_user_settings(target_chat_id)
+    mode = settings.get("mode", "poster")
+    priority = settings.get("priority")
+
+    sem = asyncio.Semaphore(_POLL_PREFETCH_CONCURRENCY)
+    tasks = [
+        asyncio.create_task(_prefetch_poll_item(sem, post, priority=priority))
+        for post in posts
+    ]
+
+    sent_count = 0
+    failed_count = 0
+    delay_s = _adaptive_post_delay(len(posts))
+
+    try:
+        for i, task in enumerate(tasks):
+            bundle = await task
+            post_url = bundle["url"]
+            title = bundle["title"]
+            err = bundle["error"]
+
+            if err is not None:
+                failed_count += 1
+                status = getattr(err, "status_code", 0)
+                logger.error(f"Polling: scrape failed for {post_url}: {err}")
+                if isinstance(err, RuntimeError) and status and 400 <= status < 500 and status not in (403, 429):
+                    mark_post_sent(post_url)
+                continue
+
+            try:
+                await send_formatted_post(
+                    bot,
+                    target_chat_id,
+                    bundle["details"],
+                    mode=mode,
+                    prefetched_image=bundle["image_bytes"],
+                )
+                mark_post_sent(post_url)
+                sent_count += 1
+                logger.info(f"Polling: sent post '{title}' ({post_url})")
+            except TelegramError as e:
+                failed_count += 1
+                logger.error(f"Polling: Telegram send failed for {post_url}: {e}")
+            except Exception as e:
+                failed_count += 1
+                logger.error(f"Polling: unexpected send error for {post_url}: {e}")
+
+            if i < len(tasks) - 1:
+                await asyncio.sleep(delay_s)
+    finally:
+        pending = [t for t in tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    return sent_count, failed_count
+
+
+async def _send_poll_completion_notice(
+    bot: Bot,
+    target_chat_id: int | str,
+    *,
+    sent_count: int,
+    total_found: int,
+    is_catchup: bool,
+    last_poll_dt,
+    run_start,
+) -> None:
+    """New posts deliver hone ke baad minimal quoted summary card bhejein."""
+    header = "✅ <b>Poll Complete • Catch-Up</b>" if is_catchup else "✅ <b>Poll Complete</b>"
+    lines = [header, f"• Sent: <code>{sent_count}/{total_found}</code> new post(s)"]
+    if is_catchup and last_poll_dt is not None:
+        win_start = last_poll_dt.strftime("%d %b %I:%M %p").lstrip("0")
+        win_end = run_start.strftime("%I:%M %p").lstrip("0")
+        lines.append(f"• Window: <code>{win_start} → {win_end} IST</code>")
+    next_dt = now_ist() + timedelta(seconds=POLL_INTERVAL_SECONDS)
+    next_str = next_dt.strftime("%I:%M %p").lstrip("0") + " IST"
+    lines.append(f"• Next check: <code>{next_str}</code>")
+    text = "<blockquote>" + "\n".join(lines) + "</blockquote>"
+    try:
+        await _call_with_retry_after(
+            lambda: bot.send_message(chat_id=target_chat_id, text=text, parse_mode=ParseMode.HTML)
+        )
+    except TelegramError as e:
+        logger.warning(f"Polling completion notice failed: {e}")
+
+
 # ===============================================================
 # MAIN POLLING FUNCTION (JobQueue se call hoga)
 # ===============================================================
@@ -203,77 +353,106 @@ def resolve_polling_chat_id() -> int | str | None:
 async def poll_new_posts(context) -> None:
     """
     JobQueue se har POLL_INTERVAL_SECONDS par call hoga.
-    Naye posts dhoondh kar target chat par bhejega.
+    Agar bot pehle band tha aur last_poll_at saved hai, toh wahan se bina limit ke catch-up karta hai.
     """
+    global _poll_running
     target_chat_id = resolve_polling_chat_id()
     if not target_chat_id:
         logger.debug("Polling skipped: target chat ID not set.")
         return
+    if _poll_running:
+        logger.info("Polling skipped: previous poll cycle still running.")
+        return
+
+    _poll_running = True
+    t0 = time.monotonic()
+    run_start = now_ist()
+    state = get_polling_state()
+    last_poll_dt = parse_iso_to_ist(state.get("last_poll_at"))
+    is_catchup = False
+    bot: Bot = context.bot
 
     logger.info("Polling started: checking for new posts...")
 
     try:
-        posts = await asyncio.to_thread(
-            get_post_links_from_forum, POLL_FORUM_URL, limit=POLL_MAX_POSTS * 2
-        )
-        if not posts:
-            logger.info("Polling: no posts found on forum page.")
-            return
+        if last_poll_dt is not None:
+            gap_s = (run_start - last_poll_dt).total_seconds()
+            is_catchup = gap_s > (POLL_INTERVAL_SECONDS * 1.5)
+            catchup_start = last_poll_dt - timedelta(minutes=2)
+            filter_spec = make_catchup_filter(catchup_start, run_start + timedelta(minutes=1))
+            res = await asyncio.to_thread(get_filtered_forum_posts, POLL_FORUM_URL, filter_spec)
+            posts = res.get("posts") or []
+            new_posts = [p for p in posts if not is_post_sent(p["url"])]
+            new_posts.reverse()  # Oldest -> newest chronological order
+        else:
+            posts = await asyncio.to_thread(
+                get_post_links_from_forum, POLL_FORUM_URL, limit=POLL_MAX_POSTS * 2
+            )
+            new_posts = [p for p in (posts or []) if not is_post_sent(p["url"])][:POLL_MAX_POSTS]
+            new_posts.reverse()
 
-        new_posts = [p for p in posts if not is_post_sent(p["url"])]
         if not new_posts:
+            record_poll_result(
+                status="ok",
+                poll_started_iso=run_start.isoformat(),
+                new_count=0,
+                duration_s=time.monotonic() - t0,
+            )
             logger.info("Polling: no new posts.")
             return
 
-        new_posts = new_posts[:POLL_MAX_POSTS]
-        logger.info(f"Polling: found {len(new_posts)} new post(s).")
+        logger.info(f"Polling: found {len(new_posts)} new post(s) (catchup={is_catchup}).")
+        sent_count, failed_count = await _deliver_poll_batch(bot, target_chat_id, new_posts)
+        duration_s = time.monotonic() - t0
 
-        bot: Bot = context.bot
-        for i, post in enumerate(new_posts):
-            await _send_post(bot, target_chat_id, post)
-            if i < len(new_posts) - 1:
-                await asyncio.sleep(0.5)
+        if sent_count == 0 and failed_count > 0:
+            record_poll_result(
+                status="error",
+                poll_started_iso=run_start.isoformat(),
+                duration_s=duration_s,
+                error=f"All {failed_count} post(s) failed to deliver",
+            )
+            return
+
+        record_poll_result(
+            status="ok",
+            poll_started_iso=run_start.isoformat(),
+            new_count=sent_count,
+            duration_s=duration_s,
+        )
+        if sent_count > 0:
+            await _send_poll_completion_notice(
+                bot,
+                target_chat_id,
+                sent_count=sent_count,
+                total_found=len(new_posts),
+                is_catchup=is_catchup,
+                last_poll_dt=last_poll_dt,
+                run_start=run_start,
+            )
 
     except Exception as e:
+        duration_s = time.monotonic() - t0
+        record_poll_result(
+            status="error",
+            poll_started_iso=run_start.isoformat(),
+            duration_s=duration_s,
+            error=str(e),
+        )
         logger.exception(f"Polling error: {e}")
-
-
-# ===============================================================
-# INTERNAL: Ek post ko process karke bhejna
-# ===============================================================
-
-async def _send_post(bot: Bot, target_chat_id: int | str, post: dict) -> None:
-    """
-    Ek post ko scrape karke target_chat_id par bhejein.
-    Bhejne ke baad sent_posts.json mein mark karein.
-    """
-    post_url = post["url"]
-    title = post.get("title", "Untitled")
-
-    settings = get_user_settings(target_chat_id)
-    mode = settings.get("mode", "poster")
-    priority = settings.get("priority")
-
-    try:
-        details = await asyncio.to_thread(get_post_details, post_url, priority=priority)
-    except RuntimeError as e:
-        status = getattr(e, "status_code", 0)
-        logger.error(f"Polling: scrape failed for {post_url}: {e}")
-        if status and 400 <= status < 500 and status not in (403, 429):
-            mark_post_sent(post_url)
-        return
-    except Exception as e:
-        logger.error(f"Polling: unexpected scrape error for {post_url}: {e}")
-        return
-
-    try:
-        await send_formatted_post(bot, target_chat_id, details, mode=mode)
-        mark_post_sent(post_url)
-        logger.info(f"Polling: sent post '{title}' ({post_url})")
-    except TelegramError as e:
-        logger.error(f"Polling: Telegram send failed for {post_url}: {e}")
-    except Exception as e:
-        logger.error(f"Polling: unexpected send error for {post_url}: {e}")
+        try:
+            err_msg = (
+                "<blockquote>⚠️ <b>Poll Error</b>\n"
+                f"<code>{html.escape(str(e)[:250])}</code>\n"
+                "<i>Will retry from last checkpoint next cycle.</i></blockquote>"
+            )
+            await _call_with_retry_after(
+                lambda: bot.send_message(chat_id=target_chat_id, text=err_msg, parse_mode=ParseMode.HTML)
+            )
+        except TelegramError:
+            pass
+    finally:
+        _poll_running = False
 
 
 # ===============================================================
