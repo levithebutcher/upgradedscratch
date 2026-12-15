@@ -1,10 +1,34 @@
 import re
 import asyncio
+from contextvars import ContextVar
 import logging
 from urllib.parse import urlparse
 from media_engine.config_bridge import DEFAULT_USER_AGENT
 
 logger = logging.getLogger(__name__)
+
+_IN_PLAYWRIGHT: ContextVar[bool] = ContextVar("_IN_PLAYWRIGHT", default=False)
+_PW_URL_BUDGET: ContextVar[set[str] | None] = ContextVar("_PW_URL_BUDGET", default=None)
+
+
+def is_playwright_active() -> bool:
+    """Return True if current async task is already inside extract_with_playwright."""
+    return _IN_PLAYWRIGHT.get()
+
+
+def reset_playwright_budget():
+    """Initialize per-extraction Playwright dedup set (call at extract_media_link root)."""
+    return _PW_URL_BUDGET.set(set())
+
+
+def clear_playwright_budget(token) -> None:
+    if token is not None:
+        _PW_URL_BUDGET.reset(token)
+
+
+def _norm_pw_url(raw: str) -> str:
+    p = urlparse(raw or "")
+    return f"{p.netloc.lower()}:{p.path.rstrip('/')}"
 
 AD_TRACKER_PATTERNS = (
     "googlesyndication.com", "doubleclick.net", "googleadservices.com",
@@ -47,12 +71,25 @@ async def extract_with_playwright(url: str, timeout_seconds: int = 25) -> dict:
     Spawns headless Chromium to intercept network media streams, direct download buttons,
     countdown triggers, and native browser download events.
     """
+    if _IN_PLAYWRIGHT.get():
+        logger.debug(f"Skipping recursive Playwright launch for {url}")
+        return None
+
+    budget = _PW_URL_BUDGET.get()
+    norm_target = _norm_pw_url(url)
+    if budget is not None:
+        if len(budget) >= 1:
+            logger.debug(f"Playwright already attempted in this extraction chain; skipping {url}")
+            return None
+        budget.add(norm_target)
+
     try:
         from playwright.async_api import async_playwright
     except ImportError:
         logger.warning("Playwright is not installed in the current environment.")
         return None
 
+    pw_token = _IN_PLAYWRIGHT.set(True)
     intercepted_url = None
     intercepted_filename = None
     intercepted_headers = {}
@@ -237,13 +274,20 @@ async def extract_with_playwright(url: str, timeout_seconds: int = 25) -> dict:
             except Exception:
                 pass
 
-            # Check for embedded iframes pointing to video hosts
+            # Check for embedded iframes pointing to video hosts (skip main_frame & self URLs)
             try:
-                # 1. Check all frames in Playwright context
+                # 1. Check child frames only (page.frames[0] is main_frame itself!)
                 for frame in page.frames:
                     try:
+                        if frame == page.main_frame:
+                            continue
                         f_url = frame.url
-                        if f_url and f_url != "about:blank" and not f_url.startswith("chrome"):
+                        if (
+                            f_url
+                            and f_url != "about:blank"
+                            and not f_url.startswith("chrome")
+                            and _norm_pw_url(f_url) != norm_target
+                        ):
                             from media_engine.extractors.video_hosts import extract_from_video_hosts
                             f_res = await extract_from_video_hosts(f_url)
                             if f_res and f_res.get("url"):
@@ -253,12 +297,14 @@ async def extract_with_playwright(url: str, timeout_seconds: int = 25) -> dict:
                     except Exception:
                         pass
 
-                # 2. Check DOM iframe elements
+                # 2. Check DOM iframe elements (excluding self-referencing embed URLs)
                 iframes = await page.eval_on_selector_all("iframe", "els => els.map(e => e.src || e.getAttribute('data-src'))")
                 for ifr_src in iframes:
                     if ifr_src:
                         if ifr_src.startswith("//"):
                             ifr_src = "https:" + ifr_src
+                        if _norm_pw_url(ifr_src) == norm_target:
+                            continue
                         from media_engine.extractors.video_hosts import extract_from_video_hosts
                         host_res = await extract_from_video_hosts(ifr_src)
                         if host_res and host_res.get("url"):
@@ -389,5 +435,7 @@ async def extract_with_playwright(url: str, timeout_seconds: int = 25) -> dict:
 
     except Exception as e:
         logger.debug(f"Playwright sniffer error for {url}: {e}")
+    finally:
+        _IN_PLAYWRIGHT.reset(pw_token)
 
     return None

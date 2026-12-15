@@ -1,6 +1,10 @@
 import logging
 from urllib.parse import urlparse
-from media_engine.extractors.video_hosts import extract_from_video_hosts
+from media_engine.extractors.video_hosts import (
+    clear_visited_video_hosts,
+    extract_from_video_hosts,
+    reset_visited_video_hosts,
+)
 from media_engine.extractors.direct_hosts import (
     extract_from_direct_hosts,
     is_shortener_host,
@@ -9,7 +13,11 @@ from media_engine.extractors.direct_hosts import (
 from media_engine.extractors.ytdlp_ext import extract_with_ytdlp
 from media_engine.extractors.gallery_ext import extract_with_gallery_dl
 from media_engine.extractors.general_ext import extract_from_general_website
-from media_engine.extractors.browser_ext import extract_with_playwright
+from media_engine.extractors.browser_ext import (
+    clear_playwright_budget,
+    extract_with_playwright,
+    reset_playwright_budget,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +42,17 @@ async def extract_media_link(url: str, _depth: int = 0) -> dict:
     parsed = urlparse(url)
     netloc = (parsed.hostname or "").lower()
     clean_path = parsed.path.lower()
+    pw_budget_token = reset_playwright_budget() if _depth == 0 else None
+    vh_budget_token = reset_visited_video_hosts() if _depth == 0 else None
+
+    try:
+        return await _extract_media_link_inner(url, parsed, netloc, clean_path, _depth=_depth)
+    finally:
+        clear_visited_video_hosts(vh_budget_token)
+        clear_playwright_budget(pw_budget_token)
+
+
+async def _extract_media_link_inner(url: str, parsed, netloc: str, clean_path: str, _depth: int = 0) -> dict:
 
     # 0. URL Shortener Bypass (prevents loop via _depth <= 2)
     if _depth < 2 and is_shortener_host(netloc):
@@ -45,7 +64,7 @@ async def extract_media_link(url: str, _depth: int = 0) -> dict:
 
     # 0.1 Specialized Video Hosts Resolver (Streamtape, Doodstream, Mixdrop, Lplaygo, etc.)
     logger.info(f"[Tier 0] Checking specialized video host extractors for {url}")
-    host_res = await extract_from_video_hosts(url)
+    host_res = await extract_from_video_hosts(url, raise_unavailable=True)
     if host_res and host_res.get("url"):
         logger.info(f"[Tier 0] Video host resolver extracted stream: {host_res.get('title')}")
         return host_res

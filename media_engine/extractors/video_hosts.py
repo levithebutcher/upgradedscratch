@@ -3,6 +3,7 @@ import json
 import base64
 import time
 import asyncio
+from contextvars import ContextVar
 import random
 import string
 import logging
@@ -11,6 +12,43 @@ import aiohttp
 from media_engine.config_bridge import DEFAULT_USER_AGENT, STREAMTAPE_LOGIN, STREAMTAPE_KEY, LPLAYGO_KEY, STREAMFILE_KEY
 
 logger = logging.getLogger(__name__)
+
+_VISITED_VIDEO_HOSTS: ContextVar[set[str] | None] = ContextVar("_VISITED_VIDEO_HOSTS", default=None)
+
+
+def reset_visited_video_hosts():
+    return _VISITED_VIDEO_HOSTS.set(set())
+
+
+def clear_visited_video_hosts(token) -> None:
+    if token is not None:
+        _VISITED_VIDEO_HOSTS.reset(token)
+
+
+def _host_visit_key(url: str, netloc: str, path: str) -> str:
+    if is_streamtape_host(netloc):
+        parts = [p for p in path.split("/") if p and p not in ("v", "e")]
+        if parts:
+            return f"streamtape:{parts[0]}"
+    return f"{netloc.lower()}:{path.rstrip('/')}"
+
+
+class MediaUnavailableError(RuntimeError):
+    """Raised when an upstream video host API explicitly reports 404/deleted media."""
+
+
+async def _playwright_fallback(target_url: str, *, label: str = "host") -> dict | None:
+    """Invoke Playwright fallback only when not already inside Playwright."""
+    try:
+        from media_engine.extractors.browser_ext import extract_with_playwright, is_playwright_active
+        if is_playwright_active():
+            logger.debug(f"Skipping nested Playwright fallback for {label}: {target_url}")
+            return None
+        logger.info(f"Triggering Playwright fallback for {label}: {target_url}")
+        return await extract_with_playwright(target_url)
+    except Exception as e:
+        logger.debug(f"Playwright fallback failed for {label}: {e}")
+        return None
 
 # Known domain patterns for video hosting providers
 STREAMTAPE_DOMAINS = {
@@ -313,18 +351,27 @@ async def resolve_streamtape(url: str) -> dict:
     clean_embed_url = f"https://streamtape.com/e/{file_id}"
 
     # 1. Official API Mode (if credentials provided)
+    def _is_st_dead(payload: dict | None, status_code: int) -> bool:
+        if status_code in (404, 410):
+            return True
+        if not isinstance(payload, dict):
+            return False
+        st = payload.get("status")
+        msg = str(payload.get("msg", "")).lower()
+        return st in (404, "404") or any(w in msg for w in ("not found", "deleted", "invalid file"))
+
     if STREAMTAPE_LOGIN and STREAMTAPE_KEY:
+        dead_reason: str | None = None
         try:
             api_ticket_url = f"https://api.strtape.tech/file/dlticket?file={file_id}&login={STREAMTAPE_LOGIN}&key={STREAMTAPE_KEY}"
             async with aiohttp.ClientSession() as session:
                 async with session.get(api_ticket_url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        # Fail-fast if file is deleted / not found according to official API
-                        if data.get("status") in (404, "404") or any(w in str(data.get("msg", "")).lower() for w in ("not found", "deleted", "invalid file")):
-                            logger.warning(f"Streamtape file {file_id} not found / deleted via API: {data.get('msg')}")
-                            return None
-
+                    data = await resp.json(content_type=None) if resp.status in (200, 404, 410) else None
+                    if _is_st_dead(data, resp.status):
+                        msg = (data or {}).get("msg") if isinstance(data, dict) else f"HTTP {resp.status}"
+                        logger.warning(f"Streamtape file {file_id} not found / deleted via API (ticket): {msg}")
+                        dead_reason = f"Streamtape file {file_id} not found / deleted ({msg})"
+                    elif resp.status == 200 and isinstance(data, dict):
                         result = data.get("result") or {}
                         ticket = result.get("ticket")
                         wait_time = int(result.get("wait_time", 5))
@@ -333,20 +380,30 @@ async def resolve_streamtape(url: str) -> dict:
                             await asyncio.sleep(wait_time + 1)
                             api_dl_url = f"https://api.strtape.tech/file/dl?file={file_id}&ticket={ticket}&login={STREAMTAPE_LOGIN}&key={STREAMTAPE_KEY}"
                             async with session.get(api_dl_url) as dl_resp:
-                                dl_data = await dl_resp.json()
-                                res_obj = dl_data.get("result") or {}
-                                direct_url = res_obj.get("url")
-                                file_name = res_obj.get("name") or original_filename
-                                if direct_url:
-                                    logger.info(f"Streamtape stream resolved via official API: {file_name}")
-                                    return {
-                                        "type": "direct",
-                                        "url": direct_url,
-                                        "title": file_name,
-                                        "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://streamtape.com/v/{file_id}"}
-                                    }
+                                dl_data = await dl_resp.json(content_type=None) if dl_resp.status in (200, 404, 410) else None
+                                if _is_st_dead(dl_data, dl_resp.status):
+                                    dl_msg = (dl_data or {}).get("msg") if isinstance(dl_data, dict) else f"HTTP {dl_resp.status}"
+                                    logger.warning(f"Streamtape file {file_id} not found / deleted via API (dl): {dl_msg}")
+                                    dead_reason = f"Streamtape file {file_id} not found / deleted ({dl_msg})"
+                                elif isinstance(dl_data, dict):
+                                    res_obj = dl_data.get("result") or {}
+                                    direct_url = res_obj.get("url")
+                                    file_name = res_obj.get("name") or original_filename
+                                    if direct_url:
+                                        logger.info(f"Streamtape stream resolved via official API: {file_name}")
+                                        return {
+                                            "type": "direct",
+                                            "url": direct_url,
+                                            "title": file_name,
+                                            "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://streamtape.com/v/{file_id}"}
+                                        }
+        except MediaUnavailableError:
+            raise
         except Exception as e:
             logger.warning(f"Streamtape API extraction error: {e}")
+
+        if dead_reason:
+            raise MediaUnavailableError(dead_reason)
 
     # 2. Zero-Config Web Scraper across Streamtape domain mirrors
     input_domain = parsed.netloc.lower().split(":")[0]
@@ -439,16 +496,11 @@ async def resolve_streamtape(url: str) -> dict:
         logger.debug(f"Streamtape scraper failed for {url}: {e}")
 
     # 3. Playwright Fallback if static scraping didn't yield token
-    try:
-        from media_engine.extractors.browser_ext import extract_with_playwright
-        pw_target = f"https://{input_domain}/e/{file_id}" if input_domain else clean_embed_url
-        logger.info(f"Triggering Playwright fallback for Streamtape {pw_target}")
-        res = await extract_with_playwright(pw_target)
-        if res and res.get("url"):
-            res["title"] = original_filename
-            return res
-    except Exception as e:
-        logger.debug(f"Playwright fallback failed for Streamtape: {e}")
+    pw_target = f"https://{input_domain}/e/{file_id}" if input_domain else clean_embed_url
+    res = await _playwright_fallback(pw_target, label="Streamtape")
+    if res and res.get("url"):
+        res["title"] = original_filename
+        return res
 
     return None
 
@@ -865,17 +917,12 @@ async def resolve_luluvid(url: str) -> dict:
         logger.debug(f"LuluStream aiohttp extraction failed for {url}: {e}")
 
     # 3. Playwright Fallback if static regex failed (handles Cloudflare/JS challenge or dynamic token injection)
-    try:
-        from media_engine.extractors.browser_ext import extract_with_playwright
-        pw_target = candidate_urls[0] if candidate_urls else url
-        logger.info(f"Triggering Playwright fallback for LuluStream/LuluVideo: {pw_target}")
-        res = await extract_with_playwright(pw_target)
-        if res and res.get("url"):
-            if not res.get("title") or res.get("title") in ("lulustream_video.mp4", "extracted_media.mp4"):
-                res["title"] = title
-            return res
-    except Exception as e:
-        logger.debug(f"Playwright fallback failed for LuluStream/LuluVideo: {e}")
+    pw_target = candidate_urls[0] if candidate_urls else url
+    res = await _playwright_fallback(pw_target, label="LuluStream/LuluVideo")
+    if res and res.get("url"):
+        if not res.get("title") or res.get("title") in ("lulustream_video.mp4", "extracted_media.mp4"):
+            res["title"] = title
+        return res
 
     return None
 
@@ -994,16 +1041,11 @@ async def resolve_streamfiles(url: str) -> dict:
             logger.debug(f"StreamFiles curl_cffi extraction failed for {target_u}: {e}")
 
     # 3. Playwright Fallback
-    try:
-        from media_engine.extractors.browser_ext import extract_with_playwright
-        logger.info(f"Triggering Playwright fallback for StreamFiles: {url}")
-        res = await extract_with_playwright(url)
-        if res and res.get("url"):
-            if not res.get("title") or res.get("title") in ("streamfiles_video.mp4", "extracted_media.mp4"):
-                res["title"] = title
-            return res
-    except Exception as e:
-        logger.debug(f"Playwright fallback failed for StreamFiles: {e}")
+    res = await _playwright_fallback(url, label="StreamFiles")
+    if res and res.get("url"):
+        if not res.get("title") or res.get("title") in ("streamfiles_video.mp4", "extracted_media.mp4"):
+            res["title"] = title
+        return res
 
     return None
 
@@ -1457,15 +1499,10 @@ async def resolve_eporner(url: str) -> dict:
         logger.debug(f"Eporner static resolver failed for {url}: {e}")
 
     # 4. Playwright Fallback
-    try:
-        from media_engine.extractors.browser_ext import extract_with_playwright
-        logger.info(f"Triggering Playwright fallback for Eporner: {url}")
-        res = await extract_with_playwright(url)
-        if res and res.get("url"):
-            res["title"] = title
-            return res
-    except Exception as e:
-        logger.debug(f"Playwright fallback failed for Eporner: {e}")
+    res = await _playwright_fallback(url, label="Eporner")
+    if res and res.get("url"):
+        res["title"] = title
+        return res
 
     return None
 
@@ -1707,12 +1744,7 @@ async def resolve_livecamrips(url: str) -> dict:
 
     if not html:
         logger.info(f"Livecamrips static fetch empty or blocked; falling back directly to Playwright: {url}")
-        try:
-            from media_engine.extractors.browser_ext import extract_with_playwright
-            return await extract_with_playwright(url)
-        except Exception as e:
-            logger.debug(f"Livecamrips Playwright fallback failed: {e}")
-            return None
+        return await _playwright_fallback(url, label="Livecamrips")
 
     # Clean title extraction
     t_match = re.search(r"<title>(.*?)</title>", html, re.I)
@@ -1808,16 +1840,11 @@ async def resolve_livecamrips(url: str) -> dict:
             logger.debug(f"Generic iframe probe failed: {ifr_err}")
 
     # Fallback to Playwright
-    try:
-        from media_engine.extractors.browser_ext import extract_with_playwright
-        logger.info(f"Livecamrips fallback to Playwright: {url}")
-        res = await extract_with_playwright(url)
-        if res and res.get("url"):
-            if not res.get("title") or res.get("title") in ("browser_media.mp4", "extracted_media.mp4"):
-                res["title"] = title
-            return res
-    except Exception as e:
-        logger.debug(f"Livecamrips Playwright fallback error: {e}")
+    res = await _playwright_fallback(url, label="Livecamrips")
+    if res and res.get("url"):
+        if not res.get("title") or res.get("title") in ("browser_media.mp4", "extracted_media.mp4"):
+            res["title"] = title
+        return res
 
     return None
 
@@ -2109,13 +2136,7 @@ async def resolve_leakedzone(url: str, custom_title: str = None) -> dict:
     return None
 
 
-async def extract_from_video_hosts(url: str) -> dict:
-    """
-    Tier-0 Router: Checks if URL belongs to any specialized video hosting provider.
-    """
-    parsed = urlparse(url)
-    netloc = parsed.netloc
-
+async def _dispatch_video_host(url: str, netloc: str) -> dict | None:
     if is_streamtape_host(netloc):
         logger.info(f"Target recognized as Streamtape: {url}")
         return await resolve_streamtape(url)
@@ -2209,3 +2230,35 @@ async def extract_from_video_hosts(url: str) -> dict:
         return await resolve_leakedzone(url)
 
     return None
+
+
+async def extract_from_video_hosts(url: str, *, raise_unavailable: bool = False) -> dict | None:
+    """
+    Tier-0 Router: Checks if URL belongs to any specialized video hosting provider.
+    Guards against cyclic self-recursion across iframes and viewer pages.
+    """
+    parsed = urlparse(url)
+    netloc = parsed.netloc
+    visit_key = _host_visit_key(url, netloc, parsed.path)
+    visited = _VISITED_VIDEO_HOSTS.get()
+    local_token = None
+    if visited is None:
+        visited = set()
+        local_token = _VISITED_VIDEO_HOSTS.set(visited)
+
+    if visit_key in visited:
+        logger.debug(f"Skipping already-visited video host target: {url} ({visit_key})")
+        if local_token is not None:
+            _VISITED_VIDEO_HOSTS.reset(local_token)
+        return None
+
+    visited.add(visit_key)
+    try:
+        return await _dispatch_video_host(url, netloc)
+    except MediaUnavailableError:
+        if raise_unavailable:
+            raise
+        return None
+    finally:
+        if local_token is not None:
+            _VISITED_VIDEO_HOSTS.reset(local_token)
