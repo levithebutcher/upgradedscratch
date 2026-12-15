@@ -92,6 +92,42 @@ class FilterSpec:
         return dt_ist < self.start_dt
 
 
+def serialize_filter_spec(spec: FilterSpec) -> dict:
+    """FilterSpec ko Drive JSON persistence ke liye dict mein badlein."""
+    return {
+        "kind": spec.kind,
+        "label": spec.label,
+        "limit": int(spec.limit),
+        "start_iso": spec.start_dt.isoformat() if spec.start_dt else None,
+        "end_iso": spec.end_dt.isoformat() if spec.end_dt else None,
+        "max_pages": int(spec.max_pages),
+        "query": spec.query,
+    }
+
+
+def deserialize_filter_spec(data: dict) -> FilterSpec | None:
+    """Saved dict se FilterSpec wapas banayein."""
+    if not isinstance(data, dict) or not data.get("kind") or not data.get("label"):
+        return None
+    try:
+        limit = int(data.get("limit", MAX_SCRAPE_RESULTS))
+    except (ValueError, TypeError):
+        limit = MAX_SCRAPE_RESULTS
+    try:
+        max_pages = int(data.get("max_pages", MAX_RANGE_PAGES))
+    except (ValueError, TypeError):
+        max_pages = MAX_RANGE_PAGES
+    return FilterSpec(
+        kind=str(data["kind"]),
+        label=str(data["label"]),
+        limit=limit,
+        start_dt=parse_iso_to_ist(data.get("start_iso")),
+        end_dt=parse_iso_to_ist(data.get("end_iso")),
+        max_pages=max_pages,
+        query=str(data.get("query") or ""),
+    )
+
+
 def now_ist() -> datetime:
     """Current IST datetime return karein."""
     return datetime.now(IST)

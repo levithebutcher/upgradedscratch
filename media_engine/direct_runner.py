@@ -333,6 +333,45 @@ def _short_reason(exc: Exception) -> str:
     return msg[:140] if msg else type(exc).__name__
 
 
+async def _resolve_link_slice(
+    indexed_links: list[tuple[int, str]],
+    *,
+    cancel_event: asyncio.Event,
+) -> tuple[dict[int, dict | Exception], bool]:
+    """Resolve media URLs concurrently without downloading bytes yet."""
+    sem = asyncio.Semaphore(_LINK_CONCURRENCY)
+
+    async def _res_one(v_idx: int, link_url: str):
+        async with sem:
+            if cancel_event.is_set():
+                raise asyncio.CancelledError("Cancelled by user")
+            try:
+                extracted = await extract_media_link(link_url)
+                if not extracted or not extracted.get("url"):
+                    return v_idx, RuntimeError("Could not extract direct video URL")
+                return v_idx, extracted
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                return v_idx, e
+
+    raw_out = await asyncio.gather(
+        *[_res_one(v_idx, u) for v_idx, u in indexed_links],
+        return_exceptions=True,
+    )
+    resolved_map: dict[int, dict | Exception] = {}
+    cancelled = False
+    for item in raw_out:
+        if isinstance(item, asyncio.CancelledError):
+            cancelled = True
+        elif isinstance(item, Exception):
+            pass
+        else:
+            idx, val = item
+            resolved_map[idx] = val
+    return resolved_map, (cancelled or cancel_event.is_set())
+
+
 async def _prepare_link_chunk(
     card: ProgressCard,
     post: dict,
@@ -347,15 +386,16 @@ async def _prepare_link_chunk(
     total_vids: int,
     cancel_event: asyncio.Event,
     ui_enabled: list[bool],
+    pre_extracted: dict[int, dict | Exception] | None = None,
 ) -> dict:
-    """Resolve, download, split, and FFmpeg-prepare a chunk of up to 10 links with Semaphore(3)."""
+    """Resolve (or reuse pre-resolved), download, split, and FFmpeg-prepare up to 10 links."""
     title = post.get("title") or "Untitled"
     title_esc = html.escape(title[:70])
     sem = asyncio.Semaphore(_LINK_CONCURRENCY)
     chunk_prog: dict[int, tuple[int, int]] = {}
     dl_clock_started = [False]
 
-    if ui_enabled[0]:
+    if ui_enabled[0] and pre_extracted is None:
         await card.set_text(
             f"<blockquote>🔎 <b>ButcherScraper • Resolving</b>\n"
             f"🎬 {title_esc}\n"
@@ -381,7 +421,13 @@ async def _prepare_link_chunk(
             if cancel_event.is_set():
                 raise asyncio.CancelledError("Cancelled by user")
             try:
-                extracted = await extract_media_link(link_url)
+                if pre_extracted is not None and v_idx in pre_extracted:
+                    cached_val = pre_extracted[v_idx]
+                    if isinstance(cached_val, Exception):
+                        raise cached_val
+                    extracted = cached_val
+                else:
+                    extracted = await extract_media_link(link_url)
                 if not extracted or not extracted.get("url"):
                     raise RuntimeError("Could not extract direct video URL")
 
@@ -547,27 +593,119 @@ async def _prepare_first_post_chunk(
     cancel_event: asyncio.Event,
     ui_enabled: list[bool],
 ) -> dict:
-    """Resolve & download first uploadable chunk across priority groups (supports background 1-ahead)."""
+    """
+    Resolve & download first uploadable chunk across priority groups.
+    Smart Upgrade: if priority #1 has any deleted/failed links AND another priority group
+    has strictly MORE working links (e.g. 2/4 Streamtape -> 4/4 Vidara), automatically switch
+    before downloading any video bytes.
+    """
     post_dir.mkdir(parents=True, exist_ok=True)
     groups = post.get("priority_groups") or []
     if not groups:
         return {"has_groups": False, "cancelled": False}
 
+    title = post.get("title") or "Untitled"
+    title_esc = html.escape(title[:70])
     post_thumb = await _fetch_post_thumb_file(post, post_dir)
     last_group_error = "Extraction failed"
 
-    for g_idx, grp in enumerate(groups):
+    g0 = groups[0]
+    g0_slice = list(enumerate(g0["links"][:10], 1))
+    if ui_enabled[0]:
+        await card.set_text(
+            f"<blockquote>🔎 <b>ButcherScraper • Resolving</b>\n"
+            f"🎬 {title_esc}\n"
+            f"📍 Post <code>{post_num}/{total_posts}</code> • "
+            f"<code>{len(g0_slice)}</code> link(s) • "
+            f"<code>{html.escape(g0['provider'])}</code>\n"
+            "⏳ <i>Checking stream links on server...</i></blockquote>",
+            force=True,
+        )
+
+    g0_map, was_canc = await _resolve_link_slice(g0_slice, cancel_event=cancel_event)
+    if was_canc:
+        return {"has_groups": True, "cancelled": True, "post_thumb": post_thumb}
+
+    def _ok_count(rmap: dict[int, dict | Exception]) -> int:
+        return sum(1 for v in rmap.values() if isinstance(v, dict))
+
+    def _first_err(prov: str, rmap: dict[int, dict | Exception]) -> str:
+        for val in rmap.values():
+            if isinstance(val, Exception):
+                return f"{prov}: {_short_reason(val)}"
+        return ""
+
+    tested_indices: set[int] = {0}
+    best_g_idx = 0
+    best_slice = g0_slice
+    best_map = g0_map
+    best_ok = _ok_count(g0_map)
+    err0 = _first_err(g0["provider"], g0_map)
+    if err0:
+        last_group_error = err0
+
+    # If Priority #1 has missing/dead links and fallbacks can supply strictly more videos, check them!
+    if best_ok < len(g0_slice) and len(groups) > 1:
+        for g_idx in range(1, len(groups)):
+            if cancel_event.is_set():
+                return {"has_groups": True, "cancelled": True, "post_thumb": post_thumb}
+            cand_grp = groups[g_idx]
+            cand_slice = list(enumerate(cand_grp["links"][:10], 1))
+            if len(cand_slice) <= best_ok:
+                continue
+
+            if ui_enabled[0]:
+                await card.set_text(
+                    f"<blockquote>🔁 <b>ButcherScraper • Fallback Check</b>\n"
+                    f"🎬 {title_esc}\n"
+                    f"📍 Post <code>{post_num}/{total_posts}</code> • "
+                    f"Testing <code>{html.escape(cand_grp['provider'])}</code> "
+                    f"(<code>{best_ok}/{len(g0_slice)}</code> on {html.escape(g0['provider'])})...</blockquote>",
+                    force=False,
+                )
+
+            tested_indices.add(g_idx)
+            cand_map, was_canc = await _resolve_link_slice(cand_slice, cancel_event=cancel_event)
+            if was_canc:
+                return {"has_groups": True, "cancelled": True, "post_thumb": post_thumb}
+
+            cand_ok = _ok_count(cand_map)
+            cand_err = _first_err(cand_grp["provider"], cand_map)
+            if cand_err:
+                last_group_error = cand_err
+
+            if cand_ok > best_ok:
+                logger.info(
+                    f"Upgraded provider for '{title[:40]}': "
+                    f"{groups[best_g_idx]['provider']} ({best_ok}/{len(best_slice)}) -> "
+                    f"{cand_grp['provider']} ({cand_ok}/{len(cand_slice)})"
+                )
+                best_g_idx = g_idx
+                best_slice = cand_slice
+                best_map = cand_map
+                best_ok = cand_ok
+                if best_ok == len(cand_slice) and best_ok >= len(g0_slice):
+                    break
+
+    # Build download order: winning resolved group first, then any untested remaining fallbacks
+    candidate_order = [(best_g_idx, best_slice, best_map)] if best_ok > 0 else []
+    for g_idx in range(len(groups)):
+        if g_idx not in tested_indices:
+            grp_rem = groups[g_idx]
+            candidate_order.append((g_idx, list(enumerate(grp_rem["links"][:10], 1)), None))
+
+    failed_skips_count = len(best_slice) - best_ok if best_ok == 0 else 0
+    for idx_pos, (g_idx, target_slice, pre_map) in enumerate(candidate_order):
         if cancel_event.is_set():
             return {"has_groups": True, "cancelled": True, "post_thumb": post_thumb}
 
+        grp = groups[g_idx]
         provider = grp["provider"]
         links = grp["links"]
         total_vids = len(links)
-        has_fallback = g_idx < (len(groups) - 1)
+        has_fallback = idx_pos < (len(candidate_order) - 1)
         fb_tag = " (fallback)" if g_idx > 0 else ""
 
-        # Prepare first slice (up to 10 videos = 1 full Telegram album) so fallback triggers early if all fail
-        first_slice = list(enumerate(links[:10], 1))
         chunk_res = await _prepare_link_chunk(
             card,
             post,
@@ -577,10 +715,11 @@ async def _prepare_first_post_chunk(
             total_posts=total_posts,
             provider=provider,
             fb_tag=fb_tag,
-            indexed_links=first_slice,
+            indexed_links=target_slice,
             total_vids=total_vids,
             cancel_event=cancel_event,
             ui_enabled=ui_enabled,
+            pre_extracted=pre_map,
         )
         if chunk_res["cancelled"]:
             return {"has_groups": True, "cancelled": True, "post_thumb": post_thumb}
@@ -597,34 +736,26 @@ async def _prepare_first_post_chunk(
                 "provider": provider,
                 "links": links,
                 "total_vids": total_vids,
-                "has_fallback": has_fallback,
+                "has_fallback": g_idx < (len(groups) - 1),
                 "fb_tag": fb_tag,
-                "next_offset": len(first_slice),
+                "next_offset": len(target_slice),
                 "post_thumb": post_thumb,
                 "first_chunk": chunk_res,
                 "last_group_error": last_group_error,
             }
 
+        failed_skips_count = len(chunk_res["pending_skips"])
         logger.info(
-            f"Provider {provider} failed for first slice ({len(first_slice)}/{total_vids} links); "
+            f"Provider {provider} failed for first slice ({len(target_slice)}/{total_vids} links); "
             + ("switching to next priority fallback." if has_fallback else "no fallback providers left.")
         )
-        if not has_fallback:
-            return {
-                "has_groups": True,
-                "cancelled": False,
-                "ready": False,
-                "post_thumb": post_thumb,
-                "failed_skips": len(chunk_res["pending_skips"]),
-                "last_group_error": last_group_error,
-            }
 
     return {
         "has_groups": True,
         "cancelled": False,
         "ready": False,
         "post_thumb": post_thumb,
-        "failed_skips": 0,
+        "failed_skips": failed_skips_count,
         "last_group_error": last_group_error,
     }
 
@@ -640,6 +771,7 @@ async def run_direct_job(
     reply_markup=None,
     cancel_check: Callable[[], bool] | None = None,
     on_post_done: Callable[[str, int, int], None] | None = None,
+    on_post_skip: Callable[[str], None] | None = None,
     inter_video_delay: float = 0.5,
 ) -> dict:
     """
@@ -962,7 +1094,12 @@ async def run_direct_job(
             else:
                 update_staging_post(job, p_idx, "failed")
                 posts_failed += 1
-                permanently_failed_urls.append(post.get("post_url", ""))
+                post_url = post.get("post_url", "")
+                permanently_failed_urls.append(post_url)
+                if on_post_skip:
+                    res_skip = on_post_skip(post_url)
+                    if asyncio.iscoroutine(res_skip):
+                        await res_skip
                 if videos_skipped == 0 or last_group_error:
                     await _send_notice(
                         bot,

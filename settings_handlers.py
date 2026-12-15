@@ -17,10 +17,12 @@ from forum_handlers import _answer_query_safe, _edit_message_safe, delete_messag
 from keyboards import (
     build_polling_keyboard,
     build_priority_keyboard,
+    build_resume_job_keyboard,
     build_settings_keyboard,
 )
 from polling import poll_new_posts, resolve_polling_chat_id
 from storage import (
+    get_manual_job,
     get_polling_state,
     get_sent_stats,
     get_user_settings,
@@ -232,9 +234,23 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     today_sent, total_tracked = get_sent_stats()
     lines.append(f"• Tracked: <code>{today_sent} today • {total_tracked} total</code>")
 
+    pending_job = get_manual_job(message.chat_id)
+    markup = None
+    if pending_job and pending_job.get("pending"):
+        rem_n = len(pending_job["pending"])
+        tot_n = int(pending_job.get("total") or rem_n)
+        f_lbl = (pending_job.get("filter_spec") or {}).get("label") or "Manual Scrape"
+        f_name = (pending_job.get("forum") or {}).get("title") or "Forum"
+        lines.append(
+            f"• Paused Job: <code>{rem_n}/{tot_n} left</code> • <i>{html.escape(str(f_name))}</i> "
+            f"(<code>{html.escape(str(f_lbl))}</code>)"
+        )
+        markup = build_resume_job_keyboard(message.chat_id)
+
     await message.reply_text(
         "<blockquote>" + "\n".join(lines) + "</blockquote>",
         parse_mode=ParseMode.HTML,
+        reply_markup=markup,
     )
 
 

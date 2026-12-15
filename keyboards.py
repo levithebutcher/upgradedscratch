@@ -119,6 +119,27 @@ def build_stop_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+def build_resume_job_keyboard(chat_id: int | str) -> InlineKeyboardMarkup:
+    cid = str(chat_id)
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("▶️ Resume (Zero Rescan)", callback_data=f"fresume:{cid}"),
+            InlineKeyboardButton("🗑️ Discard", callback_data=f"fdiscard:{cid}"),
+        ],
+    ])
+
+
+def build_conflict_resume_keyboard(chat_id: int | str, remaining: int, total: int) -> InlineKeyboardMarkup:
+    cid = str(chat_id)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"▶️ Resume Remaining ({remaining})", callback_data=f"fresume:{cid}")],
+        [
+            InlineKeyboardButton(f"🔄 Start Fresh ({total})", callback_data=f"ffresh:{cid}"),
+            InlineKeyboardButton("❌ Cancel", callback_data="fcancel"),
+        ],
+    ])
+
+
 def build_settings_keyboard(
     mode: str,
     top_provider: str,

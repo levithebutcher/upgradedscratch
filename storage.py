@@ -348,3 +348,178 @@ def record_poll_result(
         state["polling"] = polling
         _save_json(BOT_STATE_FILE, state)
         return dict(polling)
+
+
+# ===============================================================
+# MANUAL SCRAPE JOB CHECKPOINTS (Zero-Rescan Crash Resume)
+# ===============================================================
+
+def _canonical_forum_key(forum_url: str) -> str:
+    try:
+        path = urlparse(forum_url or "").path
+    except Exception:
+        path = forum_url or ""
+    path = re.sub(r"/page/\d+/?$", "/", path).rstrip("/").lower()
+    return path or (forum_url or "").strip().lower()
+
+
+def serialize_manual_posts(posts: list[dict]) -> list[dict]:
+    """Filtered post dicts ko compact Drive-storable entries mein convert karein."""
+    items: list[dict] = []
+    seen_keys: set[str] = set()
+    for p in posts or []:
+        u = str(p.get("url") or "").strip()
+        if not u:
+            continue
+        ckey = _canonical_post_key(u)
+        if ckey in seen_keys:
+            continue
+        seen_keys.add(ckey)
+        dt_val = p.get("dt_ist")
+        dt_iso = dt_val.isoformat() if hasattr(dt_val, "isoformat") else (p.get("dt_iso") or None)
+        items.append({
+            "url": u,
+            "title": str(p.get("title") or ""),
+            "dt_iso": dt_iso,
+            "is_pinned": bool(p.get("is_pinned", False)),
+        })
+    return items
+
+
+def restore_manual_job_posts(job: dict | None) -> list[dict]:
+    """Saved manual checkpoint entries ko runtime post dicts mein convert karein."""
+    if not isinstance(job, dict):
+        return []
+    from time_filters import parse_iso_to_ist
+
+    restored: list[dict] = []
+    for entry in job.get("pending") or []:
+        if not isinstance(entry, dict) or not entry.get("url"):
+            continue
+        restored.append({
+            "url": entry["url"],
+            "title": entry.get("title") or "",
+            "dt_ist": parse_iso_to_ist(entry.get("dt_iso")),
+            "is_pinned": bool(entry.get("is_pinned", False)),
+        })
+    return restored
+
+
+def save_manual_job_checkpoint(
+    chat_id: int | str,
+    *,
+    user_id: int,
+    forum: dict,
+    filter_spec_dict: dict,
+    mode: str,
+    posts: list[dict],
+) -> dict:
+    """Persist scanned /forums queue on Drive (DATA_DIR) so restarts resume with zero rescan."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_iso = datetime.now(ist).isoformat()
+    pending = serialize_manual_posts(posts)
+    ckey = str(chat_id)
+    entry = {
+        "chat_id": ckey,
+        "user_id": int(user_id),
+        "forum": {
+            "id": str(forum.get("id") or ""),
+            "title": str(forum.get("title") or "Forum"),
+            "url": str(forum.get("url") or ""),
+            "forum_key": _canonical_forum_key(str(forum.get("url") or "")),
+        },
+        "filter_spec": dict(filter_spec_dict or {}),
+        "mode": str(mode or "poster"),
+        "started_at": now_iso,
+        "updated_at": now_iso,
+        "total": len(pending),
+        "done_count": 0,
+        "pending": pending,
+    }
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("manual_jobs")
+        if not isinstance(jobs, dict):
+            jobs = {}
+        jobs[ckey] = entry
+        state["manual_jobs"] = jobs
+        _save_json(BOT_STATE_FILE, state)
+    return entry
+
+
+def mark_manual_job_post_done(
+    chat_id: int | str,
+    post_url: str,
+    *,
+    succeeded: bool = True,
+) -> dict | None:
+    """Remove completed/permanently-skipped post from pending list on Drive."""
+    ckey = str(chat_id)
+    target_topic = _canonical_post_key(post_url or "")
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_iso = datetime.now(ist).isoformat()
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("manual_jobs")
+        if not isinstance(jobs, dict) or ckey not in jobs or not isinstance(jobs[ckey], dict):
+            return None
+        job = jobs[ckey]
+        old_pending = job.get("pending") or []
+        new_pending = [p for p in old_pending if _canonical_post_key(p.get("url", "")) != target_topic]
+        if len(new_pending) == len(old_pending):
+            return dict(job)
+        if succeeded:
+            job["done_count"] = int(job.get("done_count", 0) or 0) + 1
+        job["updated_at"] = now_iso
+        if not new_pending:
+            jobs.pop(ckey, None)
+            result = None
+        else:
+            job["pending"] = new_pending
+            jobs[ckey] = job
+            result = dict(job)
+        state["manual_jobs"] = jobs
+        _save_json(BOT_STATE_FILE, state)
+        return result
+
+
+def get_manual_job(chat_id: int | str) -> dict | None:
+    """Return interrupted/unfinished /forums job for chat_id if pending posts exist."""
+    ckey = str(chat_id)
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("manual_jobs")
+        if not isinstance(jobs, dict):
+            return None
+        job = jobs.get(ckey)
+        if not isinstance(job, dict) or not job.get("pending"):
+            return None
+        return copy.deepcopy(job)
+
+
+def list_manual_jobs() -> list[dict]:
+    """List all unfinished /forums jobs persisted in BOT_STATE_FILE."""
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("manual_jobs")
+        if not isinstance(jobs, dict):
+            return []
+        return [
+            copy.deepcopy(j)
+            for j in jobs.values()
+            if isinstance(j, dict) and j.get("pending")
+        ]
+
+
+def clear_manual_job(chat_id: int | str) -> bool:
+    """Delete saved manual checkpoint for chat_id."""
+    ckey = str(chat_id)
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("manual_jobs")
+        if not isinstance(jobs, dict) or ckey not in jobs:
+            return False
+        jobs.pop(ckey, None)
+        state["manual_jobs"] = jobs
+        _save_json(BOT_STATE_FILE, state)
+        return True

@@ -45,7 +45,9 @@ from storage import (
     get_user_settings,
     has_sent_posts_file,
     get_polling_state,
+    list_manual_jobs,
 )
+from keyboards import build_resume_job_keyboard
 from polling import (
     poll_new_posts,
     mark_existing_posts_as_sent,
@@ -390,6 +392,35 @@ async def post_init(app: Application) -> None:
                 name="polling",
             )
             logger.info("Polling auto-resumed from saved state.")
+
+    for mjob in list_manual_jobs():
+        rem_n = len(mjob.get("pending") or [])
+        if rem_n <= 0:
+            continue
+        tot_n = int(mjob.get("total") or rem_n)
+        done_n = int(mjob.get("done_count") or max(0, tot_n - rem_n))
+        cid_str = str(mjob.get("chat_id") or "")
+        if not cid_str:
+            continue
+        try:
+            cid_val = int(cid_str)
+        except ValueError:
+            cid_val = cid_str
+        f_name = html.escape(str((mjob.get("forum") or {}).get("title") or "Forum"))
+        f_lbl = html.escape(str((mjob.get("filter_spec") or {}).get("label") or "Manual Scrape"))
+        try:
+            await app.bot.send_message(
+                chat_id=cid_val,
+                text=(
+                    f"<blockquote>♻️ <b>Interrupted Scrape Found</b>\n"
+                    f"📂 <b>{f_name}</b> • <code>{f_lbl}</code>\n"
+                    f"📊 Progress: <code>{done_n}/{tot_n}</code> • Remaining: <code>{rem_n}</code></blockquote>"
+                ),
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_resume_job_keyboard(cid_str),
+            )
+        except Exception as e:
+            logger.debug(f"Could not send resume notice to {cid_str}: {e}")
 
 
 async def post_shutdown(app: Application) -> None:

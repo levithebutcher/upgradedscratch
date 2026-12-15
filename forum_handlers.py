@@ -20,6 +20,7 @@ from telegram.ext import ContextTypes
 
 from config import ADMIN_MAX_LATEST_N, MAX_SCRAPE_RESULTS, is_admin
 from keyboards import (
+    build_conflict_resume_keyboard,
     build_date_range_keyboard,
     build_filter_menu_keyboard,
     build_forum_picker_keyboard,
@@ -36,11 +37,20 @@ from polling import (
     send_formatted_post,
 )
 from scraper import get_filtered_forum_posts, get_post_details, get_usable_forums
-from storage import get_user_settings
+from storage import (
+    _canonical_forum_key,
+    clear_manual_job,
+    get_manual_job,
+    get_user_settings,
+    mark_manual_job_post_done,
+    restore_manual_job_posts,
+    save_manual_job_checkpoint,
+)
 from time_filters import (
     IST,
     FilterSpec,
     apply_admin_filter_limits,
+    deserialize_filter_spec,
     make_date_range_filter,
     make_latest_filter,
     make_relative_filter,
@@ -48,6 +58,7 @@ from time_filters import (
     make_today_filter,
     now_ist,
     parse_filter_input,
+    serialize_filter_spec,
 )
 
 logger = logging.getLogger(__name__)
@@ -465,6 +476,8 @@ async def execute_filtered_scrape(
     status_msg=None,
     reply_to_message_id: int | None = None,
     context: ContextTypes.DEFAULT_TYPE | None = None,
+    resume_posts: list[dict] | None = None,
+    skip_conflict_check: bool = False,
 ) -> None:
     if is_chat_busy(chat_id):
         txt = "<blockquote>⚠️ Scrape already running in this chat. Use /stop first.</blockquote>"
@@ -476,16 +489,60 @@ async def execute_filtered_scrape(
     admin_user = is_admin(user_id)
     filter_spec = apply_admin_filter_limits(filter_spec, admin_user)
 
+    if resume_posts is None and not skip_conflict_check:
+        existing_job = get_manual_job(chat_id)
+        if (
+            existing_job
+            and existing_job.get("pending")
+            and (existing_job.get("forum") or {}).get("forum_key") == _canonical_forum_key(forum.get("url", ""))
+            and (existing_job.get("filter_spec") or {}).get("kind") == filter_spec.kind
+            and (existing_job.get("filter_spec") or {}).get("label") == filter_spec.label
+        ):
+            if context is not None:
+                register_forums(context, [forum])
+                context.bot_data.setdefault("pending_fresh_scrapes", {})[str(chat_id)] = {
+                    "forum": dict(forum),
+                    "spec": filter_spec,
+                    "reply_to": reply_to_message_id,
+                }
+                clear_awaiting_filter(context)
+            rem_n = len(existing_job["pending"])
+            tot_n = int(existing_job.get("total") or rem_n)
+            done_n = int(existing_job.get("done_count") or max(0, tot_n - rem_n))
+            prompt_txt = (
+                f"<blockquote>♻️ <b>Interrupted Scrape Found</b>\n"
+                f"📂 <b>{html.escape(forum.get('title') or 'Forum')}</b> • <code>{html.escape(filter_spec.label)}</code>\n"
+                f"📊 Done: <code>{done_n}/{tot_n}</code> • Remaining: <code>{rem_n}</code>\n\n"
+                "<i>Resume remaining posts with zero rescan, or start fresh?</i></blockquote>"
+            )
+            markup = build_conflict_resume_keyboard(chat_id, rem_n, tot_n)
+            if status_msg is not None and await _edit_message_safe(status_msg, prompt_txt, reply_markup=markup):
+                if context is not None:
+                    track_ephemeral_msg(context, chat_id, getattr(status_msg, "message_id", None))
+                return
+            msg_out = await _call_with_retry_after(
+                lambda: bot.send_message(
+                    chat_id=chat_id,
+                    text=prompt_txt,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+            )
+            if context is not None:
+                track_ephemeral_msg(context, chat_id, getattr(msg_out, "message_id", None))
+            return
+
     start_scrape(chat_id)
     forum_title = html.escape(forum.get("title") or "Forum")
     label_esc = html.escape(filter_spec.label)
     menu_markup = build_filter_menu_keyboard(forum["id"], include_back=True)
 
+    initial_action = "♻️ Resuming remaining posts..." if resume_posts is not None else "📄 Scanning..."
     if status_msg is None:
         status_msg = await _call_with_retry_after(
             lambda: bot.send_message(
                 chat_id=chat_id,
-                text=f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n📄 Scanning...</blockquote>",
+                text=f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n{initial_action}</blockquote>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=build_stop_keyboard(),
             )
@@ -493,7 +550,7 @@ async def execute_filtered_scrape(
     else:
         await _edit_message_safe(
             status_msg,
-            f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n📄 Scanning...</blockquote>",
+            f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n{initial_action}</blockquote>",
             reply_markup=build_stop_keyboard(),
         )
 
@@ -534,13 +591,21 @@ async def execute_filtered_scrape(
     cancel_fn = lambda cid=chat_id: is_scrape_cancelled(cid)
 
     try:
-        result = await asyncio.to_thread(
-            get_filtered_forum_posts,
-            forum["url"],
-            filter_spec,
-            _on_progress,
-            cancel_fn,
-        )
+        if resume_posts is not None:
+            result = {
+                "posts": list(resume_posts),
+                "pages_scanned": 0,
+                "truncated": False,
+                "cancelled": cancel_fn(),
+            }
+        else:
+            result = await asyncio.to_thread(
+                get_filtered_forum_posts,
+                forum["url"],
+                filter_spec,
+                _on_progress,
+                cancel_fn,
+            )
         scan_done = True
 
         if result.get("cancelled") or cancel_fn():
@@ -553,6 +618,7 @@ async def execute_filtered_scrape(
 
         posts = result.get("posts") or []
         if not posts:
+            clear_manual_job(chat_id)
             text_out = _completion_with_filter_menu(
                 f"<blockquote>ℹ️ <b>No posts found</b> • <code>{label_esc}</code></blockquote>",
                 forum,
@@ -560,6 +626,16 @@ async def execute_filtered_scrape(
             await _edit_message_safe(status_msg, text_out, reply_markup=menu_markup)
             _activate_resurfaced_menu(context, chat_id, forum, getattr(status_msg, "message_id", None))
             return
+
+        if resume_posts is None:
+            save_manual_job_checkpoint(
+                chat_id,
+                user_id=user_id,
+                forum=forum,
+                filter_spec_dict=serialize_filter_spec(filter_spec),
+                mode=mode,
+                posts=posts,
+            )
 
         if mode == "direct":
             from media_engine.direct_runner import run_direct_job
@@ -660,6 +736,8 @@ async def execute_filtered_scrape(
                             status_msg=status_msg,
                             reply_markup=build_stop_keyboard(),
                             cancel_check=cancel_fn,
+                            on_post_done=lambda u, up, fail: mark_manual_job_post_done(chat_id, u, succeeded=True),
+                            on_post_skip=lambda u: mark_manual_job_post_done(chat_id, u, succeeded=False),
                         )
                         v_up += run_res["videos_uploaded"]
                         v_skip += run_res["videos_skipped"]
@@ -667,6 +745,9 @@ async def execute_filtered_scrape(
                         if run_res.get("cancelled") or cancel_fn():
                             was_cancelled = True
                             break
+                    for err_url, _ in detail_errs:
+                        if not cancel_fn():
+                            mark_manual_job_post_done(chat_id, err_url, succeeded=False)
             finally:
                 if next_gather_task is not None and not next_gather_task.done():
                     next_gather_task.cancel()
@@ -684,6 +765,7 @@ async def execute_filtered_scrape(
             if cancel_fn() or was_cancelled:
                 summary = f"<blockquote>🛑 <b>Stopped</b> • {v_up} video(s) uploaded ({p_ok}/{len(posts)} posts)</blockquote>"
             else:
+                clear_manual_job(chat_id)
                 skip_part = f" • Skipped: {v_skip}" if v_skip else ""
                 cap_note = (
                     f"\nℹ️ Cap ({MAX_SCRAPE_RESULTS}) reached — narrow range for more."
@@ -755,9 +837,11 @@ async def execute_filtered_scrape(
                             prefetched_image=bundle["image_bytes"],
                         )
                         sent_count += 1
+                        mark_manual_job_post_done(chat_id, bundle["url"], succeeded=True)
                     except Exception as e:
                         logger.error(f"Failed to process {bundle['url']}: {e}")
                         if not cancel_fn():
+                            mark_manual_job_post_done(chat_id, bundle["url"], succeeded=False)
                             await _send_post_error(bot, chat_id, bundle["url"])
                     global_idx = batch_start + offset_idx
                     if global_idx < total_posts - 1 and not cancel_fn():
@@ -778,11 +862,13 @@ async def execute_filtered_scrape(
         if cancel_fn():
             summary = f"<blockquote>🛑 <b>Stopped</b> • {sent_count}/{len(posts)} delivered</blockquote>"
         elif result.get("truncated"):
+            clear_manual_job(chat_id)
             summary = (
                 f"<blockquote>✅ <b>Done</b> • {sent_count}/{len(posts)} • <i>{label_esc}</i>\n"
                 f"ℹ️ Cap ({MAX_SCRAPE_RESULTS}) reached — narrow range for more.</blockquote>"
             )
         else:
+            clear_manual_job(chat_id)
             summary = f"<blockquote>✅ <b>Done</b> • {sent_count}/{len(posts)} • <i>{label_esc}</i></blockquote>"
 
         bottom_msg = await _call_with_retry_after(
@@ -957,6 +1043,68 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         clear_awaiting_filter(context)
         was_active = request_stop(chat_id)
         await _answer_query_safe(query, "Stopping..." if was_active else "No active scrape")
+        return
+
+    # Interrupted manual job resume / discard / fresh start
+    if data.startswith("fresume:"):
+        cid_str = data.split(":", 1)[1]
+        saved_job = get_manual_job(cid_str)
+        if not saved_job or not saved_job.get("pending"):
+            await _answer_query_safe(query, "No pending job", show_alert=True)
+            await _edit_message_safe(query, "<blockquote>ℹ️ Saved scrape already completed or cleared.</blockquote>")
+            return
+        spec = deserialize_filter_spec(saved_job.get("filter_spec") or {})
+        rem_posts = restore_manual_job_posts(saved_job)
+        if spec is None or not rem_posts:
+            clear_manual_job(cid_str)
+            await _answer_query_safe(query, "Invalid saved job", show_alert=True)
+            return
+        await _answer_query_safe(query, f"Resuming {len(rem_posts)} post(s)...")
+        clear_awaiting_filter(context)
+        forum_info = dict(saved_job.get("forum") or {})
+        if forum_info:
+            register_forums(context, [forum_info])
+        await execute_filtered_scrape(
+            context.bot,
+            chat_id,
+            int(saved_job.get("user_id") or user.id),
+            forum_info,
+            spec,
+            status_msg=message,
+            context=context,
+            resume_posts=rem_posts,
+        )
+        return
+
+    if data.startswith("fdiscard:"):
+        cid_str = data.split(":", 1)[1]
+        clear_manual_job(cid_str)
+        clear_awaiting_filter(context)
+        clear_ephemeral_tracking(context, chat_id)
+        await _answer_query_safe(query, "Discarded")
+        await _edit_message_safe(query, "<blockquote>🗑️ Interrupted scrape discarded.</blockquote>")
+        return
+
+    if data.startswith("ffresh:"):
+        cid_str = data.split(":", 1)[1]
+        clear_manual_job(cid_str)
+        pending_map = context.bot_data.get("pending_fresh_scrapes") if isinstance(context.bot_data, dict) else None
+        pending_item = pending_map.pop(cid_str, None) if isinstance(pending_map, dict) else None
+        if not pending_item:
+            await _answer_query_safe(query, "Session expired — run /forums", show_alert=True)
+            return
+        await _answer_query_safe(query, "Starting fresh...")
+        await execute_filtered_scrape(
+            context.bot,
+            chat_id,
+            user.id,
+            pending_item["forum"],
+            pending_item["spec"],
+            status_msg=message,
+            reply_to_message_id=pending_item.get("reply_to"),
+            context=context,
+            skip_conflict_check=True,
+        )
         return
 
     # Paginated forum list: fp:<page>
