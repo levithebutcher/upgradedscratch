@@ -19,7 +19,13 @@ HOST_SECRET_REGEX = re.compile(
 PRIVATE_KEY_REGEX = re.compile(r"-----BEGIN\s+(?:RSA|OPENSSH|DSA|EC|PGP)?\s*PRIVATE\s+KEY-----")
 
 IGNORED_DIRS = {".git", ".venv", ".pytest_cache", "__pycache__", ".idea", ".vscode", "temp", "downloads", "venv"}
-IGNORED_FILES = {".env", "sent_posts.json", "user_settings.json", "bot_state.json"}
+IGNORED_FILES = {
+    ".env",
+    "sent_posts.json",
+    "user_settings.json",
+    "bot_state.json",
+    "ButcherScraper_Colab.ipynb",
+}
 ALLOWED_EXTENSIONS = {".py", ".md", ".txt", ".json", ".ipynb", ".yml", ".yaml", ".example"}
 
 
@@ -43,6 +49,9 @@ def run_security_check() -> bool:
             has_error = True
         else:
             print("[OK] .gitignore properly ignores '.env'")
+        if "*.ipynb" not in lines and "ButcherScraper_Colab.ipynb" not in lines:
+            print("[FAIL] CRITICAL: Local '.ipynb' notebooks are NOT ignored in .gitignore!")
+            has_error = True
 
     # 2. Check .env.example
     env_example = root / ".env.example"
@@ -60,6 +69,7 @@ def run_security_check() -> bool:
     scanned_count = 0
     leaks = []
 
+    import subprocess
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
         for fname in filenames:
@@ -68,6 +78,13 @@ def run_security_check() -> bool:
             fpath = Path(dirpath) / fname
             if fpath.suffix not in ALLOWED_EXTENSIONS and fname != ".env.example":
                 continue
+            if fpath.suffix == ".ipynb":
+                try:
+                    ign = subprocess.run(["git", "check-ignore", "-q", str(fpath)], cwd=root, capture_output=True)
+                    if ign.returncode == 0:
+                        continue
+                except Exception:
+                    pass
 
             scanned_count += 1
             try:

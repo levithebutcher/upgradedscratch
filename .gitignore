@@ -2,6 +2,10 @@
 .env
 *.session*
 
+# Local Colab notebooks (may contain pre-filled credentials)
+*.ipynb
+ButcherScraper_Colab.ipynb
+
 # Runtime state / storage / logs / temp media
 sent_posts.json
 user_settings.json
