@@ -283,7 +283,7 @@ BOT_STATE_FILE = "bot_state.json"
 REQUEST_TIMEOUT = 20          # seconds
 CONNECT_TIMEOUT = 6           # fast mirror fallback ke liye connect timeout
 MAX_TITLE_LENGTH = 120        # Telegram message mein title kitna lamba dikhe
-MAX_LINKS_PER_POST = 10       # Ek post mein max kitne streaming links dikhayein
+MAX_LINKS_PER_POST = 0        # 0 = unlimited (selected priority provider ke saare links)
 MAX_RANGE_PAGES = 25          # Date/time filter scan ke liye max pages cap
 MAX_SCRAPE_RESULTS = 25       # Ek scrape run mein max posts cap
 FORUM_CACHE_TTL = 600         # /forums list cache duration (seconds)

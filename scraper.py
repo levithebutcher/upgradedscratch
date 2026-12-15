@@ -564,19 +564,68 @@ def _select_links_by_priority(grouped: dict, priority: list) -> tuple[str | None
     """
     Priority order ke hisaab se links select karein.
     Agar priority wala provider nahi mila, toh next provider try karega (fallback).
+    MAX_LINKS_PER_POST <= 0 hone par selected provider ke saare links return hote hain.
     """
     if not grouped:
         return None, []
 
+    def _apply_cap(items: list) -> list:
+        if MAX_LINKS_PER_POST and MAX_LINKS_PER_POST > 0:
+            return items[:MAX_LINKS_PER_POST]
+        return list(items)
+
     for provider in priority:
         if provider in grouped and grouped[provider]:
-            return provider, grouped[provider][:MAX_LINKS_PER_POST]
+            return provider, _apply_cap(grouped[provider])
 
     for provider, links in grouped.items():
         if links:
-            return provider, links[:MAX_LINKS_PER_POST]
+            return provider, _apply_cap(links)
 
     return None, []
+
+
+def _shorten_forum_name(raw_name: str | None, max_len: int = 28) -> str:
+    """Forum name ko clean aur short readable label mein badlein."""
+    if not raw_name:
+        return ""
+    s = re.sub(r"[^\w\s/&|+\-.]", " ", raw_name)
+    s = re.sub(r"\([^)]*\)", " ", s)
+    s = re.sub(r"\bvideoz\b", "Videos", s, flags=re.I)
+    s = re.sub(r"\bvideoss\b", "Videos", s, flags=re.I)
+    s = re.sub(r"\bmoviess\b", "Movies", s, flags=re.I)
+    s = re.sub(r"\bhd\s*/\s*sd\b", " ", s, flags=re.I)
+    s = re.sub(r"\s*(?:/|and)\s*pics?\b", " ", s, flags=re.I)
+    s = re.sub(r"\b(?:section|here)\b\.?", " ", s, flags=re.I)
+    s = " ".join(s.split()).strip(" /-|")
+    if not s:
+        s = " ".join(raw_name.split())
+    if len(s) > max_len:
+        s = s[: max_len - 1].rstrip() + "…"
+    return s
+
+
+def _extract_forum_name(soup: BeautifulSoup) -> str | None:
+    """Topic page ke breadcrumb se leaf forum name nikaalein."""
+    bc = soup.select_one("nav.ipsBreadcrumb") or soup
+    links = bc.find_all("a", href=re.compile(r"/forum/", re.I))
+    if not links:
+        return None
+    raw = " ".join(links[-1].get_text(" ", strip=True).split())
+    cleaned = _shorten_forum_name(raw)
+    return cleaned or None
+
+
+def _extract_post_datetime_ist(soup: BeautifulSoup):
+    """Topic page ke first post se upload datetime (IST) nikaalein."""
+    first_post = soup.select_one("article.cPost, div.cPost, [data-role='comment']") or soup
+    time_el = first_post.find("time")
+    if not time_el:
+        return None
+    dt = parse_iso_to_ist(time_el.get("datetime"))
+    if dt is not None:
+        return dt
+    return parse_relative_to_ist(time_el.get_text(strip=True))
 
 
 # ===============================================================
@@ -1196,12 +1245,21 @@ def get_usable_forums(force_refresh: bool = False) -> list[dict]:
     return result
 
 
-def get_post_details(post_url: str, priority: list = None) -> dict:
+def get_post_details(
+    post_url: str,
+    priority: list = None,
+    forum_name: str | None = None,
+    dt_ist=None,
+) -> dict:
     """
     Post page se details nikaalein.
     Returns:
     {
       "title": str,
+      "forum_name": str | None,
+      "dt_ist": datetime | None,
+      "date_str": str | None,
+      "time_str": str | None,
       "thumbnail": str | None,
       "thumbnail_candidates": list[str],
       "post_url": str,
@@ -1213,6 +1271,12 @@ def get_post_details(post_url: str, priority: list = None) -> dict:
     soup, resolved_url = _fetch_soup(post_url)
 
     title = _extract_title(soup)
+    extracted_forum = _extract_forum_name(soup)
+    final_forum = extracted_forum or (_shorten_forum_name(forum_name) if forum_name else None)
+    final_dt = _extract_post_datetime_ist(soup) or dt_ist
+    date_str = final_dt.strftime("%d %b %Y") if final_dt else None
+    time_str = (final_dt.strftime("%I:%M %p").lstrip("0") + " IST") if final_dt else None
+
     thumbnail_candidates = _extract_thumbnail_candidates(soup, resolved_url)
     thumbnail = thumbnail_candidates[0] if thumbnail_candidates else None
     grouped = _extract_streaming_links(soup, resolved_url)
@@ -1224,6 +1288,10 @@ def get_post_details(post_url: str, priority: list = None) -> dict:
 
     return {
         "title": title,
+        "forum_name": final_forum,
+        "dt_ist": final_dt,
+        "date_str": date_str,
+        "time_str": time_str,
         "thumbnail": thumbnail,
         "thumbnail_candidates": thumbnail_candidates,
         "post_url": resolved_url,

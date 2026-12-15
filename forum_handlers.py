@@ -1,7 +1,7 @@
 # forum_handlers.py
 # ---------------------------------------------------------------
 # /forums browser, inline button callbacks, hybrid chat-input
-# filter parsing, live progress updates, aur /stop session state.
+# filter parsing, ephemeral UI cleanup, live progress, and /stop state.
 # ---------------------------------------------------------------
 
 import asyncio
@@ -64,7 +64,7 @@ def end_scrape(chat_id: int) -> None:
 
 
 def request_stop(chat_id: int) -> bool:
-    """Stop request register karein; True return karta hai agar scrape active tha."""
+    """Register stop request; returns True if an active scrape was running."""
     was_active = chat_id in _active_scrapes
     if was_active:
         _cancelled_chats.add(chat_id)
@@ -73,6 +73,60 @@ def request_stop(chat_id: int) -> bool:
 
 def is_scrape_cancelled(chat_id: int) -> bool:
     return chat_id in _cancelled_chats
+
+
+# ===============================================================
+# EPHEMERAL MESSAGE HELPERS
+# ===============================================================
+
+async def delete_message_safe(msg_obj) -> None:
+    """Best-effort ephemeral deletion for Message objects."""
+    if msg_obj is None:
+        return
+    try:
+        await msg_obj.delete()
+    except Exception:
+        pass
+
+
+async def delete_message_id_safe(bot, chat_id: int | str, message_id: int | None) -> None:
+    """Best-effort ephemeral deletion by chat_id and message_id."""
+    if not bot or not message_id:
+        return
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception:
+        pass
+
+
+def track_ephemeral_msg(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    message_id: int | None,
+) -> None:
+    """Track latest interactive menu/progress message so stale prompts can be cleaned."""
+    user_data = getattr(context, "user_data", None)
+    if isinstance(user_data, dict) and message_id:
+        user_data[f"ephemeral_msg_{chat_id}"] = message_id
+
+
+def clear_ephemeral_tracking(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> int | None:
+    user_data = getattr(context, "user_data", None)
+    if isinstance(user_data, dict):
+        return user_data.pop(f"ephemeral_msg_{chat_id}", None)
+    return None
+
+
+async def cleanup_ephemeral_msg(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    *,
+    exclude_msg_id: int | None = None,
+) -> None:
+    """Delete previously tracked ephemeral prompt/progress message if present."""
+    old_id = clear_ephemeral_tracking(context, chat_id)
+    if old_id and old_id != exclude_msg_id:
+        await delete_message_id_safe(getattr(context, "bot", None), chat_id, old_id)
 
 
 # ===============================================================
@@ -93,7 +147,7 @@ def register_forums(context: ContextTypes.DEFAULT_TYPE, forums: list[dict]) -> N
 
 
 def register_custom_forum_url(context: ContextTypes.DEFAULT_TYPE, forum_url: str) -> dict:
-    """Manually pasted /forum/ URL ko short forum ID ke saath register karein."""
+    """Register manually pasted /forum/ URL under a short callback ID."""
     m = re.search(r"/forum/(\d+)(?:-|/|$)", forum_url, re.I)
     if m:
         fid = m.group(1)
@@ -121,12 +175,14 @@ def _set_awaiting_filter(
     context: ContextTypes.DEFAULT_TYPE,
     forum_id: str,
     expected_kind: str | None = None,
+    menu_msg_id: int | None = None,
 ) -> None:
     user_data = getattr(context, "user_data", None)
     if isinstance(user_data, dict):
         user_data["awaiting_filter"] = {
             "forum_id": str(forum_id),
             "expected_kind": expected_kind,
+            "menu_msg_id": menu_msg_id,
         }
 
 
@@ -137,7 +193,7 @@ def clear_awaiting_filter(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ===============================================================
-# TEXT TEMPLATES
+# MINIMAL QUOTED ENGLISH TEMPLATES
 # ===============================================================
 
 def _filter_menu_text(forum: dict) -> str:
@@ -145,14 +201,11 @@ def _filter_menu_text(forum: dict) -> str:
     stats = forum.get("stats")
     stats_line = f" ({html.escape(stats)})" if stats else ""
     return (
-        f"📂 <b>Selected:</b> {title}{stats_line}\n"
-        "🕒 <b>Timezone:</b> IST (UTC+05:30)\n\n"
-        "Button chunein <b>YA</b> seedha chat mein type karein:\n"
-        "• <code>5</code> / <code>last 10</code> — latest N posts\n"
-        "• <code>today</code> / <code>aaj</code> — aaj ke posts\n"
-        "• <code>last 2h</code> / <code>30m</code> — relative time\n"
-        "• <code>10am - 6pm</code> / <code>10:00 - 18:00</code> — time range\n"
-        "• <code>1 dec 2026 - 5 dec 2026</code> — date range"
+        f"<blockquote>📂 <b>{title}</b>{stats_line}\n"
+        "🕒 <i>IST (UTC+05:30)</i></blockquote>\n\n"
+        "<blockquote><i>Tap an option or type directly:</i>\n"
+        "<code>5</code> • <code>today</code> • <code>2h</code> • "
+        "<code>10am-6pm</code> • <code>1 dec - 5 dec</code></blockquote>"
     )
 
 
@@ -160,50 +213,39 @@ def _subprompt_text(forum: dict, kind: str) -> str:
     title = html.escape(forum.get("title") or "Selected Forum")
     if kind == "latest_n":
         return (
-            f"📂 <b>{title}</b>\n\n"
-            f"🔢 Kitne latest posts chahiye? (1–{MAX_SCRAPE_RESULTS})\n"
-            "Button tap karein ya chat mein number bhejein (e.g. <code>12</code>):"
+            f"<blockquote>📂 <b>{title}</b>\n"
+            f"🔢 Select count or type <code>1–{MAX_SCRAPE_RESULTS}</code></blockquote>"
         )
     if kind == "relative":
         return (
-            f"📂 <b>{title}</b>\n\n"
-            "⏱️ Kitne ghante / minute pehle tak ke posts chahiye?\n"
-            "Button tap karein ya type karein (e.g. <code>45m</code>, <code>3h</code>, <code>last 2 hours</code>):"
+            f"<blockquote>📂 <b>{title}</b>\n"
+            "⏱️ Select duration or type (e.g. <code>30m</code>, <code>2h</code>)</blockquote>"
         )
     if kind == "time_range":
         today_str = now_ist().strftime("%d %b %Y")
         return (
-            f"📂 <b>{title}</b>\n\n"
-            f"🕒 Time Range chunein (<b>IST — {today_str}</b>):\n"
-            "Preset tap karein ya chat mein type karein:\n"
-            "• <code>10am - 6pm</code>\n"
-            "• <code>10:00 - 18:00</code>\n"
-            "• <code>subah 10 se shaam 6</code>\n"
-            "• <code>14 dec 10pm - 15 dec 2am</code>"
+            f"<blockquote>📂 <b>{title}</b> • <i>{today_str} IST</i>\n"
+            "🕒 Select preset or type (e.g. <code>10am - 6pm</code>, <code>14 dec 10pm - 15 dec 2am</code>)</blockquote>"
         )
     return (
-        f"📂 <b>{title}</b>\n\n"
-        "🗓️ Date Range chunein (<b>IST</b>):\n"
-        "Preset tap karein ya chat mein type karein:\n"
-        "• <code>1 dec 2026 - 5 dec 2026</code>\n"
-        "• <code>2026-12-01 to 2026-12-05</code>\n"
-        "• <code>5 dec 2026</code> (single date)"
+        f"<blockquote>📂 <b>{title}</b> • <i>IST</i>\n"
+        "🗓️ Select preset or type (e.g. <code>1 dec 2026 - 5 dec 2026</code>)</blockquote>"
     )
 
 
 def _invalid_input_hint(expected_kind: str | None) -> str:
     if expected_kind == "latest_n":
-        return f"❌ Kripya <code>1</code> se <code>{MAX_SCRAPE_RESULTS}</code> ke beech number likhein (e.g. <code>10</code>)."
+        return f"<blockquote>❌ Enter a number between <code>1</code> and <code>{MAX_SCRAPE_RESULTS}</code>.</blockquote>"
     if expected_kind == "relative":
-        return "❌ Format samajh nahi aaya. Examples: <code>30m</code>, <code>2h</code>, <code>last 4 hours</code>"
+        return "<blockquote>❌ Invalid duration. Try: <code>30m</code>, <code>2h</code>, <code>last 4 hours</code></blockquote>"
     if expected_kind == "time_range":
-        return "❌ Time format samajh nahi aaya. Examples: <code>10am - 6pm</code>, <code>10:00 - 18:00</code>, <code>subah 10 se shaam 6</code>"
+        return "<blockquote>❌ Invalid time range. Try: <code>10am - 6pm</code>, <code>10:00 - 18:00</code></blockquote>"
     if expected_kind == "date_range":
-        return "❌ Date format samajh nahi aaya. Examples: <code>1 dec 2026 - 5 dec 2026</code>, <code>2026-12-01 to 2026-12-05</code>"
+        return "<blockquote>❌ Invalid date range. Try: <code>1 dec 2026 - 5 dec 2026</code>, <code>2026-12-01 to 2026-12-05</code></blockquote>"
     return (
-        "❌ Input samajh nahi aaya. Examples:\n"
-        "• <code>5</code> | <code>today</code> | <code>last 2h</code>\n"
-        "• <code>10am - 6pm</code> | <code>1 dec 2026 - 5 dec 2026</code>"
+        "<blockquote>❌ Invalid input. Try:\n"
+        "<code>5</code> • <code>today</code> • <code>2h</code> • "
+        "<code>10am-6pm</code> • <code>1 dec 2026 - 5 dec 2026</code></blockquote>"
     )
 
 
@@ -216,24 +258,42 @@ async def cmd_forums(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not message:
         return
 
+    chat_id = message.chat_id
     clear_awaiting_filter(context)
-    status_msg = await message.reply_text("🔍 Usable video forums load kar raha hoon...")
+    if not is_chat_busy(chat_id):
+        await cleanup_ephemeral_msg(context, chat_id)
+
+    status_msg = await message.reply_text(
+        "<blockquote>⏳ Loading forums...</blockquote>",
+        parse_mode=ParseMode.HTML,
+    )
+    if not is_chat_busy(chat_id):
+        track_ephemeral_msg(context, chat_id, getattr(status_msg, "message_id", None))
+
     try:
         forums = await asyncio.to_thread(get_usable_forums)
     except Exception as e:
         logger.error(f"Failed to fetch forums list: {e}")
-        await status_msg.edit_text(f"❌ Forums load nahi ho paaye: {str(e)[:300]}")
+        clear_ephemeral_tracking(context, chat_id)
+        await status_msg.edit_text(
+            f"<blockquote>❌ Could not load forums: <code>{html.escape(str(e)[:250])}</code></blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     if not forums:
-        await status_msg.edit_text("❌ Koi usable video forum nahi mila.")
+        clear_ephemeral_tracking(context, chat_id)
+        await status_msg.edit_text(
+            "<blockquote>❌ No usable video forums found.</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     register_forums(context, forums)
     markup, page, total_pages = build_forum_picker_keyboard(forums, page=0)
     await status_msg.edit_text(
-        f"📂 <b>Usable Video Forums</b> (Page {page + 1}/{total_pages})\n\n"
-        "Neeche se koi forum chunein (ya manually koi forum/topic URL bhej dein):",
+        f"<blockquote>📂 <b>Video Forums</b> • Page {page + 1}/{total_pages}\n"
+        "<i>Select a forum or send any link:</i></blockquote>",
         parse_mode=ParseMode.HTML,
         reply_markup=markup,
     )
@@ -244,21 +304,27 @@ async def show_filter_menu_for_url(
     context: ContextTypes.DEFAULT_TYPE,
     forum_url: str,
 ) -> None:
-    """Manually pasted /forum/ URL ke liye hybrid Filter Menu kholein."""
+    """Open hybrid Filter Menu for a manually pasted /forum/ URL."""
     message = update.effective_message
     if not message:
         return
+    chat_id = message.chat_id
+    if not is_chat_busy(chat_id):
+        await cleanup_ephemeral_msg(context, chat_id)
+
     forum = register_custom_forum_url(context, forum_url)
-    _set_awaiting_filter(context, forum["id"], expected_kind=None)
-    await message.reply_text(
+    menu_msg = await message.reply_text(
         _filter_menu_text(forum),
         parse_mode=ParseMode.HTML,
         reply_markup=build_filter_menu_keyboard(forum["id"], include_back=True),
     )
+    msg_id = getattr(menu_msg, "message_id", None)
+    track_ephemeral_msg(context, chat_id, msg_id)
+    _set_awaiting_filter(context, forum["id"], expected_kind=None, menu_msg_id=msg_id)
 
 
 # ===============================================================
-# FILTERED SCRAPE RUNNER
+# FILTERED SCRAPE RUNNER (Ephemeral Progress)
 # ===============================================================
 
 async def execute_filtered_scrape(
@@ -270,16 +336,17 @@ async def execute_filtered_scrape(
     *,
     status_msg=None,
     reply_to_message_id: int | None = None,
+    context: ContextTypes.DEFAULT_TYPE | None = None,
 ) -> None:
     if is_chat_busy(chat_id):
-        txt = "⚠️ Is chat mein pehle se ek scrape chal raha hai. Rokne ke liye /stop use karein."
+        txt = "<blockquote>⚠️ Scrape already running in this chat. Use /stop first.</blockquote>"
         if status_msg:
             try:
-                await status_msg.edit_text(txt)
+                await status_msg.edit_text(txt, parse_mode=ParseMode.HTML)
                 return
             except Exception:
                 pass
-        await bot.send_message(chat_id=chat_id, text=txt)
+        await bot.send_message(chat_id=chat_id, text=txt, parse_mode=ParseMode.HTML)
         return
 
     start_scrape(chat_id)
@@ -289,19 +356,22 @@ async def execute_filtered_scrape(
     if status_msg is None:
         status_msg = await bot.send_message(
             chat_id=chat_id,
-            text=f"🔍 <b>{forum_title}</b>\n⏳ Scanning: <code>{label_esc}</code>...",
+            text=f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n📄 Scanning...</blockquote>",
             parse_mode=ParseMode.HTML,
             reply_markup=build_stop_keyboard(),
         )
     else:
         try:
             await status_msg.edit_text(
-                f"🔍 <b>{forum_title}</b>\n⏳ Scanning: <code>{label_esc}</code>...",
+                f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n📄 Scanning...</blockquote>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=build_stop_keyboard(),
             )
         except Exception:
             pass
+
+    if context is not None:
+        track_ephemeral_msg(context, chat_id, getattr(status_msg, "message_id", None))
 
     loop = asyncio.get_running_loop()
     last_edit_ts = 0.0
@@ -323,8 +393,8 @@ async def execute_filtered_scrape(
                 return
             try:
                 await status_msg.edit_text(
-                    f"🔍 <b>{forum_title}</b> ({label_esc})\n"
-                    f"📄 Page {page}/{max_pages} scan ho raha hai... ({found} matching post(s))",
+                    f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n"
+                    f"📄 Page {page}/{max_pages} • Found: {found}</blockquote>",
                     parse_mode=ParseMode.HTML,
                     reply_markup=build_stop_keyboard(),
                 )
@@ -349,17 +419,24 @@ async def execute_filtered_scrape(
         scan_done = True
 
         if result.get("cancelled") or cancel_fn():
+            if context is not None:
+                clear_ephemeral_tracking(context, chat_id)
             try:
-                await status_msg.edit_text("🛑 Scraping rok di gayi.")
+                await status_msg.edit_text(
+                    "<blockquote>🛑 <b>Scraping stopped.</b></blockquote>",
+                    parse_mode=ParseMode.HTML,
+                )
             except Exception:
                 pass
             return
 
         posts = result.get("posts") or []
         if not posts:
+            if context is not None:
+                clear_ephemeral_tracking(context, chat_id)
             try:
                 await status_msg.edit_text(
-                    f"ℹ️ <b>{forum_title}</b> mein <code>{label_esc}</code> ke liye koi post nahi mila.",
+                    f"<blockquote>ℹ️ <b>{forum_title}</b> • <code>{label_esc}</code>\nNo posts found.</blockquote>",
                     parse_mode=ParseMode.HTML,
                 )
             except Exception:
@@ -368,8 +445,8 @@ async def execute_filtered_scrape(
 
         try:
             await status_msg.edit_text(
-                f"✅ <b>{len(posts)} post(s) mile</b> ({label_esc}).\n"
-                "Streaming links nikaal kar bhej raha hoon...",
+                f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n"
+                f"📤 Delivering {len(posts)} post(s)...</blockquote>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=build_stop_keyboard(),
             )
@@ -382,7 +459,11 @@ async def execute_filtered_scrape(
                 break
             try:
                 details = await asyncio.to_thread(
-                    get_post_details, post["url"], priority=priority
+                    get_post_details,
+                    post["url"],
+                    priority=priority,
+                    forum_name=forum.get("title"),
+                    dt_ist=post.get("dt_ist"),
                 )
                 if cancel_fn():
                     break
@@ -398,30 +479,41 @@ async def execute_filtered_scrape(
             except Exception as e:
                 logger.error(f"Failed to process {post['url']}: {e}")
                 if not cancel_fn():
-                    await bot.send_message(chat_id=chat_id, text=f"❌ Failed: {post['url']}")
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=f"<blockquote>❌ Failed: <code>{html.escape(post['url'])}</code></blockquote>",
+                        parse_mode=ParseMode.HTML,
+                    )
             if i < len(posts) - 1 and not cancel_fn():
                 await asyncio.sleep(0.4)
 
+        # Ephemeral cleanup: delete top progress message so posts stay clean
+        await delete_message_safe(status_msg)
+        if context is not None:
+            clear_ephemeral_tracking(context, chat_id)
+
         if cancel_fn():
-            summary = f"🛑 Scraping roka gaya. ({sent_count}/{len(posts)} posts bheje gaye)"
+            summary = f"<blockquote>🛑 <b>Stopped</b> • {sent_count}/{len(posts)} delivered</blockquote>"
         elif result.get("truncated"):
             summary = (
-                f"✅ <b>{sent_count}/{len(posts)} posts bheje gaye</b> ({label_esc}).\n"
-                f"ℹ️ Safety cap ({MAX_SCRAPE_RESULTS} posts) reach hua — baaki ke liye chhoti range chunein."
+                f"<blockquote>✅ <b>Done</b> • {sent_count}/{len(posts)} • <i>{label_esc}</i>\n"
+                f"ℹ️ Cap ({MAX_SCRAPE_RESULTS}) reached — narrow range for more.</blockquote>"
             )
         else:
-            summary = f"✅ <b>Done!</b> {sent_count}/{len(posts)} posts bheje gaye ({label_esc})."
+            summary = f"<blockquote>✅ <b>Done</b> • {sent_count}/{len(posts)} • <i>{label_esc}</i></blockquote>"
 
-        try:
-            await status_msg.edit_text(summary, parse_mode=ParseMode.HTML)
-        except Exception:
-            await bot.send_message(chat_id=chat_id, text=summary, parse_mode=ParseMode.HTML)
+        await bot.send_message(chat_id=chat_id, text=summary, parse_mode=ParseMode.HTML)
 
     except Exception as e:
         scan_done = True
+        if context is not None:
+            clear_ephemeral_tracking(context, chat_id)
         logger.exception(f"Filtered scrape failed: {e}")
         try:
-            await status_msg.edit_text(f"❌ Error: {str(e)[:500]}")
+            await status_msg.edit_text(
+                f"<blockquote>❌ Error: <code>{html.escape(str(e)[:400])}</code></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
         except Exception:
             pass
     finally:
@@ -429,13 +521,13 @@ async def execute_filtered_scrape(
 
 
 # ===============================================================
-# HYBRID CHAT TEXT INPUT HANDLER
+# HYBRID CHAT TEXT INPUT HANDLER (Ephemeral Prompt Cleanup)
 # ===============================================================
 
 async def try_handle_filter_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """
-    Agar user forum select karke filter input state mein ho toh typed text parse karein.
-    Returns True agar message handle ho gaya, False agar normal message flow chalna chahiye.
+    Parse typed filter input when awaiting_filter state is active.
+    Deletes valid raw user input + old prompt card for minimal clutter.
     """
     user_data = getattr(context, "user_data", None)
     if not isinstance(user_data, dict):
@@ -457,13 +549,21 @@ async def try_handle_filter_text(update: Update, context: ContextTypes.DEFAULT_T
     expected_kind = awaiting.get("expected_kind")
     spec = parse_filter_input(message.text, expected_kind=expected_kind)
     if spec is None:
+        # Invalid input: keep user's text so they see what failed
         await message.reply_text(
             _invalid_input_hint(expected_kind),
             parse_mode=ParseMode.HTML,
         )
         return True
 
+    # Valid input: clean up user's typed text + old prompt menu
+    menu_msg_id = awaiting.get("menu_msg_id")
     clear_awaiting_filter(context)
+    await delete_message_safe(message)
+    if menu_msg_id:
+        await delete_message_id_safe(context.bot, message.chat_id, menu_msg_id)
+    await cleanup_ephemeral_msg(context, message.chat_id, exclude_msg_id=menu_msg_id)
+
     reply_to = (
         message.message_id
         if update.effective_chat and update.effective_chat.type != ChatType.PRIVATE
@@ -476,6 +576,7 @@ async def try_handle_filter_text(update: Update, context: ContextTypes.DEFAULT_T
         forum,
         spec,
         reply_to_message_id=reply_to,
+        context=context,
     )
     return True
 
@@ -546,22 +647,23 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await query.answer()
         return
 
+    chat_id = message.chat_id
+    msg_id = getattr(message, "message_id", None)
+
     if data == "noop":
         await query.answer()
         return
 
     if data == "fcancel":
         clear_awaiting_filter(context)
+        clear_ephemeral_tracking(context, chat_id)
         await query.answer("Cancelled")
-        try:
-            await query.edit_message_text("❌ Cancelled.")
-        except Exception:
-            pass
+        await delete_message_safe(message)
         return
 
     if data == "fstop":
         clear_awaiting_filter(context)
-        was_active = request_stop(message.chat_id)
+        was_active = request_stop(chat_id)
         await query.answer("Stopping..." if was_active else "No active scrape")
         return
 
@@ -576,16 +678,25 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             forums = await asyncio.to_thread(get_usable_forums)
         except Exception as e:
-            await query.edit_message_text(f"❌ Forums load nahi ho paaye: {str(e)[:300]}")
+            clear_ephemeral_tracking(context, chat_id)
+            await query.edit_message_text(
+                f"<blockquote>❌ Could not load forums: <code>{html.escape(str(e)[:250])}</code></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
             return
         if not forums:
-            await query.edit_message_text("❌ Koi usable video forum nahi mila.")
+            clear_ephemeral_tracking(context, chat_id)
+            await query.edit_message_text(
+                "<blockquote>❌ No usable video forums found.</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
             return
         register_forums(context, forums)
+        track_ephemeral_msg(context, chat_id, msg_id)
         markup, page, total_pages = build_forum_picker_keyboard(forums, page=page)
         await query.edit_message_text(
-            f"📂 <b>Usable Video Forums</b> (Page {page + 1}/{total_pages})\n\n"
-            "Neeche se koi forum chunein (ya manually koi forum/topic URL bhej dein):",
+            f"<blockquote>📂 <b>Video Forums</b> • Page {page + 1}/{total_pages}\n"
+            "<i>Select a forum or send any link:</i></blockquote>",
             parse_mode=ParseMode.HTML,
             reply_markup=markup,
         )
@@ -596,7 +707,6 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         fid = data.split(":", 1)[1]
         forum = get_registered_forum(context, fid)
         if not forum:
-            # Try refreshing forum list once agar cache/restart hua ho
             try:
                 forums = await asyncio.to_thread(get_usable_forums)
                 register_forums(context, forums)
@@ -604,11 +714,12 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
             except Exception:
                 forum = None
         if not forum:
-            await query.answer("Forum expire ho gaya — /forums dubara chalayein.", show_alert=True)
+            await query.answer("Session expired — run /forums", show_alert=True)
             return
 
         await query.answer()
-        _set_awaiting_filter(context, fid, expected_kind=None)
+        track_ephemeral_msg(context, chat_id, msg_id)
+        _set_awaiting_filter(context, fid, expected_kind=None, menu_msg_id=msg_id)
         await query.edit_message_text(
             _filter_menu_text(forum),
             parse_mode=ParseMode.HTML,
@@ -625,24 +736,36 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         _, fid, action = parts
         forum = get_registered_forum(context, fid)
         if not forum:
-            await query.answer("Session expire ho gaya — /forums chalayein.", show_alert=True)
+            await query.answer("Session expired — run /forums", show_alert=True)
             return
 
         await query.answer()
         if action == "latest5":
             clear_awaiting_filter(context)
             await execute_filtered_scrape(
-                context.bot, message.chat_id, user.id, forum, make_latest_filter(5), status_msg=message
+                context.bot,
+                chat_id,
+                user.id,
+                forum,
+                make_latest_filter(5),
+                status_msg=message,
+                context=context,
             )
             return
         if action == "today":
             clear_awaiting_filter(context)
             await execute_filtered_scrape(
-                context.bot, message.chat_id, user.id, forum, make_today_filter(), status_msg=message
+                context.bot,
+                chat_id,
+                user.id,
+                forum,
+                make_today_filter(),
+                status_msg=message,
+                context=context,
             )
             return
         if action == "latestn":
-            _set_awaiting_filter(context, fid, expected_kind="latest_n")
+            _set_awaiting_filter(context, fid, expected_kind="latest_n", menu_msg_id=msg_id)
             await query.edit_message_text(
                 _subprompt_text(forum, "latest_n"),
                 parse_mode=ParseMode.HTML,
@@ -650,7 +773,7 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
         if action == "rel":
-            _set_awaiting_filter(context, fid, expected_kind="relative")
+            _set_awaiting_filter(context, fid, expected_kind="relative", menu_msg_id=msg_id)
             await query.edit_message_text(
                 _subprompt_text(forum, "relative"),
                 parse_mode=ParseMode.HTML,
@@ -658,7 +781,7 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
         if action == "trange":
-            _set_awaiting_filter(context, fid, expected_kind="time_range")
+            _set_awaiting_filter(context, fid, expected_kind="time_range", menu_msg_id=msg_id)
             await query.edit_message_text(
                 _subprompt_text(forum, "time_range"),
                 parse_mode=ParseMode.HTML,
@@ -666,7 +789,7 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
         if action == "drange":
-            _set_awaiting_filter(context, fid, expected_kind="date_range")
+            _set_awaiting_filter(context, fid, expected_kind="date_range", menu_msg_id=msg_id)
             await query.edit_message_text(
                 _subprompt_text(forum, "date_range"),
                 parse_mode=ParseMode.HTML,
@@ -683,7 +806,7 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         _, fid, preset = parts
         forum = get_registered_forum(context, fid)
         if not forum:
-            await query.answer("Session expire ho gaya — /forums chalayein.", show_alert=True)
+            await query.answer("Session expired — run /forums", show_alert=True)
             return
 
         spec = _preset_to_filter_spec(preset)
@@ -694,7 +817,13 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await query.answer()
         clear_awaiting_filter(context)
         await execute_filtered_scrape(
-            context.bot, message.chat_id, user.id, forum, spec, status_msg=message
+            context.bot,
+            chat_id,
+            user.id,
+            forum,
+            spec,
+            status_msg=message,
+            context=context,
         )
         return
 

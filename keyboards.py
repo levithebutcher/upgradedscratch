@@ -16,7 +16,7 @@ def _short_label(text: str, max_len: int = 24) -> str:
 
 def build_start_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📂 Browse Usable Forums", callback_data="fp:0")],
+        [InlineKeyboardButton("📂 Browse Forums", callback_data="fp:0")],
     ])
 
 
@@ -59,8 +59,8 @@ def build_filter_menu_keyboard(forum_id: str, include_back: bool = True) -> Inli
             InlineKeyboardButton("🔢 Latest N", callback_data=f"fm:{forum_id}:latestn"),
         ],
         [
-            InlineKeyboardButton("📅 Today (Aaj)", callback_data=f"fm:{forum_id}:today"),
-            InlineKeyboardButton("⏱️ Last X Hours", callback_data=f"fm:{forum_id}:rel"),
+            InlineKeyboardButton("📅 Today", callback_data=f"fm:{forum_id}:today"),
+            InlineKeyboardButton("⏱️ Last Hours", callback_data=f"fm:{forum_id}:rel"),
         ],
         [
             InlineKeyboardButton("🕒 Time Range", callback_data=f"fm:{forum_id}:trange"),
@@ -69,7 +69,7 @@ def build_filter_menu_keyboard(forum_id: str, include_back: bool = True) -> Inli
     ]
     footer = []
     if include_back:
-        footer.append(InlineKeyboardButton("🔙 Forums List", callback_data="fp:0"))
+        footer.append(InlineKeyboardButton("🔙 Forums", callback_data="fp:0"))
     footer.append(InlineKeyboardButton("❌ Cancel", callback_data="fcancel"))
     rows.append(footer)
     return InlineKeyboardMarkup(rows)

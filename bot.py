@@ -2,7 +2,7 @@
 # ---------------------------------------------------------------
 # Main entry point.
 # Commands: /start, /forums, /mode, /priority, /status, /stop, /polling
-# Message handler: URL ya hybrid filter input handle karta hai
+# Message handler: URL or hybrid filter input handler
 # JobQueue: polling setup + restart persistence
 # ---------------------------------------------------------------
 
@@ -63,7 +63,11 @@ from forum_handlers import (
     show_filter_menu_for_url,
     try_handle_filter_text,
     clear_awaiting_filter,
+    cleanup_ephemeral_msg,
+    delete_message_safe,
+    is_chat_busy,
     request_stop,
+    track_ephemeral_msg,
 )
 
 # ===============================================================
@@ -79,7 +83,7 @@ _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 
 
 def _extract_first_url(text: str) -> str | None:
-    """Message text se pehla HTTP/HTTPS URL nikaalein."""
+    """Extract first HTTP/HTTPS URL from message text."""
     match = _URL_IN_TEXT_RE.search(text or "")
     if not match:
         return None
@@ -95,35 +99,27 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not message or not user:
         return
 
+    chat_id = message.chat_id
     clear_awaiting_filter(context)
+    if not is_chat_busy(chat_id):
+        await cleanup_ephemeral_msg(context, chat_id)
+
     settings = get_user_settings(user.id)
     mode = settings["mode"]
     priority = " > ".join(settings["priority"][:4])
 
     text = (
-        "👋 <b>Welcome!</b>\n\n"
-        "Main <b>dropmms</b> aur uske mirror sites se streaming links nikaal kar deta hoon.\n\n"
-        "📌 <b>Kaise use karein:</b>\n"
-        "• <code>/forums</code> dabakar usable video forums list se choose karein\n"
-        "• Ya seedha koi post (<code>/topic/</code>) ya forum (<code>/forum/</code>) link bhejein\n\n"
-        f"⚙️ <b>Aapki settings:</b>\n"
-        f"• Mode: <code>{mode}</code>\n"
-        f"• Top Priority: <code>{priority}</code>\n\n"
-        "🔧 <b>Commands:</b>\n"
-        "/forums — usable video forums list & time/date filters\n"
-        "/mode poster — thumbnail + title + link\n"
-        "/mode direct — sirf streaming link\n"
-        "/priority streamtape doodstream vidara — priority set karein\n"
-        "/status — current settings dekhein\n"
-        "/stop — active scraping rokein\n"
-        "/polling on — auto polling on karein (Admin)\n"
-        "/polling off — auto polling off karein (Admin)"
+        "<blockquote>🤖 <b>DropMMS Bot</b>\n"
+        "<i>Send a /topic/ or /forum/ URL, or browse below.</i>\n\n"
+        f"⚙️ Mode: <code>{mode}</code> • Priority: <code>{priority}</code></blockquote>"
     )
-    await message.reply_text(
+    sent = await message.reply_text(
         text,
         parse_mode=ParseMode.HTML,
         reply_markup=build_start_menu_keyboard(),
     )
+    if not is_chat_busy(chat_id):
+        track_ephemeral_msg(context, chat_id, getattr(sent, "message_id", None))
 
 
 # ===============================================================
@@ -139,8 +135,8 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not args:
         settings = get_user_settings(user.id)
         await message.reply_text(
-            f"Current mode: <code>{settings['mode']}</code>\n\n"
-            "Use: <code>/mode poster</code> ya <code>/mode direct</code>",
+            f"<blockquote>⚙️ <b>Mode:</b> <code>{settings['mode']}</code>\n"
+            "Use: <code>/mode poster</code> or <code>/mode direct</code></blockquote>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -148,7 +144,7 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mode = args[0].lower().strip()
     if mode not in ("poster", "direct"):
         await message.reply_text(
-            "❌ Invalid mode. Sirf <code>poster</code> ya <code>direct</code> use karein.",
+            "<blockquote>❌ Invalid mode. Use <code>poster</code> or <code>direct</code>.</blockquote>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -156,14 +152,13 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     set_user_mode(user.id, mode)
     if mode == "direct":
         await message.reply_text(
-            "✅ Mode set to <b>direct</b>.\n\n"
-            "⚠️ Note: Direct video mode abhi implement nahi hua. "
-            "Abhi poster jaisa hi kaam karega (streaming link text ke roop mein).",
+            "<blockquote>✅ Mode set to <b>direct</b>.\n"
+            "<i>Note: Direct video is not yet enabled; poster fallback applies.</i></blockquote>",
             parse_mode=ParseMode.HTML,
         )
     else:
         await message.reply_text(
-            "✅ Mode set to <b>poster</b>.",
+            "<blockquote>✅ Mode set to <b>poster</b>.</blockquote>",
             parse_mode=ParseMode.HTML,
         )
 
@@ -184,9 +179,8 @@ async def cmd_priority(update: Update, context: ContextTypes.DEFAULT_TYPE):
         settings = get_user_settings(user.id)
         priority = " > ".join(settings["priority"])
         await message.reply_text(
-            f"Current priority:\n<code>{priority}</code>\n\n"
-            "Use: <code>/priority streamtape doodstream vidara lplaygo</code>\n"
-            "(Jo pehle likhenge, woh sabse pehle try hoga)",
+            f"<blockquote>⚙️ <b>Priority:</b>\n<code>{priority}</code>\n\n"
+            "Use: <code>/priority streamtape doodstream vidara</code></blockquote>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -196,8 +190,8 @@ async def cmd_priority(update: Update, context: ContextTypes.DEFAULT_TYPE):
         p = raw_p.lower().strip()
         if p not in valid_providers:
             await message.reply_text(
-                f"❌ Invalid provider: <code>{html.escape(p)}</code>\n\n"
-                f"Valid providers: <code>{', '.join(DEFAULT_PRIORITY)}</code>",
+                f"<blockquote>❌ Invalid provider: <code>{html.escape(p)}</code>\n"
+                f"Valid: <code>{', '.join(DEFAULT_PRIORITY)}</code></blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -210,7 +204,7 @@ async def cmd_priority(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     set_user_priority(user.id, new_priority)
     await message.reply_text(
-        f"✅ Priority set:\n<code>{' > '.join(new_priority)}</code>",
+        f"<blockquote>✅ <b>Priority updated:</b>\n<code>{' > '.join(new_priority)}</code></blockquote>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -230,23 +224,25 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     job_queue = context.application.job_queue
     if job_queue is None:
-        polling_status = "UNAVAILABLE (install python-telegram-bot[job-queue])"
+        polling_status = "UNAVAILABLE"
     else:
         polling_jobs = job_queue.get_jobs_by_name("polling")
         polling_status = "ON" if polling_jobs else "OFF"
 
     lines = [
-        "⚙️ <b>Current Settings</b>",
-        "",
+        "⚙️ <b>Settings</b>",
         f"• Mode: <code>{mode}</code>",
         f"• Priority: <code>{priority}</code>",
         f"• Polling: <code>{polling_status}</code>",
     ]
     if is_admin(user.id):
         target = resolve_polling_chat_id()
-        lines.append(f"• Polling Target: <code>{target or 'Not set'}</code>")
+        lines.append(f"• Target: <code>{target or 'Not set'}</code>")
 
-    await message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await message.reply_text(
+        "<blockquote>" + "\n".join(lines) + "</blockquote>",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 # ===============================================================
@@ -257,16 +253,21 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not message:
         return
 
+    chat_id = message.chat_id
     clear_awaiting_filter(context)
-    was_active = request_stop(message.chat_id)
+    was_active = request_stop(chat_id)
 
     if was_active:
         await message.reply_text(
-            "🛑 <b>Scraping stopped.</b>\n\nActive extraction rok di gayi hai.",
+            "<blockquote>🛑 <b>Stopping active scrape...</b></blockquote>",
             parse_mode=ParseMode.HTML,
         )
     else:
-        await message.reply_text("ℹ️ Abhi koi active scraping nahi chal rahi.")
+        await cleanup_ephemeral_msg(context, chat_id)
+        await message.reply_text(
+            "<blockquote>ℹ️ No active scrape.</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 # ===============================================================
@@ -279,14 +280,16 @@ async def cmd_polling(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if not is_admin(user.id):
-        await message.reply_text("⛔ Yeh command sirf bot admins ke liye hai.")
+        await message.reply_text(
+            "<blockquote>⛔ Admin-only command.</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     job_queue = context.application.job_queue
     if job_queue is None:
         await message.reply_text(
-            "❌ JobQueue available nahi hai. "
-            "<code>pip install \"python-telegram-bot[job-queue]\"</code> run karein.",
+            "<blockquote>❌ JobQueue unavailable. Install <code>python-telegram-bot[job-queue]</code>.</blockquote>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -297,9 +300,9 @@ async def cmd_polling(update: Update, context: ContextTypes.DEFAULT_TYPE):
         status = "ON" if jobs else "OFF"
         target = resolve_polling_chat_id()
         await message.reply_text(
-            f"Polling is currently <b>{status}</b>.\n"
-            f"Target chat: <code>{target or 'Not set'}</code>\n\n"
-            "Use: <code>/polling on</code>, <code>/polling on here</code>, ya <code>/polling off</code>",
+            f"<blockquote>📡 <b>Polling:</b> <b>{status}</b>\n"
+            f"Target: <code>{target or 'Not set'}</code>\n"
+            "Use: <code>/polling on</code>, <code>/polling on here</code>, or <code>/polling off</code></blockquote>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -319,7 +322,7 @@ async def cmd_polling(update: Update, context: ContextTypes.DEFAULT_TYPE):
         existing = job_queue.get_jobs_by_name("polling")
         if existing:
             await message.reply_text(
-                f"✅ Polling already ON hai (Target: <code>{html.escape(str(target_chat_id))}</code>).",
+                f"<blockquote>✅ Polling already <b>ON</b> → <code>{html.escape(str(target_chat_id))}</code></blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -331,8 +334,8 @@ async def cmd_polling(update: Update, context: ContextTypes.DEFAULT_TYPE):
             name="polling",
         )
         await message.reply_text(
-            f"✅ Polling ON (Target: <code>{html.escape(str(target_chat_id))}</code>).\n"
-            f"Har {POLL_INTERVAL_SECONDS // 60} minute mein naye posts check honge.",
+            f"<blockquote>✅ Polling <b>ON</b> • Every {POLL_INTERVAL_SECONDS // 60}m → "
+            f"<code>{html.escape(str(target_chat_id))}</code></blockquote>",
             parse_mode=ParseMode.HTML,
         )
 
@@ -340,21 +343,27 @@ async def cmd_polling(update: Update, context: ContextTypes.DEFAULT_TYPE):
         set_polling_state(False)
         jobs = job_queue.get_jobs_by_name("polling")
         if not jobs:
-            await message.reply_text("Polling already OFF hai.")
+            await message.reply_text(
+                "<blockquote>ℹ️ Polling is already <b>OFF</b>.</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
             return
         for job in jobs:
             job.schedule_removal()
-        await message.reply_text("✅ Polling OFF.")
+        await message.reply_text(
+            "<blockquote>✅ Polling <b>OFF</b>.</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
 
     else:
         await message.reply_text(
-            "❌ Use: <code>/polling on</code>, <code>/polling on here</code>, ya <code>/polling off</code>",
+            "<blockquote>❌ Use: <code>/polling on</code>, <code>/polling on here</code>, or <code>/polling off</code></blockquote>",
             parse_mode=ParseMode.HTML,
         )
 
 
 # ===============================================================
-# MESSAGE HANDLER (URL ya hybrid chat filter input)
+# MESSAGE HANDLER (URL or hybrid chat filter input)
 # ===============================================================
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
@@ -365,24 +374,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raw_text = message.text.strip()
     url = _extract_first_url(raw_text)
 
-    # 1. Agar URL nahi hai, toh dekhein ki user filter prompt ka jawab de raha hai ya nahi
+    # 1. Non-URL input: check active filter prompt first
     if not url:
         if await try_handle_filter_text(update, context):
             return
         await message.reply_text(
-            "❌ Kripya ek valid URL bhejein ya <code>/forums</code> use karein.",
+            "<blockquote>❌ Send a valid URL or use <code>/forums</code>.</blockquote>",
             parse_mode=ParseMode.HTML,
             reply_markup=build_start_menu_keyboard(),
         )
         return
 
-    # URL mila hai -> koi purana filter wait state ho toh clear karein
+    # URL received -> clear any stale filter prompt state
     clear_awaiting_filter(context)
 
     if not is_valid_dropmms_url(url):
         domains_str = ", ".join(SITE_DOMAINS[:4]) + ", ..."
         await message.reply_text(
-            f"❌ Abhi sirf <b>dropmms</b> aur uske mirror domains ({html.escape(domains_str)}) support hain.",
+            f"<blockquote>❌ Unsupported domain. Supported: <code>{html.escape(domains_str)}</code></blockquote>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -399,7 +408,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ============ Case 1: Post link (/topic/) ============
     if is_topic_url(url):
-        status_msg = await message.reply_text("🔍 Post se streaming links nikaal raha hoon...")
+        if not is_chat_busy(chat_id):
+            await cleanup_ephemeral_msg(context, chat_id)
+        status_msg = await message.reply_text(
+            "<blockquote>⏳ Extracting links...</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
         try:
             details = await asyncio.to_thread(get_post_details, url, priority=priority)
             await send_formatted_post(
@@ -409,13 +423,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 mode=mode,
                 reply_to_message_id=reply_to,
             )
-            try:
-                await status_msg.delete()
-            except Exception:
-                pass
+            # Ephemeral progress cleanup: delete status message after post card delivery
+            await delete_message_safe(status_msg)
         except Exception as e:
             logger.exception(f"Post scrape failed: {e}")
-            await status_msg.edit_text(f"❌ Error: {str(e)[:500]}")
+            await status_msg.edit_text(
+                f"<blockquote>❌ Error: <code>{html.escape(str(e)[:400])}</code></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
 
     # ============ Case 2: Forum page link (/forum/) ============
     elif is_forum_url(url):
@@ -423,7 +438,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     else:
         await message.reply_text(
-            "❌ Yeh link samajh nahi aaya. Kripya <code>/topic/...</code> ya <code>/forum/...</code> ka link bhejein (ya <code>/forums</code> chalayein).",
+            "<blockquote>❌ Send a <code>/topic/</code> or <code>/forum/</code> URL, or use <code>/forums</code>.</blockquote>",
             parse_mode=ParseMode.HTML,
         )
 
@@ -441,7 +456,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 
 def start_health_server():
-    """Agar PORT env var set ho (jaise Render/Cloud Run par), toh HTTP 200 health server start karein."""
+    """Start HTTP 200 health server when PORT env var is set (Render / Cloud Run)."""
     port_str = os.getenv("PORT", "").strip()
     if not port_str:
         return None
@@ -474,16 +489,16 @@ def start_health_server():
 
 
 async def post_init(app: Application) -> None:
-    """Startup setup: commands register karein, first-run mark karein, aur saved polling resume karein."""
+    """Register commands, run first-run setup, and resume saved polling state."""
     try:
         await app.bot.set_my_commands([
-            BotCommand("start", "Bot welcome & help"),
-            BotCommand("forums", "Usable video forums list & filters"),
-            BotCommand("mode", "Output mode set karein (poster/direct)"),
-            BotCommand("priority", "Streaming provider priority set karein"),
-            BotCommand("status", "Current settings aur polling status dekhein"),
-            BotCommand("stop", "Active scraping rokein"),
-            BotCommand("polling", "Auto polling on/off karein (Admin)"),
+            BotCommand("start", "Welcome & quick menu"),
+            BotCommand("forums", "Browse video forums & filters"),
+            BotCommand("mode", "Set output mode (poster/direct)"),
+            BotCommand("priority", "Set provider priority"),
+            BotCommand("status", "View settings & polling status"),
+            BotCommand("stop", "Stop active scraping"),
+            BotCommand("polling", "Toggle auto polling (Admin)"),
         ])
     except Exception as e:
         logger.warning(f"Could not register bot commands: {e}")
@@ -511,10 +526,10 @@ async def post_init(app: Application) -> None:
 # ===============================================================
 def main():
     if not BOT_TOKEN or BOT_TOKEN == "YAHAN_APNA_TOKEN_DAALEIN":
-        logger.error("BOT_TOKEN set nahi hai! .env ya config.py mein daalein.")
+        logger.error("BOT_TOKEN missing in .env or config.py.")
         sys.exit(1)
 
-    logger.info("Bot start ho raha hai...")
+    logger.info("Starting bot...")
 
     app = (
         Application.builder()
@@ -536,7 +551,7 @@ def main():
     # Inline button callbacks
     app.add_handler(CallbackQueryHandler(handle_forum_callback))
 
-    # Message handler (edited messages ignore karein)
+    # Message handler (ignore edited messages)
     app.add_handler(
         MessageHandler(
             filters.TEXT & ~filters.COMMAND & ~filters.UpdateType.EDITED_MESSAGE,
