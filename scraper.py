@@ -45,6 +45,12 @@ except ImportError:
     cloudscraper = None
     HAS_CLOUDSCRAPER = False
 
+try:
+    import lxml  # noqa: F401
+    _BS_PARSER = "lxml"
+except ImportError:
+    _BS_PARSER = "html.parser"
+
 from config import (
     BASE_URL,
     MIRROR_DOMAINS,
@@ -88,6 +94,19 @@ _mirror_lock = threading.Lock()
 _working_mirror: str | None = None
 _failed_mirrors: dict[str, float] = {}
 _MIRROR_FAIL_TTL = 300.0  # seconds
+
+_thumb_cache_lock = threading.Lock()
+_failed_thumb_hosts: dict[str, float] = {}
+_failed_thumb_roots: dict[str, tuple[int, float]] = {}
+_THUMB_FAIL_TTL = 120.0  # seconds
+_THUMB_ROOT_STRIKES = 2
+_THUMB_CONNECT_TIMEOUT = 3
+_THUMB_READ_TIMEOUT = 5
+
+_post_cache_lock = threading.Lock()
+_post_details_cache: dict[str, tuple[float, dict]] = {}
+_POST_DETAILS_CACHE_TTL = 120.0  # seconds
+_POST_DETAILS_CACHE_MAX = 256
 
 _ANTIBOT_STATUSES = (403, 429, 503)
 _CF_BROWSERS = ("chrome131", "chrome124", "chrome120")
@@ -166,6 +185,22 @@ def _get_session() -> requests.Session:
         session.mount("http://", adapter)
         session.mount("https://", adapter)
         _thread_local.session = session
+    return session
+
+
+def _get_thumb_session() -> requests.Session:
+    """Thumbnails ke liye zero-retry fast requests.Session return karein."""
+    session = getattr(_thread_local, "thumb_session", None)
+    if session is None:
+        session = requests.Session()
+        session.headers.update(HEADERS)
+        if PROXIES:
+            session.proxies.update(PROXIES)
+
+        adapter = HTTPAdapter(max_retries=Retry(total=0), pool_connections=10, pool_maxsize=20)
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        _thread_local.thumb_session = session
     return session
 
 
@@ -267,11 +302,14 @@ def _http_get(
     *,
     headers: dict | None = None,
     timeout: int = REQUEST_TIMEOUT,
+    connect_timeout: int | None = None,
     allow_proxy: bool = True,
+    use_thumb_session: bool = False,
+    antibot_fallback: bool = True,
 ):
     """
     Multi-tier GET:
-      1) Fast direct requests.Session
+      1) Fast direct requests.Session (or zero-retry thumb session)
       2) Anti-bot status (403/429/503) par curl_cffi -> cloudscraper fallback
       3) Optional SCRAPER_PROXIES fallback agar direct block ho
     """
@@ -282,9 +320,10 @@ def _http_get(
     if headers:
         fetch_headers.update(headers)
 
-    session = _get_session()
-    resp = session.get(url, headers=fetch_headers, timeout=(min(CONNECT_TIMEOUT, timeout), timeout))
-    if resp.status_code in _ANTIBOT_STATUSES:
+    session = _get_thumb_session() if use_thumb_session else _get_session()
+    c_timeout = min(connect_timeout or CONNECT_TIMEOUT, timeout)
+    resp = session.get(url, headers=fetch_headers, timeout=(c_timeout, timeout))
+    if antibot_fallback and resp.status_code in _ANTIBOT_STATUSES:
         cf_resp = _try_cf_get(url, fetch_headers, timeout=timeout, use_proxy=False)
         if cf_resp is not None and cf_resp.status_code < 400:
             return cf_resp
@@ -408,7 +447,7 @@ def _fetch_single(url: str) -> tuple[BeautifulSoup, str]:
     try:
         resp = _http_get(url, timeout=REQUEST_TIMEOUT, allow_proxy=True)
         resp.raise_for_status()
-        return BeautifulSoup(resp.text, "html.parser"), str(resp.url)
+        return BeautifulSoup(resp.text, _BS_PARSER), str(resp.url)
     except requests.exceptions.Timeout as e:
         raise RuntimeError(f"Connection timeout ({REQUEST_TIMEOUT}s)") from e
     except requests.exceptions.ConnectionError as e:
@@ -822,7 +861,7 @@ def optimize_image_for_telegram(data: bytes) -> bytes:
 def _resolve_image_viewer_url(viewer_url: str, html_text: str) -> str | None:
     """Image-host viewer webpage se direct image URL extract karein."""
     try:
-        soup = BeautifulSoup(html_text, "html.parser")
+        soup = BeautifulSoup(html_text, _BS_PARSER)
         for attrs in ({"property": "og:image"}, {"name": "og:image"}, {"name": "twitter:image"}):
             tag = soup.find("meta", attrs=attrs)
             if tag and tag.get("content"):
@@ -846,6 +885,85 @@ def _resolve_image_viewer_url(viewer_url: str, html_text: str) -> str | None:
     return None
 
 
+def _thumb_root_domain(host: str) -> str:
+    """Hostname se normalized root domain nikaalein (multi-part TLD guard ke saath)."""
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 2:
+        return host
+    if len(parts) >= 3 and parts[-2] in ("co", "com", "net", "org", "edu", "gov") and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def _is_thumb_host_blocked(url: str) -> bool:
+    """Recently failed image host ya multi-strike root domain ko fast-skip karein."""
+    host = _extract_hostname(url)
+    if not host:
+        return False
+    root = _thumb_root_domain(host)
+    now = time.monotonic()
+    with _thumb_cache_lock:
+        ts = _failed_thumb_hosts.get(host)
+        if ts is not None:
+            if (now - ts) < _THUMB_FAIL_TTL:
+                return True
+            _failed_thumb_hosts.pop(host, None)
+        root_entry = _failed_thumb_roots.get(root)
+        if root_entry is not None:
+            strikes, rts = root_entry
+            if (now - rts) >= _THUMB_FAIL_TTL:
+                _failed_thumb_roots.pop(root, None)
+            elif strikes >= _THUMB_ROOT_STRIKES:
+                return True
+    return False
+
+
+def _record_thumb_host_result(url: str, ok: bool) -> None:
+    """Image host success/failure track karein taaki dead CDNs par 96s waste na ho."""
+    host = _extract_hostname(url)
+    if not host:
+        return
+    root = _thumb_root_domain(host)
+    now = time.monotonic()
+    with _thumb_cache_lock:
+        if ok:
+            _failed_thumb_hosts.pop(host, None)
+            _failed_thumb_roots.pop(root, None)
+            return
+        _failed_thumb_hosts[host] = now
+        prev = _failed_thumb_roots.get(root)
+        if prev is None or (now - prev[1]) >= _THUMB_FAIL_TTL:
+            _failed_thumb_roots[root] = (1, now)
+        else:
+            _failed_thumb_roots[root] = (prev[0] + 1, now)
+
+
+def _fetch_thumb_url(url: str, referer: str | None = None):
+    """Fast zero-retry thumbnail fetch with fail-TTL host tracking."""
+    if _is_thumb_host_blocked(url):
+        return None
+    req_headers = {"Referer": referer} if referer else None
+    try:
+        resp = _http_get(
+            url,
+            headers=req_headers,
+            timeout=_THUMB_READ_TIMEOUT,
+            connect_timeout=_THUMB_CONNECT_TIMEOUT,
+            allow_proxy=False,
+            use_thumb_session=True,
+            antibot_fallback=False,
+        )
+    except Exception as e:
+        _record_thumb_host_result(url, False)
+        logger.debug(f"Thumbnail fetch error for {url}: {e}")
+        return None
+
+    if resp.status_code in (403, 429) or resp.status_code >= 500:
+        _record_thumb_host_result(url, False)
+        return None
+    return resp
+
+
 def download_image_bytes(image_url: str, referer: str | None = None) -> bytes | None:
     """
     Thumbnail URL ko memory mein download karke validate aur optimize karein.
@@ -853,15 +971,15 @@ def download_image_bytes(image_url: str, referer: str | None = None) -> bytes | 
     """
     if not image_url or not isinstance(image_url, str):
         return None
-    req_headers = {"Referer": referer} if referer else None
 
     try:
-        resp = _http_get(image_url, headers=req_headers, timeout=min(12, REQUEST_TIMEOUT), allow_proxy=False)
-        if resp.status_code != 200 or not resp.content:
+        resp = _fetch_thumb_url(image_url, referer=referer)
+        if resp is None or resp.status_code != 200 or not resp.content:
             return None
 
         if len(resp.content) <= _MAX_THUMB_BYTES and is_valid_image_bytes(resp.content):
             if is_valid_thumbnail_image(resp.content):
+                _record_thumb_host_result(image_url, True)
                 return optimize_image_for_telegram(resp.content)
             return None
 
@@ -869,18 +987,16 @@ def download_image_bytes(image_url: str, referer: str | None = None) -> bytes | 
         if "text/html" in content_type or resp.content[:1] == b"<":
             direct_url = _resolve_image_viewer_url(image_url, resp.text)
             if direct_url and direct_url != image_url:
-                direct_resp = _http_get(
-                    direct_url,
-                    headers={"Referer": image_url},
-                    timeout=min(12, REQUEST_TIMEOUT),
-                    allow_proxy=False,
-                )
+                direct_resp = _fetch_thumb_url(direct_url, referer=image_url)
                 if (
-                    direct_resp.status_code == 200
+                    direct_resp is not None
+                    and direct_resp.status_code == 200
                     and len(direct_resp.content) <= _MAX_THUMB_BYTES
                     and is_valid_image_bytes(direct_resp.content)
                     and is_valid_thumbnail_image(direct_resp.content)
                 ):
+                    _record_thumb_host_result(direct_url, True)
+                    _record_thumb_host_result(image_url, True)
                     return optimize_image_for_telegram(direct_resp.content)
     except Exception as e:
         logger.debug(f"Could not download thumbnail bytes from {image_url}: {e}")
@@ -1349,14 +1465,73 @@ def get_usable_forums(force_refresh: bool = False) -> list[dict]:
     return result
 
 
+def _post_cache_key(post_url: str) -> str:
+    """Mirror-agnostic cache key (topic ID ya normalized path)."""
+    try:
+        path = (urlparse(post_url).path or "").rstrip("/").lower()
+    except Exception:
+        return post_url
+    m = _TOPIC_ID_RE.search(path + "/")
+    if m:
+        return f"topic:{m.group(1)}"
+    return path or post_url
+
+
+def clear_caches() -> None:
+    """Scraper runtime caches clear karein (forums, post details, failed thumb hosts)."""
+    global _forums_cache_data, _forums_cache_ts
+    with _forums_cache_lock:
+        _forums_cache_data = []
+        _forums_cache_ts = 0.0
+    with _post_cache_lock:
+        _post_details_cache.clear()
+    with _thumb_cache_lock:
+        _failed_thumb_hosts.clear()
+        _failed_thumb_roots.clear()
+
+
+def _copy_grouped_links(grouped: dict) -> dict:
+    """Shallow-copy grouped provider dict lists so callers cannot mutate cached lists."""
+    return {k: list(v) for k, v in grouped.items()}
+
+
+def _build_post_details_payload(
+    base: dict,
+    priority: list,
+    forum_name: str | None,
+    dt_ist,
+) -> dict:
+    """Cached parsed post payload par caller ki priority aur metadata apply karein."""
+    final_forum = base["forum_name"] or (_shorten_forum_name(forum_name) if forum_name else None)
+    final_dt = base["dt_ist"] or dt_ist
+    date_str = final_dt.strftime("%d %b %Y") if final_dt else None
+    time_str = (final_dt.strftime("%I:%M %p").lstrip("0") + " IST") if final_dt else None
+    grouped = _copy_grouped_links(base["all_grouped"])
+    provider, selected_links = _select_links_by_priority(grouped, priority)
+    return {
+        "title": base["title"],
+        "forum_name": final_forum,
+        "dt_ist": final_dt,
+        "date_str": date_str,
+        "time_str": time_str,
+        "thumbnail": base["thumbnail"],
+        "thumbnail_candidates": list(base["thumbnail_candidates"]),
+        "post_url": base["post_url"],
+        "provider": provider,
+        "streaming_links": selected_links,
+        "all_grouped": grouped,
+    }
+
+
 def get_post_details(
     post_url: str,
     priority: list = None,
     forum_name: str | None = None,
     dt_ist=None,
+    force_refresh: bool = False,
 ) -> dict:
     """
-    Post page se details nikaalein.
+    Post page se details nikaalein (short TTL cache ke saath).
     Returns:
     {
       "title": str,
@@ -1372,37 +1547,49 @@ def get_post_details(
       "all_grouped": dict,
     }
     """
+    if priority is None:
+        priority = DEFAULT_PRIORITY
+
+    cache_key = _post_cache_key(post_url)
+    now = time.monotonic()
+    if not force_refresh:
+        with _post_cache_lock:
+            entry = _post_details_cache.get(cache_key)
+            if entry is not None:
+                ts, cached_base = entry
+                if (now - ts) < _POST_DETAILS_CACHE_TTL:
+                    return _build_post_details_payload(cached_base, priority, forum_name, dt_ist)
+                _post_details_cache.pop(cache_key, None)
+
     soup, resolved_url = _fetch_soup(post_url)
 
     title = _extract_title(soup)
     extracted_forum = _extract_forum_name(soup)
-    final_forum = extracted_forum or (_shorten_forum_name(forum_name) if forum_name else None)
-    final_dt = _extract_post_datetime_ist(soup) or dt_ist
-    date_str = final_dt.strftime("%d %b %Y") if final_dt else None
-    time_str = (final_dt.strftime("%I:%M %p").lstrip("0") + " IST") if final_dt else None
-
+    final_dt = _extract_post_datetime_ist(soup)
     thumbnail_candidates = _extract_thumbnail_candidates(soup, resolved_url)
     thumbnail = thumbnail_candidates[0] if thumbnail_candidates else None
     grouped = _extract_streaming_links(soup, resolved_url)
 
-    if priority is None:
-        priority = DEFAULT_PRIORITY
-
-    provider, selected_links = _select_links_by_priority(grouped, priority)
-
-    return {
+    base_payload = {
         "title": title,
-        "forum_name": final_forum,
+        "forum_name": extracted_forum,
         "dt_ist": final_dt,
-        "date_str": date_str,
-        "time_str": time_str,
         "thumbnail": thumbnail,
-        "thumbnail_candidates": thumbnail_candidates,
+        "thumbnail_candidates": list(thumbnail_candidates),
         "post_url": resolved_url,
-        "provider": provider,
-        "streaming_links": selected_links,
-        "all_grouped": grouped,
+        "all_grouped": _copy_grouped_links(grouped),
     }
+    now = time.monotonic()
+    with _post_cache_lock:
+        expired = [k for k, (ts, _) in _post_details_cache.items() if (now - ts) >= _POST_DETAILS_CACHE_TTL]
+        for k in expired:
+            _post_details_cache.pop(k, None)
+        while len(_post_details_cache) >= _POST_DETAILS_CACHE_MAX:
+            oldest_key = min(_post_details_cache, key=lambda k: _post_details_cache[k][0])
+            _post_details_cache.pop(oldest_key, None)
+        _post_details_cache[cache_key] = (now, base_payload)
+
+    return _build_post_details_payload(base_payload, priority, forum_name, dt_ist)
 
 
 def is_topic_url(url: str) -> bool:

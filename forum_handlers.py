@@ -28,7 +28,7 @@ from keyboards import (
     build_stop_keyboard,
     build_time_range_keyboard,
 )
-from polling import send_formatted_post, _call_with_retry_after
+from polling import prefetch_post_thumbnail, send_formatted_post, _call_with_retry_after
 from scraper import get_filtered_forum_posts, get_post_details, get_usable_forums
 from storage import get_user_settings
 from time_filters import (
@@ -48,6 +48,61 @@ logger = logging.getLogger(__name__)
 # Per-chat scrape state
 _active_scrapes: set[int] = set()
 _cancelled_chats: set[int] = set()
+_PREFETCH_CONCURRENCY = 4
+
+
+async def _send_post_error(bot, chat_id: int | str, url: str) -> None:
+    """Single post failure notice safely bhejein."""
+    try:
+        await _call_with_retry_after(
+            lambda u=url: bot.send_message(
+                chat_id=chat_id,
+                text=f"<blockquote>❌ Failed: <code>{html.escape(u)}</code></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+        )
+    except TelegramError:
+        pass
+
+
+async def _prefetch_single_post(
+    sem: asyncio.Semaphore,
+    post: dict,
+    *,
+    priority: list,
+    forum_title: str | None,
+    cancel_check,
+) -> dict:
+    """Bounded concurrency ke saath single post ke details aur thumbnail prefetch karein."""
+    async with sem:
+        if cancel_check():
+            return {"cancelled": True, "url": post["url"]}
+        try:
+            details = await asyncio.to_thread(
+                get_post_details,
+                post["url"],
+                priority=priority,
+                forum_name=forum_title,
+                dt_ist=post.get("dt_ist"),
+            )
+            if cancel_check():
+                return {"cancelled": True, "url": post["url"]}
+            image_bytes = await prefetch_post_thumbnail(details, cancel_check=cancel_check)
+            return {
+                "cancelled": False,
+                "url": post["url"],
+                "details": details,
+                "image_bytes": image_bytes,
+                "error": None,
+            }
+        except Exception as e:
+            return {
+                "cancelled": False,
+                "url": post["url"],
+                "details": None,
+                "image_bytes": None,
+                "error": e,
+            }
 
 
 def is_chat_busy(chat_id: int) -> bool:
@@ -491,43 +546,53 @@ async def execute_filtered_scrape(
         )
 
         sent_count = 0
-        for i, post in enumerate(posts):
-            if cancel_fn():
-                break
-            try:
-                details = await asyncio.to_thread(
-                    get_post_details,
-                    post["url"],
+        sem = asyncio.Semaphore(_PREFETCH_CONCURRENCY)
+        forum_title_raw = forum.get("title")
+        fetch_tasks = [
+            asyncio.create_task(
+                _prefetch_single_post(
+                    sem,
+                    post,
                     priority=priority,
-                    forum_name=forum.get("title"),
-                    dt_ist=post.get("dt_ist"),
-                )
-                if cancel_fn():
-                    break
-                await send_formatted_post(
-                    bot,
-                    chat_id,
-                    details,
-                    mode=mode,
-                    reply_to_message_id=reply_to_message_id,
+                    forum_title=forum_title_raw,
                     cancel_check=cancel_fn,
                 )
-                sent_count += 1
-            except Exception as e:
-                logger.error(f"Failed to process {post['url']}: {e}")
-                if not cancel_fn():
-                    try:
-                        await _call_with_retry_after(
-                            lambda u=post["url"]: bot.send_message(
-                                chat_id=chat_id,
-                                text=f"<blockquote>❌ Failed: <code>{html.escape(u)}</code></blockquote>",
-                                parse_mode=ParseMode.HTML,
-                            )
-                        )
-                    except TelegramError:
-                        pass
-            if i < len(posts) - 1 and not cancel_fn():
-                await asyncio.sleep(0.4)
+            )
+            for post in posts
+        ]
+
+        try:
+            for i, task in enumerate(fetch_tasks):
+                if cancel_fn():
+                    break
+                bundle = await task
+                if cancel_fn() or bundle.get("cancelled"):
+                    break
+                try:
+                    if bundle.get("error") is not None:
+                        raise bundle["error"]
+                    await send_formatted_post(
+                        bot,
+                        chat_id,
+                        bundle["details"],
+                        mode=mode,
+                        reply_to_message_id=reply_to_message_id,
+                        cancel_check=cancel_fn,
+                        prefetched_image=bundle["image_bytes"],
+                    )
+                    sent_count += 1
+                except Exception as e:
+                    logger.error(f"Failed to process {bundle['url']}: {e}")
+                    if not cancel_fn():
+                        await _send_post_error(bot, chat_id, bundle["url"])
+                if i < len(fetch_tasks) - 1 and not cancel_fn():
+                    await asyncio.sleep(0.25)
+        finally:
+            pending = [t for t in fetch_tasks if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
         # Ephemeral cleanup: delete top progress message so posts stay clean
         status_msg_deleted = True

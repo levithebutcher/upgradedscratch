@@ -103,6 +103,32 @@ async def _send_text_chunks(
         )
 
 
+_IMAGE_NOT_PREFETCHED = object()
+_MAX_THUMB_CANDIDATES = 4
+
+
+async def prefetch_post_thumbnail(
+    details: dict,
+    cancel_check: Callable[[], bool] | None = None,
+) -> bytes | None:
+    """Post ke top thumbnail candidates ko fast sequential fallback se prefetch karein."""
+    post_url = details.get("post_url")
+    candidates = list(details.get("thumbnail_candidates") or [])
+    if not candidates and details.get("thumbnail"):
+        candidates = [details["thumbnail"]]
+
+    for cand_url in candidates[:_MAX_THUMB_CANDIDATES]:
+        if cancel_check and cancel_check():
+            return None
+        try:
+            image_bytes = await asyncio.to_thread(download_image_bytes, cand_url, post_url)
+            if image_bytes:
+                return image_bytes
+        except Exception:
+            continue
+    return None
+
+
 async def send_formatted_post(
     bot: Bot,
     chat_id: int | str,
@@ -110,6 +136,7 @@ async def send_formatted_post(
     mode: str = "poster",
     reply_to_message_id: int | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    prefetched_image: bytes | None | object = _IMAGE_NOT_PREFETCHED,
 ) -> None:
     """
     Formatted post ko validated thumbnail ke saath (ya detached photo + text chunks) bhejein.
@@ -118,22 +145,10 @@ async def send_formatted_post(
         return
 
     text = format_post(details, mode=mode)
-    post_url = details.get("post_url")
-
-    candidates = list(details.get("thumbnail_candidates") or [])
-    if not candidates and details.get("thumbnail"):
-        candidates = [details["thumbnail"]]
-
-    image_bytes = None
-    for cand_url in candidates[:8]:
-        if cancel_check and cancel_check():
-            return
-        try:
-            image_bytes = await asyncio.to_thread(download_image_bytes, cand_url, post_url)
-            if image_bytes:
-                break
-        except Exception:
-            continue
+    if prefetched_image is _IMAGE_NOT_PREFETCHED:
+        image_bytes = await prefetch_post_thumbnail(details, cancel_check=cancel_check)
+    else:
+        image_bytes = prefetched_image
 
     if cancel_check and cancel_check():
         return
