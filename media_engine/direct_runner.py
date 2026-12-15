@@ -595,9 +595,10 @@ async def _prepare_first_post_chunk(
 ) -> dict:
     """
     Resolve & download first uploadable chunk across priority groups.
-    Smart Upgrade: if priority #1 has any deleted/failed links AND another priority group
-    has strictly MORE working links (e.g. 2/4 Streamtape -> 4/4 Vidara), automatically switch
-    before downloading any video bytes.
+    Minimum Expired + Merged Link Support:
+    If Priority #1 has >= 1 expired/failed links, probe all fallback providers (including
+    1-link merged uploads!) and select the provider with the fewest expired links
+    (0 expired / 100% intact wins immediately).
     """
     post_dir.mkdir(parents=True, exist_ok=True)
     groups = post.get("priority_groups") or []
@@ -635,23 +636,29 @@ async def _prepare_first_post_chunk(
                 return f"{prov}: {_short_reason(val)}"
         return ""
 
+    def _provider_rank(ok_cnt: int, total_cnt: int, idx: int) -> tuple:
+        exp_cnt = max(0, total_cnt - ok_cnt)
+        ratio = (ok_cnt / total_cnt) if total_cnt > 0 else 0.0
+        return (0 if ok_cnt > 0 else 1, exp_cnt, -ratio, -ok_cnt, idx)
+
     tested_indices: set[int] = {0}
     best_g_idx = 0
     best_slice = g0_slice
     best_map = g0_map
     best_ok = _ok_count(g0_map)
+    best_rank = _provider_rank(best_ok, len(g0_slice), 0)
     err0 = _first_err(g0["provider"], g0_map)
     if err0:
         last_group_error = err0
 
-    # If Priority #1 has missing/dead links and fallbacks can supply strictly more videos, check them!
+    # If Priority #1 has ANY expired/failed links, check ALL fallbacks (including 1-link merged videos)
     if best_ok < len(g0_slice) and len(groups) > 1:
         for g_idx in range(1, len(groups)):
             if cancel_event.is_set():
                 return {"has_groups": True, "cancelled": True, "post_thumb": post_thumb}
             cand_grp = groups[g_idx]
             cand_slice = list(enumerate(cand_grp["links"][:10], 1))
-            if len(cand_slice) <= best_ok:
+            if not cand_slice:
                 continue
 
             if ui_enabled[0]:
@@ -670,11 +677,12 @@ async def _prepare_first_post_chunk(
                 return {"has_groups": True, "cancelled": True, "post_thumb": post_thumb}
 
             cand_ok = _ok_count(cand_map)
+            cand_rank = _provider_rank(cand_ok, len(cand_slice), g_idx)
             cand_err = _first_err(cand_grp["provider"], cand_map)
             if cand_err:
                 last_group_error = cand_err
 
-            if cand_ok > best_ok:
+            if cand_rank < best_rank:
                 logger.info(
                     f"Upgraded provider for '{title[:40]}': "
                     f"{groups[best_g_idx]['provider']} ({best_ok}/{len(best_slice)}) -> "
@@ -684,7 +692,9 @@ async def _prepare_first_post_chunk(
                 best_slice = cand_slice
                 best_map = cand_map
                 best_ok = cand_ok
-                if best_ok == len(cand_slice) and best_ok >= len(g0_slice):
+                best_rank = cand_rank
+                # First fallback with 0 expired links (100% intact, merged or multi-part) wins immediately
+                if cand_ok > 0 and cand_ok == len(cand_slice):
                     break
 
     # Build download order: winning resolved group first, then any untested remaining fallbacks
