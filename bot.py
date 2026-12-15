@@ -9,6 +9,7 @@
 import asyncio
 import html
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import sys
@@ -17,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telegram import BotCommand, Update
 from telegram.constants import ChatType, ParseMode
-from telegram.error import BadRequest, Conflict
+from telegram.error import BadRequest, Conflict, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -29,6 +30,7 @@ from telegram.ext import (
 
 from config import (
     BOT_TOKEN,
+    DATA_DIR,
     DEFAULT_PRIORITY,
     POLL_INTERVAL_SECONDS,
     POLL_TARGET_CHAT_ID,
@@ -71,12 +73,38 @@ from forum_handlers import (
 )
 
 # ===============================================================
-# LOGGING SETUP
+# LOGGING SETUP (Console + Rotating bot.log)
 # ===============================================================
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=getattr(logging, LOG_LEVEL, logging.INFO),
-)
+def _setup_logging() -> None:
+    log_dir = DATA_DIR or os.path.dirname(os.path.abspath(__file__))
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, "bot.log")
+    log_level = getattr(logging, LOG_LEVEL, logging.INFO)
+
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:
+        handlers.append(
+            RotatingFileHandler(
+                log_path,
+                maxBytes=2 * 1024 * 1024,
+                backupCount=2,
+                encoding="utf-8",
+            )
+        )
+    except OSError:
+        pass
+
+    logging.basicConfig(
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        level=log_level,
+        handlers=handlers,
+        force=True,
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+_setup_logging()
 logger = logging.getLogger(__name__)
 
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
@@ -427,10 +455,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await delete_message_safe(status_msg)
         except Exception as e:
             logger.exception(f"Post scrape failed: {e}")
-            await status_msg.edit_text(
-                f"<blockquote>❌ Error: <code>{html.escape(str(e)[:400])}</code></blockquote>",
-                parse_mode=ParseMode.HTML,
-            )
+            try:
+                await status_msg.edit_text(
+                    f"<blockquote>❌ Error: <code>{html.escape(str(e)[:400])}</code></blockquote>",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
 
     # ============ Case 2: Forum page link (/forum/) ============
     elif is_forum_url(url):
@@ -447,12 +478,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ERROR HANDLER, HEALTH SERVER & STARTUP HOOK
 # ===============================================================
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    if isinstance(context.error, Conflict):
+    err = context.error
+    if isinstance(err, Conflict):
         logger.warning("⚠️ Another bot instance was running; this instance has taken over polling.")
         return
-    if isinstance(context.error, BadRequest) and "Message is not modified" in str(context.error):
+    if isinstance(err, BadRequest):
+        msg = str(err)
+        if "Message is not modified" in msg or "Query is too old" in msg:
+            logger.debug(f"Ignored harmless BadRequest: {msg}")
+            return
+    if isinstance(err, (TimedOut, NetworkError)) and update is None:
+        logger.warning(f"⚠️ Transient Telegram network/polling glitch: {err}")
         return
-    logger.error(f"Update {update} caused error: {context.error}", exc_info=context.error)
+    logger.error(f"Update {update} caused error: {err}", exc_info=err)
 
 
 def start_health_server():
@@ -534,6 +572,10 @@ def main():
     app = (
         Application.builder()
         .token(BOT_TOKEN)
+        .connect_timeout(15.0)
+        .read_timeout(30.0)
+        .write_timeout(30.0)
+        .pool_timeout(15.0)
         .concurrent_updates(True)
         .post_init(post_init)
         .build()

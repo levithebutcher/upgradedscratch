@@ -1,10 +1,11 @@
 # Secrets & environment
 .env
 
-# Runtime state / storage
+# Runtime state / storage / logs
 sent_posts.json
 user_settings.json
 bot_state.json
+bot.log*
 *.tmp
 
 # Python cache

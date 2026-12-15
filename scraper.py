@@ -433,25 +433,34 @@ def _fetch_single(url: str) -> tuple[BeautifulSoup, str]:
 def _fetch_soup(url: str) -> tuple[BeautifulSoup, str]:
     """
     URL se HTML fetch karke (BeautifulSoup, resolved_url) return karein.
-    Mirror URLs par timeout/connection/5xx/403 aane par automatically next mirror try karega.
+    Known-working mirror par transient blip hone par 1 quick retry karta hai,
+    phir timeout/connection/5xx/403 par next mirror try karta hai.
     """
     candidates = _candidate_urls(url)
     last_error: Exception | None = None
+    with _mirror_lock:
+        known_live = _working_mirror or _extract_hostname(BASE_URL)
 
     for candidate in candidates:
         host = _extract_hostname(candidate)
-        try:
-            soup, final_url = _fetch_single(candidate)
-            _mark_mirror_working(_extract_hostname(final_url) or host)
-            return soup, final_url
-        except RuntimeError as e:
-            status = getattr(e, "status_code", 0)
-            if status and status not in (403, 429) and status < 500:
-                logger.error(f"HTTP {status}: {candidate}")
-                raise
-            logger.warning(f"Mirror failed ({e}): {candidate}")
-            _mark_mirror_failed(host)
-            last_error = e
+        attempts = 2 if (host and host == known_live) else 1
+        for attempt in range(attempts):
+            try:
+                soup, final_url = _fetch_single(candidate)
+                _mark_mirror_working(_extract_hostname(final_url) or host)
+                return soup, final_url
+            except RuntimeError as e:
+                status = getattr(e, "status_code", 0)
+                if status and status not in (403, 429) and status < 500:
+                    logger.error(f"HTTP {status}: {candidate}")
+                    raise
+                last_error = e
+                if attempt + 1 < attempts:
+                    logger.debug(f"Retrying live mirror after transient error ({e}): {candidate}")
+                    time.sleep(0.8)
+                    continue
+                logger.warning(f"Mirror failed ({e}): {candidate}")
+                _mark_mirror_failed(host)
 
     raise last_error or RuntimeError("Website connection failed")
 
