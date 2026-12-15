@@ -1,0 +1,16 @@
+# Secrets & environment
+.env
+
+# Runtime state / storage
+sent_posts.json
+user_settings.json
+bot_state.json
+*.tmp
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
