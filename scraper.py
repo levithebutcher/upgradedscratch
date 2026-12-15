@@ -65,6 +65,7 @@ from config import (
     MAX_TITLE_LENGTH,
     MAX_LINKS_PER_POST,
     MAX_RANGE_PAGES,
+    ADMIN_MAX_RANGE_PAGES,
     FORUM_CACHE_TTL,
     PROXIES,
     SCRAPER_PROXIES,
@@ -1209,7 +1210,7 @@ def get_filtered_forum_posts(
     truncated = False
     cancelled = False
     consecutive_older = 0
-    max_pages = min(filter_spec.max_pages, MAX_RANGE_PAGES)
+    max_pages = min(max(1, filter_spec.max_pages), max(MAX_RANGE_PAGES, ADMIN_MAX_RANGE_PAGES))
 
     def _get_page(p: int) -> tuple[list[dict], BeautifulSoup | None]:
         nonlocal pages_fetched

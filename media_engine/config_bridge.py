@@ -14,11 +14,13 @@ from config import (
     DATA_DIR,
     DIRECT_MAX_SPLIT_BYTES,
     DIRECT_MIN_FREE_DISK_GB,
+    DIRECT_SESSION_DIR,
     DIRECT_TEMP_DIR,
     LPLAYGO_KEY,
     STREAMFILE_KEY,
     STREAMTAPE_KEY,
     STREAMTAPE_LOGIN,
+    TELEGRAM_DC_ID,
 )
 
 ROOT_DIR = Path(DATA_DIR) if DATA_DIR else Path(__file__).resolve().parent.parent
@@ -56,6 +58,8 @@ __all__ = [
     "DOWNLOAD_DIR",
     "TEMP_DIR",
     "EXTRACT_DIR",
+    "DIRECT_SESSION_DIR",
+    "TELEGRAM_DC_ID",
     "MIN_FREE_DISK_GB",
     "MAX_SPLIT_SIZE_BYTES",
     "ARIA2_CONNECTIONS",

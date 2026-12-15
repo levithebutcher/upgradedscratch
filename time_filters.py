@@ -4,11 +4,16 @@
 # flexible filter parsing (buttons + natural chat text dono ke liye).
 # ---------------------------------------------------------------
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 import re
 
-from config import MAX_RANGE_PAGES, MAX_SCRAPE_RESULTS
+from config import (
+    ADMIN_MAX_LATEST_N,
+    ADMIN_MAX_RANGE_PAGES,
+    MAX_RANGE_PAGES,
+    MAX_SCRAPE_RESULTS,
+)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -162,15 +167,33 @@ def parse_relative_to_ist(text: str | None, ref_now: datetime | None = None) -> 
 # FILTER PRESET FACTORIES
 # ===============================================================
 
-def make_latest_filter(n: int) -> FilterSpec:
-    clamped = max(1, min(int(n), MAX_SCRAPE_RESULTS))
+def make_latest_filter(
+    n: int,
+    *,
+    max_limit: int = MAX_SCRAPE_RESULTS,
+    max_pages_cap: int = MAX_RANGE_PAGES,
+) -> FilterSpec:
+    clamped = max(1, min(int(n), max_limit))
     pages_needed = max(2, (clamped + 23) // 24 + 1)
     return FilterSpec(
         kind="latest_n",
         label=f"Latest {clamped} Post{'s' if clamped != 1 else ''}",
         limit=clamped,
-        max_pages=min(pages_needed, MAX_RANGE_PAGES),
+        max_pages=min(pages_needed, max_pages_cap),
     )
+
+
+def apply_admin_filter_limits(
+    spec: FilterSpec | None,
+    is_admin_user: bool,
+) -> FilterSpec | None:
+    """Admin users ke liye unlimited posts aur deep multi-page scan enable karein."""
+    if spec is None or not is_admin_user:
+        return spec
+    if spec.kind == "latest_n":
+        pages_needed = max(spec.max_pages, (max(1, spec.limit) + 23) // 24 + 1)
+        return replace(spec, max_pages=min(pages_needed, ADMIN_MAX_RANGE_PAGES))
+    return replace(spec, limit=0, max_pages=ADMIN_MAX_RANGE_PAGES)
 
 
 def make_today_filter(ref_now: datetime | None = None) -> FilterSpec:
@@ -434,6 +457,8 @@ def parse_filter_input(
     text: str,
     expected_kind: str | None = None,
     ref_now: datetime | None = None,
+    *,
+    unlimited: bool = False,
 ) -> FilterSpec | None:
     """
     User ka typed text parse karke FilterSpec banayein.
@@ -444,6 +469,22 @@ def parse_filter_input(
       - Time range: "10am - 6pm", "10:00-18:00", "subah 10 se shaam 6", "14 dec 10pm - 15 dec 2am"
       - Date range: "1 dec 2026 - 5 dec 2026", "2026-12-01 to 2026-12-05", "5 dec 2026"
     """
+    spec = _parse_filter_input_core(
+        text,
+        expected_kind=expected_kind,
+        ref_now=ref_now,
+        unlimited=unlimited,
+    )
+    return apply_admin_filter_limits(spec, unlimited)
+
+
+def _parse_filter_input_core(
+    text: str,
+    expected_kind: str | None = None,
+    ref_now: datetime | None = None,
+    *,
+    unlimited: bool = False,
+) -> FilterSpec | None:
     if not text or not isinstance(text, str):
         return None
 
@@ -456,6 +497,8 @@ def parse_filter_input(
         return make_search_filter(cleaned)
 
     low = cleaned.lower()
+    latest_cap = ADMIN_MAX_LATEST_N if unlimited else MAX_SCRAPE_RESULTS
+    pages_cap = ADMIN_MAX_RANGE_PAGES if unlimited else MAX_RANGE_PAGES
 
     if expected_kind is None:
         m_search = re.fullmatch(r"(?:search|find)\s+(.+)", cleaned, re.I)
@@ -465,16 +508,16 @@ def parse_filter_input(
     # 1. Pure integer count -> latest_n (unless specifically expecting something else, still intuitive)
     if re.fullmatch(r"\d{1,3}", low):
         n = int(low)
-        if 1 <= n <= MAX_SCRAPE_RESULTS:
-            return make_latest_filter(n)
+        if 1 <= n <= latest_cap:
+            return make_latest_filter(n, max_limit=latest_cap, max_pages_cap=pages_cap)
         return None
 
     # 2. Explicit latest/last N count (bina time unit ke)
     m_last_n = re.fullmatch(r"(?:last|latest|top)\s+(\d{1,3})(?:\s+posts?)?", low)
     if m_last_n:
         n = int(m_last_n.group(1))
-        if 1 <= n <= MAX_SCRAPE_RESULTS:
-            return make_latest_filter(n)
+        if 1 <= n <= latest_cap:
+            return make_latest_filter(n, max_limit=latest_cap, max_pages_cap=pages_cap)
         return None
 
     # 3. Today / Yesterday keywords

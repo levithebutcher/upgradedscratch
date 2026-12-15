@@ -405,6 +405,14 @@ def main():
         logger.error("BOT_TOKEN missing in .env or config.py.")
         sys.exit(1)
 
+    if sys.platform != "win32":
+        try:
+            import uvloop
+            uvloop.install()
+            logger.info("uvloop event loop policy installed.")
+        except ImportError:
+            pass
+
     logger.info("Starting bot...")
 
     app = (

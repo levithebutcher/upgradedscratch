@@ -284,8 +284,10 @@ REQUEST_TIMEOUT = 20          # seconds
 CONNECT_TIMEOUT = 6           # fast mirror fallback ke liye connect timeout
 MAX_TITLE_LENGTH = 120        # Telegram message mein title kitna lamba dikhe
 MAX_LINKS_PER_POST = 0        # 0 = unlimited (selected priority provider ke saare links)
-MAX_RANGE_PAGES = 25          # Date/time filter scan ke liye max pages cap
-MAX_SCRAPE_RESULTS = 25       # Ek scrape run mein max posts cap
+MAX_RANGE_PAGES = 25          # Standard users: max pages cap for date/time scans
+MAX_SCRAPE_RESULTS = 25       # Standard users: max posts cap per scrape run
+ADMIN_MAX_RANGE_PAGES = 250   # Admin IDs: deep scan cap for wide date/time ranges
+ADMIN_MAX_LATEST_N = 500      # Admin IDs: max count allowed for Latest N
 FORUM_CACHE_TTL = 600         # /forums list cache duration (seconds)
 
 # Proxy configuration (optional)
@@ -315,11 +317,19 @@ STREAMTAPE_KEY = os.environ.get("STREAMTAPE_KEY", "").strip()
 LPLAYGO_KEY = os.environ.get("LPLAYGO_KEY", "").strip()
 STREAMFILE_KEY = os.environ.get("STREAMFILE_KEY", "").strip()
 
-DIRECT_TEMP_DIR = os.path.join(
-    DATA_DIR or os.path.dirname(os.path.abspath(__file__)),
-    "temp",
-    "direct_jobs",
+_REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+DIRECT_TEMP_DIR = (
+    os.environ.get("DIRECT_TEMP_DIR", "").strip()
+    or os.path.join(_REPO_ROOT, "temp", "direct_jobs")
 )
+DIRECT_SESSION_DIR = (
+    os.environ.get("DIRECT_SESSION_DIR", "").strip()
+    or os.path.join(_REPO_ROOT, "temp", "mtproto_sessions")
+)
+try:
+    TELEGRAM_DC_ID = max(1, min(5, int(os.environ.get("TELEGRAM_DC_ID", "5") or "5")))
+except ValueError:
+    TELEGRAM_DC_ID = 5
 DIRECT_PROGRESS_INTERVAL = float(os.environ.get("DIRECT_PROGRESS_INTERVAL", "4.5") or 4.5)
 DIRECT_MIN_FREE_DISK_GB = float(os.environ.get("MIN_FREE_DISK_GB", "2.0") or 2.0)
 DIRECT_MAX_SPLIT_BYTES = int(1.90 * 1024 * 1024 * 1024)  # 1.90 GiB safe under 2 GB Telegram limit

@@ -273,7 +273,7 @@ async def _download_parallel_range_chunks(
     headers: dict = None,
     progress_callback = None,
     cancel_event: asyncio.Event = None,
-    num_workers: int = 8
+    num_workers: int = 12
 ) -> bool:
     """
     Downloads direct media using concurrent byte-range requests with sparse file writes.
@@ -833,7 +833,7 @@ async def _download_m3u8_via_ytdlp(
             "hls_prefer_native": True,
             "impersonate": impersonate_opt,
             "socket_timeout": 20,
-            "concurrent_fragment_downloads": 4,
+            "concurrent_fragment_downloads": 10,
             "retries": 4,
             "fragment_retries": 4,
             "buffersize": 1024 * 1024,

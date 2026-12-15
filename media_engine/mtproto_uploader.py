@@ -11,6 +11,7 @@ from contextlib import ExitStack
 import inspect
 import logging
 from pathlib import Path
+import time
 
 from telegram import Bot, InputMediaVideo as PtbInputMediaVideo
 from telegram.constants import ParseMode
@@ -27,12 +28,28 @@ try:
 except ImportError:
     httpx = None
 
-from media_engine.config_bridge import API_HASH, API_ID, BOT_TOKEN
+from media_engine.config_bridge import (
+    API_HASH,
+    API_ID,
+    BOT_TOKEN,
+    DIRECT_SESSION_DIR,
+    TELEGRAM_DC_ID,
+)
 
 logger = logging.getLogger(__name__)
 
 _BOT_API_SAFE_BYTES = 45 * 1024 * 1024  # 45 MiB safe under 50 MB Bot API limit
 _MAX_ALBUM_SIZE = 10
+MTPROTO_WAIT_TIMEOUT = 45
+_MTPROTO_STALL_TIMEOUT = 90.0
+
+_DC_ADDRESSES = {
+    1: "149.154.175.53",
+    2: "149.154.167.51",
+    3: "149.154.175.100",
+    4: "149.154.167.91",
+    5: "91.108.56.165",
+}
 
 _TRANSIENT_BOT_ERRORS: tuple[type[BaseException], ...] = (PtbTimedOut, PtbNetworkError, OSError)
 if httpx is not None:
@@ -43,6 +60,11 @@ _mtproto_loop = None
 _mtproto_lock: asyncio.Lock | None = None
 _mtproto_lock_loop = None
 
+_telethon_client = None
+_telethon_loop = None
+_telethon_lock: asyncio.Lock | None = None
+_telethon_lock_loop = None
+
 
 def _get_mtproto_lock() -> asyncio.Lock:
     global _mtproto_lock, _mtproto_lock_loop
@@ -51,6 +73,73 @@ def _get_mtproto_lock() -> asyncio.Lock:
         _mtproto_lock = asyncio.Lock()
         _mtproto_lock_loop = loop
     return _mtproto_lock
+
+
+def _get_telethon_lock() -> asyncio.Lock:
+    global _telethon_lock, _telethon_lock_loop
+    loop = asyncio.get_running_loop()
+    if _telethon_lock is None or _telethon_lock_loop is not loop:
+        _telethon_lock = asyncio.Lock()
+        _telethon_lock_loop = loop
+    return _telethon_lock
+
+
+def _session_dir() -> Path:
+    d = Path(DIRECT_SESSION_DIR)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _cleanup_session_files(base_name: str) -> None:
+    sdir = _session_dir()
+    for p in sdir.glob(f"{base_name}.session*"):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _configure_pyrogram_timeouts() -> None:
+    try:
+        from pyrogram.session.session import Session
+        Session.WAIT_TIMEOUT = MTPROTO_WAIT_TIMEOUT
+    except Exception:
+        pass
+
+
+def _patch_pyrogram_initial_dc(app, target_dc: int = TELEGRAM_DC_ID) -> None:
+    """Initialize empty MTProto session directly on target DC (avoids DC2->DC5 churn)."""
+    orig_load_session = app.load_session
+
+    async def custom_load_session():
+        await app.storage.open()
+        session_empty = any(
+            [
+                await app.storage.test_mode() is None,
+                await app.storage.auth_key() is None,
+                await app.storage.user_id() is None,
+                await app.storage.is_bot() is None,
+            ]
+        )
+        if session_empty:
+            dc_ip = _DC_ADDRESSES.get(target_dc, "91.108.56.165")
+            logger.info(f"Initializing fresh MTProto session directly on DC{target_dc} ({dc_ip})...")
+            from pyrogram.session.auth import Auth
+
+            await app.storage.api_id(app.api_id)
+            await app.storage.dc_id(target_dc)
+            await app.storage.server_address(dc_ip)
+            await app.storage.port(443)
+            await app.storage.date(0)
+            await app.storage.test_mode(False)
+            auth_key = await Auth(app, target_dc, dc_ip, 443, False).create()
+            await app.storage.auth_key(auth_key)
+            await app.storage.user_id(None)
+            await app.storage.is_bot(None)
+        else:
+            await orig_load_session()
+
+    app.load_session = custom_load_session
 
 
 def _filter_client_kwargs(client_cls, kwargs: dict) -> dict:
@@ -63,12 +152,43 @@ def _filter_client_kwargs(client_cls, kwargs: dict) -> dict:
         return kwargs
 
 
+async def _reset_mtproto_client(*, delete_session: bool = False) -> None:
+    """Stop and clear Kurigram client so next call reconnects cleanly."""
+    global _mtproto_client, _mtproto_loop
+    async with _get_mtproto_lock():
+        if _mtproto_client is not None:
+            try:
+                await _mtproto_client.stop()
+            except Exception:
+                pass
+            _mtproto_client = None
+            _mtproto_loop = None
+        if delete_session:
+            _cleanup_session_files("butcher_mtproto")
+
+
+async def _reset_telethon_client(*, delete_session: bool = False) -> None:
+    """Stop and clear Telethon client on failure or shutdown."""
+    global _telethon_client, _telethon_loop
+    async with _get_telethon_lock():
+        if _telethon_client is not None:
+            try:
+                await _telethon_client.disconnect()
+            except Exception:
+                pass
+            _telethon_client = None
+            _telethon_loop = None
+        if delete_session:
+            _cleanup_session_files("butcher_telethon")
+
+
 async def get_mtproto_client():
-    """Return active Kurigram MTProto bot client (in_memory, no_updates=True)."""
+    """Return active Kurigram MTProto bot client with persistent local session + DC5 init."""
     global _mtproto_client, _mtproto_loop
     if not (API_ID and API_HASH and BOT_TOKEN):
         raise RuntimeError("API_ID, API_HASH, or BOT_TOKEN missing for MTProto upload.")
 
+    _configure_pyrogram_timeouts()
     loop = asyncio.get_running_loop()
     async with _get_mtproto_lock():
         if _mtproto_client is not None and _mtproto_loop is loop:
@@ -85,36 +205,88 @@ async def get_mtproto_client():
 
         from pyrogram import Client, enums
 
+        sdir = _session_dir()
         raw_kwargs = dict(
             name="butcher_mtproto",
+            workdir=str(sdir),
             api_id=API_ID,
             api_hash=API_HASH,
             bot_token=BOT_TOKEN,
-            in_memory=True,
+            in_memory=False,
             no_updates=True,
-            workers=8,
-            max_concurrent_transmissions=4,
+            workers=16,
+            max_concurrent_transmissions=2,
             sleep_threshold=60,
             parse_mode=enums.ParseMode.HTML,
         )
-        client = Client(**_filter_client_kwargs(Client, raw_kwargs))
-        await client.start()
+        filtered = _filter_client_kwargs(Client, raw_kwargs)
+        client = Client(**filtered)
+        _patch_pyrogram_initial_dc(client, target_dc=TELEGRAM_DC_ID)
+        try:
+            await client.start()
+        except Exception as e:
+            logger.warning(f"Direct DC{TELEGRAM_DC_ID} Kurigram init failed ({e}); retrying standard init.")
+            try:
+                await client.stop()
+            except Exception:
+                pass
+            _cleanup_session_files("butcher_mtproto")
+            client = Client(**filtered)
+            await client.start()
+
         _mtproto_client = client
         _mtproto_loop = loop
-        logger.info("Kurigram MTProto upload client started (in_memory, no_updates=True).")
+        logger.info(
+            f"Kurigram MTProto upload client started (local session, WAIT_TIMEOUT={MTPROTO_WAIT_TIMEOUT}s, max_tx=2)."
+        )
+        return client
+
+
+async def get_telethon_client():
+    """Return active persistent Telethon client (lazy failover engine)."""
+    global _telethon_client, _telethon_loop
+    if not (API_ID and API_HASH and BOT_TOKEN):
+        raise RuntimeError("API_ID, API_HASH, or BOT_TOKEN missing for Telethon upload.")
+
+    loop = asyncio.get_running_loop()
+    async with _get_telethon_lock():
+        if _telethon_client is not None and _telethon_loop is loop:
+            try:
+                if _telethon_client.is_connected():
+                    return _telethon_client
+            except Exception:
+                pass
+            _telethon_client = None
+
+        if _telethon_client is not None:
+            try:
+                await _telethon_client.disconnect()
+            except Exception:
+                pass
+            _telethon_client = None
+
+        from telethon import TelegramClient
+
+        session_path = str(_session_dir() / "butcher_telethon")
+        client = TelegramClient(
+            session_path,
+            int(API_ID),
+            API_HASH,
+            connection_retries=5,
+            retry_delay=2,
+            timeout=MTPROTO_WAIT_TIMEOUT,
+        )
+        await client.start(bot_token=BOT_TOKEN)
+        _telethon_client = client
+        _telethon_loop = loop
+        logger.info("Telethon MTProto failover client started.")
         return client
 
 
 async def close_mtproto_client() -> None:
-    """Stop MTProto client cleanly on shutdown."""
-    global _mtproto_client, _mtproto_loop
-    if _mtproto_client is not None:
-        try:
-            await _mtproto_client.stop()
-        except Exception:
-            pass
-        _mtproto_client = None
-        _mtproto_loop = None
+    """Stop Kurigram & Telethon MTProto clients cleanly on shutdown."""
+    await _reset_mtproto_client(delete_session=False)
+    await _reset_telethon_client(delete_session=False)
 
 
 async def _ptb_send_with_retry(coro_factory, max_retries: int = 2):
@@ -190,6 +362,124 @@ async def _upload_via_bot_api(
         await _ptb_send_with_retry(_send_doc_once)
 
 
+async def _await_with_stall_guard(
+    coro,
+    *,
+    last_activity_fn,
+    stall_timeout: float,
+    max_total_timeout: float,
+    cancel_event: asyncio.Event | None = None,
+):
+    """Run an upload coroutine while enforcing cancellation, total cap, and no-progress stall detection."""
+    task = asyncio.create_task(coro)
+    start_ts = time.monotonic()
+    try:
+        while not task.done():
+            await asyncio.wait({task}, timeout=2.0)
+            if task.done():
+                break
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("Upload cancelled by user")
+            now = time.monotonic()
+            if (now - start_ts) > max_total_timeout:
+                raise TimeoutError(f"Upload exceeded total cap ({int(max_total_timeout)}s)")
+            if (now - last_activity_fn()) > stall_timeout:
+                raise TimeoutError(f"Upload stalled without progress for {int(stall_timeout)}s")
+        return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+
+
+async def _upload_via_telethon(
+    chat_id: int | str,
+    file_path: Path,
+    *,
+    caption: str,
+    duration: int,
+    width: int,
+    height: int,
+    thumb_path: Path | None,
+    progress_callback=None,
+    cancel_event: asyncio.Event | None = None,
+) -> None:
+    """Telethon single-video failover uploader."""
+    from telethon.errors import FloodWaitError
+    from telethon.tl.types import DocumentAttributeVideo
+
+    try:
+        target_id = int(chat_id)
+    except (ValueError, TypeError):
+        target_id = chat_id
+
+    file_size = file_path.stat().st_size if file_path.exists() else 0
+    max_total = min(7200.0, max(300.0, (file_size / (50 * 1024)) + 120.0))
+    thumb_arg = str(thumb_path) if (thumb_path and thumb_path.exists()) else None
+    attrs = None
+    if width > 0 or height > 0 or duration > 0:
+        attrs = [
+            DocumentAttributeVideo(
+                duration=float(max(0, int(duration))),
+                w=int(width or 0),
+                h=int(height or 0),
+                supports_streaming=True,
+            )
+        ]
+
+    loop = asyncio.get_running_loop()
+    for attempt in range(1, 3):
+        if cancel_event and cancel_event.is_set():
+            raise asyncio.CancelledError("Upload cancelled by user")
+
+        client = await get_telethon_client()
+        last_activity = [time.monotonic()]
+        last_bytes = [0]
+
+        def _tele_prog(cur: int, tot: int):
+            if cur > last_bytes[0] or last_bytes[0] == 0:
+                last_bytes[0] = cur
+                last_activity[0] = time.monotonic()
+            if progress_callback is not None:
+                res = progress_callback(cur, tot)
+                if asyncio.iscoroutine(res):
+                    loop.create_task(res)
+
+        try:
+            await _await_with_stall_guard(
+                client.send_file(
+                    target_id,
+                    str(file_path),
+                    caption=caption[:1024],
+                    parse_mode="html",
+                    thumb=thumb_arg,
+                    supports_streaming=True,
+                    attributes=attrs,
+                    progress_callback=_tele_prog,
+                ),
+                last_activity_fn=lambda: last_activity[0],
+                stall_timeout=max(_MTPROTO_STALL_TIMEOUT, 120.0),
+                max_total_timeout=max_total,
+                cancel_event=cancel_event,
+            )
+            return
+        except FloodWaitError as fw:
+            wait_s = int(getattr(fw, "seconds", 5) or 5) + 2
+            logger.warning(f"Telethon FloodWait in send_file: sleeping {wait_s}s")
+            await asyncio.sleep(wait_s)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if attempt >= 2:
+                raise
+            logger.warning(f"Telethon send_file retry {attempt}/2 after error: {e}")
+            await _reset_telethon_client()
+            await asyncio.sleep(2)
+
+
 async def _upload_via_mtproto(
     chat_id: int | str,
     file_path: Path,
@@ -202,7 +492,7 @@ async def _upload_via_mtproto(
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
 ) -> None:
-    """Upload video via Kurigram MTProto up to ~2 GB with auto-retry."""
+    """Upload video via Kurigram MTProto (up to 2 tries w/ stall guard) then Telethon failover."""
     from pyrogram import enums
     from pyrogram.errors import BadRequest, FloodWait
 
@@ -213,58 +503,108 @@ async def _upload_via_mtproto(
 
     loop = asyncio.get_running_loop()
     thumb_arg = str(thumb_path) if (thumb_path and thumb_path.exists()) else None
+    file_size = file_path.stat().st_size if file_path.exists() else 0
+    max_total = min(7200.0, max(300.0, (file_size / (50 * 1024)) + 120.0))
 
-    for attempt in range(1, 4):
+    kurigram_err: Exception | None = None
+    flood_retries = 0
+    attempt = 1
+
+    while attempt <= 2:
         if cancel_event and cancel_event.is_set():
             raise asyncio.CancelledError("Upload cancelled by user")
 
         client = await get_mtproto_client()
+        last_activity = [time.monotonic()]
+        last_bytes = [0]
 
         def _progress_hook(current: int, total: int):
             if cancel_event and cancel_event.is_set():
-                client.stop_transmission()
+                try:
+                    client.stop_transmission()
+                except Exception:
+                    pass
                 return
+            if current > last_bytes[0] or last_bytes[0] == 0:
+                last_bytes[0] = current
+                last_activity[0] = time.monotonic()
             if progress_callback is not None:
                 res = progress_callback(current, total)
                 if asyncio.iscoroutine(res):
                     asyncio.run_coroutine_threadsafe(res, loop)
 
         try:
-            await client.send_video(
-                chat_id=target_id,
-                video=str(file_path),
-                caption=caption[:1024],
-                parse_mode=enums.ParseMode.HTML,
-                duration=duration,
-                width=width,
-                height=height,
-                thumb=thumb_arg,
-                supports_streaming=True,
-                progress=_progress_hook,
+            await _await_with_stall_guard(
+                client.send_video(
+                    chat_id=target_id,
+                    video=str(file_path),
+                    caption=caption[:1024],
+                    parse_mode=enums.ParseMode.HTML,
+                    duration=duration,
+                    width=width,
+                    height=height,
+                    thumb=thumb_arg,
+                    supports_streaming=True,
+                    progress=_progress_hook,
+                ),
+                last_activity_fn=lambda: last_activity[0],
+                stall_timeout=_MTPROTO_STALL_TIMEOUT,
+                max_total_timeout=max_total,
+                cancel_event=cancel_event,
             )
             return
         except FloodWait as fw:
+            flood_retries += 1
+            if flood_retries > 2:
+                kurigram_err = fw
+                break
             wait_s = int(getattr(fw, "value", 5) or 5) + 2
             logger.warning(f"MTProto FloodWait in send_video: sleeping {wait_s}s")
             await asyncio.sleep(wait_s)
         except BadRequest as br:
             logger.warning(f"MTProto send_video BadRequest ({br}); falling back to send_document.")
-            await client.send_document(
-                chat_id=target_id,
-                document=str(file_path),
-                caption=caption[:1024],
-                parse_mode=enums.ParseMode.HTML,
-                thumb=thumb_arg,
-                progress=_progress_hook,
-            )
-            return
+            last_activity[0] = time.monotonic()
+            try:
+                await _await_with_stall_guard(
+                    client.send_document(
+                        chat_id=target_id,
+                        document=str(file_path),
+                        caption=caption[:1024],
+                        parse_mode=enums.ParseMode.HTML,
+                        thumb=thumb_arg,
+                        progress=_progress_hook,
+                    ),
+                    last_activity_fn=lambda: last_activity[0],
+                    stall_timeout=_MTPROTO_STALL_TIMEOUT,
+                    max_total_timeout=max_total,
+                    cancel_event=cancel_event,
+                )
+                return
+            except Exception as doc_err:
+                kurigram_err = doc_err
+                break
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            if attempt >= 3:
-                raise
-            logger.warning(f"MTProto send_video retry {attempt}/3 after error: {e}")
-            await asyncio.sleep(3)
+            kurigram_err = e
+            logger.warning(f"Kurigram send_video attempt {attempt}/2 failed ({e}); resetting session...")
+            await _reset_mtproto_client()
+            attempt += 1
+            if attempt <= 2:
+                await asyncio.sleep(2)
+
+    logger.warning(f"Kurigram MTProto upload failed ({kurigram_err}); failing over to Telethon.")
+    await _upload_via_telethon(
+        chat_id,
+        file_path,
+        caption=caption,
+        duration=duration,
+        width=width,
+        height=height,
+        thumb_path=thumb_path,
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
+    )
 
 
 async def upload_video_hybrid(
@@ -355,13 +695,91 @@ async def _upload_group_via_bot_api(
     await _ptb_send_with_retry(_send_group_once)
 
 
+async def _upload_group_via_telethon(
+    chat_id: int | str,
+    items: list[dict],
+    caption: str,
+    *,
+    progress_callback=None,
+    cancel_event: asyncio.Event | None = None,
+) -> None:
+    """Telethon failover album uploader (supports real byte progress callbacks)."""
+    from telethon.errors import FloodWaitError
+
+    try:
+        target_id = int(chat_id)
+    except (ValueError, TypeError):
+        target_id = chat_id
+
+    files = [str(it["path"]) for it in items]
+    captions = [caption[:1024]] + [""] * max(0, len(files) - 1)
+    total_bytes = sum(Path(it["path"]).stat().st_size for it in items if Path(it["path"]).exists())
+    max_total = min(7200.0, max(300.0, (total_bytes / (50 * 1024)) + 120.0))
+    loop = asyncio.get_running_loop()
+
+    for attempt in range(1, 3):
+        if cancel_event and cancel_event.is_set():
+            raise asyncio.CancelledError("Upload cancelled by user")
+
+        client = await get_telethon_client()
+        last_activity = [time.monotonic()]
+        last_progress = [0.0]
+
+        def _tele_group_prog(cur, tot):
+            cur_f = float(cur or 0.0)
+            tot_f = float(tot or 1.0)
+            if cur_f > last_progress[0] or last_progress[0] == 0.0:
+                last_progress[0] = cur_f
+                last_activity[0] = time.monotonic()
+            if progress_callback is not None:
+                # Telethon _send_album emits (sent_count + s/t, len(files)) instead of raw bytes
+                if total_bytes > len(files) and tot_f <= len(files) + 0.1:
+                    byte_cur = int(min(1.0, cur_f / max(1.0, tot_f)) * total_bytes)
+                    byte_tot = total_bytes
+                else:
+                    byte_cur, byte_tot = int(cur_f), int(tot_f)
+                res = progress_callback(byte_cur, byte_tot)
+                if asyncio.iscoroutine(res):
+                    loop.create_task(res)
+
+        try:
+            await _await_with_stall_guard(
+                client.send_file(
+                    target_id,
+                    files,
+                    caption=captions,
+                    parse_mode="html",
+                    supports_streaming=True,
+                    progress_callback=_tele_group_prog,
+                ),
+                last_activity_fn=lambda: last_activity[0],
+                stall_timeout=max(_MTPROTO_STALL_TIMEOUT, 120.0),
+                max_total_timeout=max_total,
+                cancel_event=cancel_event,
+            )
+            return
+        except FloodWaitError as fw:
+            wait_s = int(getattr(fw, "seconds", 5) or 5) + 2
+            logger.warning(f"Telethon FloodWait in send_file album: sleeping {wait_s}s")
+            await asyncio.sleep(wait_s)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if attempt >= 2:
+                raise
+            logger.warning(f"Telethon album retry {attempt}/2 after error: {e}")
+            await _reset_telethon_client()
+            await asyncio.sleep(2)
+
+
 async def _upload_group_via_mtproto(
     chat_id: int | str,
     items: list[dict],
     caption: str,
+    progress_callback=None,
     cancel_event: asyncio.Event | None = None,
 ) -> None:
-    """Send 2..10 videos as one Telegram album via Kurigram MTProto."""
+    """Send 2..10 videos as one Telegram album via Kurigram MTProto (w/ timeout & Telethon failover)."""
     from pyrogram import enums
     from pyrogram.errors import FloodWait
     from pyrogram.types import InputMediaVideo as PyroInputMediaVideo
@@ -371,7 +789,15 @@ async def _upload_group_via_mtproto(
     except (ValueError, TypeError):
         target_id = chat_id
 
-    for attempt in range(1, 4):
+    total_bytes = sum(Path(it["path"]).stat().st_size for it in items if Path(it["path"]).exists())
+    # Kurigram send_media_group exposes no progress callback; guard via dynamic album cap
+    group_timeout = min(3600.0, max(180.0, (total_bytes / (120 * 1024)) + 90.0))
+
+    kurigram_err: Exception | None = None
+    flood_retries = 0
+    attempt = 1
+
+    while attempt <= 2:
         if cancel_event and cancel_event.is_set():
             raise asyncio.CancelledError("Upload cancelled by user")
 
@@ -393,19 +819,41 @@ async def _upload_group_via_mtproto(
                 )
             )
         try:
-            await client.send_media_group(chat_id=target_id, media=media)
+            start_ts = time.monotonic()
+            await _await_with_stall_guard(
+                client.send_media_group(chat_id=target_id, media=media),
+                last_activity_fn=lambda: start_ts,
+                stall_timeout=group_timeout,
+                max_total_timeout=group_timeout,
+                cancel_event=cancel_event,
+            )
             return
         except FloodWait as fw:
+            flood_retries += 1
+            if flood_retries > 2:
+                kurigram_err = fw
+                break
             wait_s = int(getattr(fw, "value", 5) or 5) + 2
             logger.warning(f"MTProto FloodWait in send_media_group: sleeping {wait_s}s")
             await asyncio.sleep(wait_s)
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            if attempt >= 3:
-                raise
-            logger.warning(f"MTProto send_media_group retry {attempt}/3 after error: {e}")
-            await asyncio.sleep(3)
+            kurigram_err = e
+            logger.warning(f"Kurigram send_media_group attempt {attempt}/2 failed ({e}); resetting session...")
+            await _reset_mtproto_client()
+            attempt += 1
+            if attempt <= 2:
+                await asyncio.sleep(2)
+
+    logger.warning(f"Kurigram album upload failed ({kurigram_err}); failing over to Telethon album.")
+    await _upload_group_via_telethon(
+        chat_id,
+        items,
+        caption,
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
+    )
 
 
 async def upload_video_group_hybrid(
@@ -449,7 +897,13 @@ async def upload_video_group_hybrid(
             logger.warning(f"Bot API album upload failed ({type(e).__name__}: {e}); switching to MTProto album.")
 
     try:
-        await _upload_group_via_mtproto(chat_id, chunk, caption, cancel_event=cancel_event)
+        await _upload_group_via_mtproto(
+            chat_id,
+            chunk,
+            caption,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+        )
         return "mtproto_group"
     except asyncio.CancelledError:
         raise

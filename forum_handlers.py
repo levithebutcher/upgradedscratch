@@ -18,7 +18,7 @@ from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
-from config import MAX_SCRAPE_RESULTS
+from config import ADMIN_MAX_LATEST_N, MAX_SCRAPE_RESULTS, is_admin
 from keyboards import (
     build_date_range_keyboard,
     build_filter_menu_keyboard,
@@ -28,12 +28,19 @@ from keyboards import (
     build_stop_keyboard,
     build_today_keyboard,
 )
-from polling import prefetch_post_details_batch, prefetch_post_thumbnail, send_formatted_post, _call_with_retry_after
+from polling import (
+    _adaptive_post_delay,
+    _call_with_retry_after,
+    prefetch_post_details_batch,
+    prefetch_post_thumbnail,
+    send_formatted_post,
+)
 from scraper import get_filtered_forum_posts, get_post_details, get_usable_forums
 from storage import get_user_settings
 from time_filters import (
     IST,
     FilterSpec,
+    apply_admin_filter_limits,
     make_date_range_filter,
     make_latest_filter,
     make_relative_filter,
@@ -49,6 +56,7 @@ logger = logging.getLogger(__name__)
 _active_scrapes: set[int] = set()
 _cancelled_chats: set[int] = set()
 _PREFETCH_CONCURRENCY = 4
+_MODE1_STREAM_BATCH = 15
 
 
 async def _send_post_error(bot, chat_id: int | str, url: str) -> None:
@@ -306,7 +314,7 @@ def _completion_with_filter_menu(status_quote: str, forum: dict) -> str:
     return f"{status_quote}\n\n{_filter_menu_text(forum)}"
 
 
-def _subprompt_text(forum: dict, kind: str) -> str:
+def _subprompt_text(forum: dict, kind: str, *, is_admin_user: bool = False) -> str:
     title = html.escape(forum.get("title") or "Selected Forum")
     if kind == "search":
         return (
@@ -315,10 +323,12 @@ def _subprompt_text(forum: dict, kind: str) -> str:
             "<i>Example:</i> <code>viral</code> • <code>part 2</code> • <code>1080p</code></blockquote>"
         )
     if kind == "latest_n":
+        max_n = ADMIN_MAX_LATEST_N if is_admin_user else MAX_SCRAPE_RESULTS
+        ex = "<code>10</code> • <code>50</code> • <code>100</code>" if is_admin_user else "<code>3</code> • <code>10</code> • <code>18</code>"
         return (
             f"<blockquote>📂 <b>{title}</b> • Latest N\n"
-            f"🔢 Tap preset or type <code>1–{MAX_SCRAPE_RESULTS}</code> in chat:\n"
-            "<i>Example:</i> <code>3</code> • <code>10</code> • <code>18</code></blockquote>"
+            f"🔢 Tap preset or type <code>1–{max_n}</code> in chat:\n"
+            f"<i>Example:</i> {ex}</blockquote>"
         )
     if kind == "today":
         today_str = now_ist().strftime("%d %b %Y")
@@ -334,11 +344,12 @@ def _subprompt_text(forum: dict, kind: str) -> str:
     )
 
 
-def _invalid_input_hint(expected_kind: str | None) -> str:
+def _invalid_input_hint(expected_kind: str | None, *, is_admin_user: bool = False) -> str:
+    max_n = ADMIN_MAX_LATEST_N if is_admin_user else MAX_SCRAPE_RESULTS
     if expected_kind == "search":
         return "<blockquote>❌ Enter keyword(s) to search. Example: <code>viral</code></blockquote>"
     if expected_kind == "latest_n":
-        return f"<blockquote>❌ Enter a number between <code>1</code> and <code>{MAX_SCRAPE_RESULTS}</code>. Example: <code>10</code></blockquote>"
+        return f"<blockquote>❌ Enter a number between <code>1</code> and <code>{max_n}</code>. Example: <code>10</code></blockquote>"
     if expected_kind == "today":
         return "<blockquote>❌ Invalid time input. Try: <code>today</code>, <code>30m</code>, <code>6h</code>, <code>10am - 6pm</code></blockquote>"
     if expected_kind == "relative":
@@ -460,6 +471,9 @@ async def execute_filtered_scrape(
             return
         await bot.send_message(chat_id=chat_id, text=txt, parse_mode=ParseMode.HTML)
         return
+
+    admin_user = is_admin(user_id)
+    filter_spec = apply_admin_filter_limits(filter_spec, admin_user)
 
     start_scrape(chat_id)
     forum_title = html.escape(forum.get("title") or "Forum")
@@ -629,51 +643,58 @@ async def execute_filtered_scrape(
         sent_count = 0
         sem = asyncio.Semaphore(_PREFETCH_CONCURRENCY)
         forum_title_raw = forum.get("title")
-        fetch_tasks = [
-            asyncio.create_task(
-                _prefetch_single_post(
-                    sem,
-                    post,
-                    priority=priority,
-                    forum_title=forum_title_raw,
-                    cancel_check=cancel_fn,
-                )
-            )
-            for post in posts
-        ]
+        total_posts = len(posts)
+        post_delay = _adaptive_post_delay(total_posts)
 
-        try:
-            for i, task in enumerate(fetch_tasks):
-                if cancel_fn():
-                    break
-                bundle = await task
-                if cancel_fn() or bundle.get("cancelled"):
-                    break
-                try:
-                    if bundle.get("error") is not None:
-                        raise bundle["error"]
-                    await send_formatted_post(
-                        bot,
-                        chat_id,
-                        bundle["details"],
-                        mode=mode,
-                        reply_to_message_id=reply_to_message_id,
+        for batch_start in range(0, total_posts, _MODE1_STREAM_BATCH):
+            if cancel_fn():
+                break
+            batch_posts = posts[batch_start : batch_start + _MODE1_STREAM_BATCH]
+            fetch_tasks = [
+                asyncio.create_task(
+                    _prefetch_single_post(
+                        sem,
+                        post,
+                        priority=priority,
+                        forum_title=forum_title_raw,
                         cancel_check=cancel_fn,
-                        prefetched_image=bundle["image_bytes"],
                     )
-                    sent_count += 1
-                except Exception as e:
-                    logger.error(f"Failed to process {bundle['url']}: {e}")
-                    if not cancel_fn():
-                        await _send_post_error(bot, chat_id, bundle["url"])
-                if i < len(fetch_tasks) - 1 and not cancel_fn():
-                    await asyncio.sleep(0.25)
-        finally:
-            pending = [t for t in fetch_tasks if not t.done()]
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+                )
+                for post in batch_posts
+            ]
+            try:
+                for offset_idx, task in enumerate(fetch_tasks):
+                    if cancel_fn():
+                        break
+                    bundle = await task
+                    if cancel_fn() or bundle.get("cancelled"):
+                        break
+                    try:
+                        if bundle.get("error") is not None:
+                            raise bundle["error"]
+                        await send_formatted_post(
+                            bot,
+                            chat_id,
+                            bundle["details"],
+                            mode=mode,
+                            reply_to_message_id=reply_to_message_id,
+                            cancel_check=cancel_fn,
+                            prefetched_image=bundle["image_bytes"],
+                        )
+                        sent_count += 1
+                    except Exception as e:
+                        logger.error(f"Failed to process {bundle['url']}: {e}")
+                        if not cancel_fn():
+                            await _send_post_error(bot, chat_id, bundle["url"])
+                    global_idx = batch_start + offset_idx
+                    if global_idx < total_posts - 1 and not cancel_fn():
+                        await asyncio.sleep(post_delay)
+            finally:
+                pending = [t for t in fetch_tasks if not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
         # Ephemeral cleanup: delete top progress message so posts stay clean
         status_msg_deleted = True
@@ -743,11 +764,12 @@ async def try_handle_filter_text(update: Update, context: ContextTypes.DEFAULT_T
         clear_awaiting_filter(context)
         return False
 
+    admin_user = is_admin(user.id)
     expected_kind = awaiting.get("expected_kind")
-    spec = parse_filter_input(message.text, expected_kind=expected_kind)
+    spec = parse_filter_input(message.text, expected_kind=expected_kind, unlimited=admin_user)
     if spec is None:
         await message.reply_text(
-            _invalid_input_hint(expected_kind),
+            _invalid_input_hint(expected_kind, is_admin_user=admin_user),
             parse_mode=ParseMode.HTML,
         )
         return True
@@ -976,7 +998,7 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
             _set_awaiting_filter(context, fid, expected_kind="latest_n", menu_msg_id=msg_id)
             await _edit_message_safe(
                 query,
-                _subprompt_text(forum, "latest_n"),
+                _subprompt_text(forum, "latest_n", is_admin_user=is_admin(user.id)),
                 reply_markup=build_latest_n_keyboard(fid),
             )
             return
