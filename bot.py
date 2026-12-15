@@ -1,21 +1,26 @@
 # bot.py
 # ---------------------------------------------------------------
 # Main entry point.
-# Commands: /start, /mode, /priority, /status, /polling
-# Message handler: user link bhejta hai → scrape → reply
+# Commands: /start, /forums, /mode, /priority, /status, /stop, /polling
+# Message handler: URL ya hybrid filter input handle karta hai
 # JobQueue: polling setup + restart persistence
 # ---------------------------------------------------------------
 
 import asyncio
 import html
 import logging
+import os
 import re
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telegram import BotCommand, Update
 from telegram.constants import ChatType, ParseMode
+from telegram.error import BadRequest, Conflict
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
     filters,
@@ -33,7 +38,6 @@ from config import (
 )
 from scraper import (
     get_post_details,
-    get_post_links_from_forum,
     is_topic_url,
     is_forum_url,
     is_valid_dropmms_url,
@@ -51,6 +55,15 @@ from polling import (
     mark_existing_posts_as_sent,
     send_formatted_post,
     resolve_polling_chat_id,
+)
+from keyboards import build_start_menu_keyboard
+from forum_handlers import (
+    cmd_forums,
+    handle_forum_callback,
+    show_filter_menu_for_url,
+    try_handle_filter_text,
+    clear_awaiting_filter,
+    request_stop,
 )
 
 # ===============================================================
@@ -82,28 +95,35 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not message or not user:
         return
 
+    clear_awaiting_filter(context)
     settings = get_user_settings(user.id)
     mode = settings["mode"]
-    priority = " > ".join(settings["priority"])
+    priority = " > ".join(settings["priority"][:4])
 
     text = (
         "👋 <b>Welcome!</b>\n\n"
         "Main <b>dropmms</b> aur uske mirror sites se streaming links nikaal kar deta hoon.\n\n"
         "📌 <b>Kaise use karein:</b>\n"
-        "• Mujhe koi post ka link bhejein → streaming link milega\n"
-        "• Ya forum page ka link bhejein → saare posts ke links milenge\n\n"
+        "• <code>/forums</code> dabakar usable video forums list se choose karein\n"
+        "• Ya seedha koi post (<code>/topic/</code>) ya forum (<code>/forum/</code>) link bhejein\n\n"
         f"⚙️ <b>Aapki settings:</b>\n"
         f"• Mode: <code>{mode}</code>\n"
-        f"• Priority: <code>{priority}</code>\n\n"
+        f"• Top Priority: <code>{priority}</code>\n\n"
         "🔧 <b>Commands:</b>\n"
+        "/forums — usable video forums list & time/date filters\n"
         "/mode poster — thumbnail + title + link\n"
         "/mode direct — sirf streaming link\n"
-        "/priority streamtape streamfiles vidara lplaygo — priority set karein\n"
+        "/priority streamtape doodstream vidara — priority set karein\n"
         "/status — current settings dekhein\n"
+        "/stop — active scraping rokein\n"
         "/polling on — auto polling on karein (Admin)\n"
         "/polling off — auto polling off karein (Admin)"
     )
-    await message.reply_text(text, parse_mode=ParseMode.HTML)
+    await message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_start_menu_keyboard(),
+    )
 
 
 # ===============================================================
@@ -164,8 +184,8 @@ async def cmd_priority(update: Update, context: ContextTypes.DEFAULT_TYPE):
         settings = get_user_settings(user.id)
         priority = " > ".join(settings["priority"])
         await message.reply_text(
-            f"Current priority: <code>{priority}</code>\n\n"
-            "Use: <code>/priority streamtape streamfiles vidara lplaygo</code>\n"
+            f"Current priority:\n<code>{priority}</code>\n\n"
+            "Use: <code>/priority streamtape doodstream vidara lplaygo</code>\n"
             "(Jo pehle likhenge, woh sabse pehle try hoga)",
             parse_mode=ParseMode.HTML,
         )
@@ -177,7 +197,7 @@ async def cmd_priority(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if p not in valid_providers:
             await message.reply_text(
                 f"❌ Invalid provider: <code>{html.escape(p)}</code>\n\n"
-                f"Valid providers: {', '.join(DEFAULT_PRIORITY)}",
+                f"Valid providers: <code>{', '.join(DEFAULT_PRIORITY)}</code>",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -190,7 +210,7 @@ async def cmd_priority(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     set_user_priority(user.id, new_priority)
     await message.reply_text(
-        f"✅ Priority set: <code>{' > '.join(new_priority)}</code>",
+        f"✅ Priority set:\n<code>{' > '.join(new_priority)}</code>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -227,6 +247,26 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"• Polling Target: <code>{target or 'Not set'}</code>")
 
     await message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+# ===============================================================
+# /stop & /cancel COMMAND
+# ===============================================================
+async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    if not message:
+        return
+
+    clear_awaiting_filter(context)
+    was_active = request_stop(message.chat_id)
+
+    if was_active:
+        await message.reply_text(
+            "🛑 <b>Scraping stopped.</b>\n\nActive extraction rok di gayi hai.",
+            parse_mode=ParseMode.HTML,
+        )
+    else:
+        await message.reply_text("ℹ️ Abhi koi active scraping nahi chal rahi.")
 
 
 # ===============================================================
@@ -314,7 +354,7 @@ async def cmd_polling(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ===============================================================
-# MESSAGE HANDLER (User link bhejta hai)
+# MESSAGE HANDLER (URL ya hybrid chat filter input)
 # ===============================================================
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
@@ -322,12 +362,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not message or not user or not message.text:
         return
 
-    url = _extract_first_url(message.text.strip())
+    raw_text = message.text.strip()
+    url = _extract_first_url(raw_text)
+
+    # 1. Agar URL nahi hai, toh dekhein ki user filter prompt ka jawab de raha hai ya nahi
     if not url:
+        if await try_handle_filter_text(update, context):
+            return
         await message.reply_text(
-            "❌ Kripya ek valid URL bhejein (http/https se shuru hone wala)."
+            "❌ Kripya ek valid URL bhejein ya <code>/forums</code> use karein.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_start_menu_keyboard(),
         )
         return
+
+    # URL mila hai -> koi purana filter wait state ho toh clear karein
+    clear_awaiting_filter(context)
 
     if not is_valid_dropmms_url(url):
         domains_str = ", ".join(SITE_DOMAINS[:4]) + ", ..."
@@ -337,6 +387,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    chat_id = message.chat_id
     settings = get_user_settings(user.id)
     mode = settings["mode"]
     priority = settings["priority"]
@@ -353,7 +404,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             details = await asyncio.to_thread(get_post_details, url, priority=priority)
             await send_formatted_post(
                 context.bot,
-                message.chat_id,
+                chat_id,
                 details,
                 mode=mode,
                 reply_to_message_id=reply_to,
@@ -364,54 +415,62 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
         except Exception as e:
             logger.exception(f"Post scrape failed: {e}")
-            await status_msg.edit_text(f"❌ Error: {e}")
+            await status_msg.edit_text(f"❌ Error: {str(e)[:500]}")
 
     # ============ Case 2: Forum page link (/forum/) ============
     elif is_forum_url(url):
-        status_msg = await message.reply_text("🔍 Forum page se posts dhoondh raha hoon...")
-        try:
-            posts = await asyncio.to_thread(get_post_links_from_forum, url, limit=5)
-            if not posts:
-                await status_msg.edit_text("❌ Is page par koi post nahi mila.")
-                return
-
-            await status_msg.edit_text(
-                f"✅ {len(posts)} posts mile. Har post se streaming links nikaal raha hoon..."
-            )
-
-            for i, post in enumerate(posts):
-                try:
-                    details = await asyncio.to_thread(
-                        get_post_details, post["url"], priority=priority
-                    )
-                    await send_formatted_post(
-                        context.bot,
-                        message.chat_id,
-                        details,
-                        mode=mode,
-                        reply_to_message_id=reply_to,
-                    )
-                except Exception as e:
-                    logger.error(f"Failed to process {post['url']}: {e}")
-                    await message.reply_text(f"❌ Failed: {post['url']}")
-                if i < len(posts) - 1:
-                    await asyncio.sleep(0.4)
-        except Exception as e:
-            logger.exception(f"Forum scrape failed: {e}")
-            await status_msg.edit_text(f"❌ Error: {e}")
+        await show_filter_menu_for_url(update, context, url)
 
     else:
         await message.reply_text(
-            "❌ Yeh link samajh nahi aaya. Kripya <code>/topic/...</code> ya <code>/forum/...</code> ka link bhejein.",
+            "❌ Yeh link samajh nahi aaya. Kripya <code>/topic/...</code> ya <code>/forum/...</code> ka link bhejein (ya <code>/forums</code> chalayein).",
             parse_mode=ParseMode.HTML,
         )
 
 
 # ===============================================================
-# ERROR HANDLER & STARTUP HOOK
+# ERROR HANDLER, HEALTH SERVER & STARTUP HOOK
 # ===============================================================
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    if isinstance(context.error, Conflict):
+        logger.warning("⚠️ Another bot instance was running; this instance has taken over polling.")
+        return
+    if isinstance(context.error, BadRequest) and "Message is not modified" in str(context.error):
+        return
     logger.error(f"Update {update} caused error: {context.error}", exc_info=context.error)
+
+
+def start_health_server():
+    """Agar PORT env var set ho (jaise Render/Cloud Run par), toh HTTP 200 health server start karein."""
+    port_str = os.getenv("PORT", "").strip()
+    if not port_str:
+        return None
+    try:
+        port = int(port_str)
+    except ValueError:
+        logger.warning(f"Invalid PORT value {port_str!r}; skipping health server.")
+        return None
+
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"OK")
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    logger.info(f"🌐 Health-check server listening on 0.0.0.0:{port}")
+    return server
 
 
 async def post_init(app: Application) -> None:
@@ -419,22 +478,22 @@ async def post_init(app: Application) -> None:
     try:
         await app.bot.set_my_commands([
             BotCommand("start", "Bot welcome & help"),
+            BotCommand("forums", "Usable video forums list & filters"),
             BotCommand("mode", "Output mode set karein (poster/direct)"),
             BotCommand("priority", "Streaming provider priority set karein"),
             BotCommand("status", "Current settings aur polling status dekhein"),
+            BotCommand("stop", "Active scraping rokein"),
             BotCommand("polling", "Auto polling on/off karein (Admin)"),
         ])
     except Exception as e:
         logger.warning(f"Could not register bot commands: {e}")
 
-    # Sirf TRUE first run par (jab sent_posts.json na ho) purane posts mark karein
     if not has_sent_posts_file():
         try:
             await asyncio.to_thread(mark_existing_posts_as_sent, 20)
         except Exception as e:
             logger.warning(f"Could not mark existing posts: {e}")
 
-    # Agar pehle /polling on kiya tha toh restart par auto-resume karein
     polling_state = get_polling_state()
     if polling_state.get("enabled") and app.job_queue is not None:
         if not app.job_queue.get_jobs_by_name("polling"):
@@ -457,14 +516,25 @@ def main():
 
     logger.info("Bot start ho raha hai...")
 
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .build()
+    )
 
     # Commands
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler(["forums", "scrape"], cmd_forums))
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("priority", cmd_priority))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler(["stop", "cancel"], cmd_stop))
     app.add_handler(CommandHandler("polling", cmd_polling))
+
+    # Inline button callbacks
+    app.add_handler(CallbackQueryHandler(handle_forum_callback))
 
     # Message handler (edited messages ignore karein)
     app.add_handler(
@@ -477,6 +547,7 @@ def main():
     # Error handler
     app.add_error_handler(error_handler)
 
+    start_health_server()
     logger.info("Bot ready. Polling...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 

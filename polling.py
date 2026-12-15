@@ -1,18 +1,18 @@
 # polling.py
 # ---------------------------------------------------------------
 # RSS-jaisa polling system + shared post delivery helper.
-# Bot har POLL_INTERVAL_SECONDS seconds mein forum check karega,
-# naye posts dhoondhega (sent_posts.json se compare karke),
-# aur target chat par bhejega.
-#
-# JobQueue se trigger hota hai (bot.py mein setup hoga).
+# Features:
+#   - Multi-candidate thumbnail download + validation + optimization
+#   - Detached photo + full text links jab caption > 1024 chars ho
+#   - Chunked HTML text delivery (>4096 chars safe) + RetryAfter handling
+#   - Cancellation-aware delivery support (/stop ke liye)
 # ---------------------------------------------------------------
 
 import asyncio
 import logging
 from io import BytesIO
+from typing import Callable
 
-import requests
 from telegram import Bot
 from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TelegramError
@@ -21,46 +21,31 @@ from config import (
     POLL_FORUM_URL,
     POLL_MAX_POSTS,
     POLL_TARGET_CHAT_ID,
-    REQUEST_TIMEOUT,
 )
-from scraper import get_post_links_from_forum, get_post_details, HEADERS
+from scraper import (
+    get_post_links_from_forum,
+    get_post_details,
+    download_image_bytes,
+)
 from storage import (
     is_post_sent,
     mark_post_sent,
     get_user_settings,
     get_polling_state,
 )
-from formatter import format_post
+from formatter import (
+    format_post,
+    format_short_caption,
+    split_html_chunks,
+    MAX_TELEGRAM_CAPTION,
+)
 
 logger = logging.getLogger(__name__)
-
-_MAX_THUMB_BYTES = 5 * 1024 * 1024  # 5 MB Telegram photo limit guard
 
 
 # ===============================================================
 # SHARED POST DELIVERY HELPER (bot.py + polling.py dono use karte hain)
 # ===============================================================
-
-def _download_thumbnail_bytes(thumbnail_url: str, referer: str | None = None) -> BytesIO | None:
-    """Agar Telegram remote image URL fetch na kar sake, toh in-memory download try karein."""
-    try:
-        headers = dict(HEADERS)
-        if referer:
-            headers["Referer"] = referer
-        resp = requests.get(thumbnail_url, headers=headers, timeout=REQUEST_TIMEOUT)
-        resp.raise_for_status()
-        content_type = resp.headers.get("Content-Type", "").lower()
-        if "image" not in content_type and not thumbnail_url.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-            return None
-        if len(resp.content) > _MAX_THUMB_BYTES or len(resp.content) == 0:
-            return None
-        bio = BytesIO(resp.content)
-        bio.name = "thumb.jpg"
-        return bio
-    except Exception as e:
-        logger.debug(f"Thumbnail download fallback failed for {thumbnail_url}: {e}")
-        return None
-
 
 async def _call_with_retry_after(coro_factory):
     """Telegram RetryAfter (flood limit) aane par wait karke ek baar retry karein."""
@@ -73,58 +58,114 @@ async def _call_with_retry_after(coro_factory):
         return await coro_factory()
 
 
+async def _send_photo_bytes(
+    bot: Bot,
+    chat_id: int | str,
+    image_bytes: bytes,
+    caption: str,
+    reply_to_message_id: int | None = None,
+) -> None:
+    """BytesIO har retry par naya banakar photo bhejein (stream EOF se bachne ke liye)."""
+    async def _attempt():
+        bio = BytesIO(image_bytes)
+        bio.name = "poster.jpg"
+        return await bot.send_photo(
+            chat_id=chat_id,
+            photo=bio,
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+            reply_to_message_id=reply_to_message_id,
+        )
+
+    await _call_with_retry_after(_attempt)
+
+
+async def _send_text_chunks(
+    bot: Bot,
+    chat_id: int | str,
+    text: str,
+    reply_to_message_id: int | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> None:
+    """Lambi message ko safe HTML chunks mein bhejein."""
+    for idx, chunk in enumerate(split_html_chunks(text)):
+        if cancel_check and cancel_check():
+            return
+        reply_id = reply_to_message_id if idx == 0 else None
+        await _call_with_retry_after(
+            lambda c=chunk, r=reply_id: bot.send_message(
+                chat_id=chat_id,
+                text=c,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_to_message_id=r,
+            )
+        )
+
+
 async def send_formatted_post(
     bot: Bot,
     chat_id: int | str,
     details: dict,
     mode: str = "poster",
     reply_to_message_id: int | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> None:
     """
-    Formatted post ko thumbnail ke saath (ya text fallback ke saath) Telegram par bhejein.
+    Formatted post ko validated thumbnail ke saath (ya detached photo + text chunks) bhejein.
     """
+    if cancel_check and cancel_check():
+        return
+
     text = format_post(details, mode=mode)
-    thumbnail = details.get("thumbnail")
     post_url = details.get("post_url")
 
-    if thumbnail and len(text) <= 1024:
+    candidates = list(details.get("thumbnail_candidates") or [])
+    if not candidates and details.get("thumbnail"):
+        candidates = [details["thumbnail"]]
+
+    image_bytes = None
+    for cand_url in candidates[:8]:
+        if cancel_check and cancel_check():
+            return
         try:
-            await _call_with_retry_after(
-                lambda: bot.send_photo(
-                    chat_id=chat_id,
-                    photo=thumbnail,
-                    caption=text,
-                    parse_mode=ParseMode.HTML,
-                    reply_to_message_id=reply_to_message_id,
-                )
+            image_bytes = await asyncio.to_thread(download_image_bytes, cand_url, post_url)
+            if image_bytes:
+                break
+        except Exception:
+            continue
+
+    if cancel_check and cancel_check():
+        return
+
+    if image_bytes and len(text) <= MAX_TELEGRAM_CAPTION:
+        try:
+            await _send_photo_bytes(
+                bot, chat_id, image_bytes, text, reply_to_message_id=reply_to_message_id
             )
             return
         except TelegramError as e:
-            logger.warning(f"Remote thumbnail failed ({e}); trying direct image upload...")
-            thumb_bytes = await asyncio.to_thread(_download_thumbnail_bytes, thumbnail, post_url)
-            if thumb_bytes is not None:
-                try:
-                    await _call_with_retry_after(
-                        lambda: bot.send_photo(
-                            chat_id=chat_id,
-                            photo=thumb_bytes,
-                            caption=text,
-                            parse_mode=ParseMode.HTML,
-                            reply_to_message_id=reply_to_message_id,
-                        )
-                    )
-                    return
-                except TelegramError as e2:
-                    logger.warning(f"Uploaded thumbnail failed ({e2}); sending text only.")
+            logger.warning(f"Thumbnail photo send failed ({e}); falling back to text.")
 
-    await _call_with_retry_after(
-        lambda: bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-            reply_to_message_id=reply_to_message_id,
-        )
+    if image_bytes and len(text) > MAX_TELEGRAM_CAPTION:
+        try:
+            await _send_photo_bytes(
+                bot,
+                chat_id,
+                image_bytes,
+                format_short_caption(details),
+                reply_to_message_id=reply_to_message_id,
+            )
+            reply_to_message_id = None  # Text message turant neeche bhejein
+        except TelegramError as e:
+            logger.warning(f"Detached thumbnail send failed ({e}); sending text only.")
+
+    await _send_text_chunks(
+        bot,
+        chat_id,
+        text,
+        reply_to_message_id=reply_to_message_id,
+        cancel_check=cancel_check,
     )
 
 
@@ -203,7 +244,6 @@ async def _send_post(bot: Bot, target_chat_id: int | str, post: dict) -> None:
     except RuntimeError as e:
         status = getattr(e, "status_code", 0)
         logger.error(f"Polling: scrape failed for {post_url}: {e}")
-        # Sirf 404/permanent HTTP client errors par sent mark karein; network/5xx par retry hone dein
         if status and 400 <= status < 500 and status not in (403, 429):
             mark_post_sent(post_url)
         return

@@ -2,24 +2,48 @@
 # ---------------------------------------------------------------
 # Yeh file dropmms aur uske mirror sites se data nikaalti hai:
 #   1. Forum page se post links (polling aur /forum links ke liye)
-#   2. Post page se title, thumbnail, aur streaming links (priority/fallback ke saath)
+#   2. Post page se title, thumbnail candidates, aur streaming links
 #
-# Features:
-#   - Thread-safe per-thread requests.Session (asyncio.to_thread ke saath safe)
-#   - Automatic mirror fallback agar koi domain timeout / 5xx de
-#   - IPS grid + classic list dono layouts ka proper title extraction
-#   - Lazy-loaded images (data-src) aur plain-text streaming links support
+# Upgrades:
+#   - Thread-safe multi-tier HTTP transport (requests -> curl_cffi -> cloudscraper)
+#   - Automatic mirror fallback agar koi domain timeout / 403 / 5xx de
+#   - Expanded streaming providers + ad-domain exclusion + direct .mp4 detection
+#   - Multi-candidate thumbnail cleaning, viewer resolution, byte/dimension validation,
+#     aur Telegram chat aspect-ratio optimization
 # ---------------------------------------------------------------
 
+import io
 import re
 import time
 import logging
 import threading
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qs, urlencode
+
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup
+
+try:
+    from PIL import Image
+    HAS_PILLOW = True
+except ImportError:
+    Image = None
+    HAS_PILLOW = False
+
+try:
+    from curl_cffi import requests as cffi_requests
+    HAS_CURL_CFFI = True
+except ImportError:
+    cffi_requests = None
+    HAS_CURL_CFFI = False
+
+try:
+    import cloudscraper
+    HAS_CLOUDSCRAPER = True
+except ImportError:
+    cloudscraper = None
+    HAS_CLOUDSCRAPER = False
 
 from config import (
     BASE_URL,
@@ -28,19 +52,24 @@ from config import (
     TOPIC_URL_PATTERN,
     FORUM_URL_PATTERN,
     STREAMING_PROVIDERS,
+    EXCLUDED_STREAMING_DOMAINS,
     DEFAULT_PRIORITY,
     REQUEST_TIMEOUT,
     CONNECT_TIMEOUT,
     MAX_TITLE_LENGTH,
     MAX_LINKS_PER_POST,
+    MAX_RANGE_PAGES,
+    FORUM_CACHE_TTL,
     PROXIES,
+    SCRAPER_PROXIES,
 )
+from time_filters import FilterSpec, parse_iso_to_ist, parse_relative_to_ist
 
 logger = logging.getLogger(__name__)
 
 
 # ===============================================================
-# THREAD-SAFE HTTP SESSION + MIRROR STATE
+# THREAD-SAFE HTTP TRANSPORT (requests + curl_cffi + cloudscraper)
 # ===============================================================
 
 HEADERS = {
@@ -49,7 +78,7 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
     "Connection": "keep-alive",
 }
@@ -60,12 +89,59 @@ _working_mirror: str | None = None
 _failed_mirrors: dict[str, float] = {}
 _MIRROR_FAIL_TTL = 300.0  # seconds
 
+_ANTIBOT_STATUSES = (403, 429, 503)
+_CF_BROWSERS = ("chrome131", "chrome124", "chrome120")
+_MAX_THUMB_BYTES = 5 * 1024 * 1024  # 5 MB Telegram photo limit guard
+
 _RELATIVE_TIME_RE = re.compile(
     r"^(?:\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago|yesterday|just now)$",
     re.I,
 )
 _URL_TEXT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.I)
 _TOPIC_ID_RE = re.compile(r"/topic/(\d+)(?:-|/|$)", re.I)
+
+_IMAGE_HOST_KEYWORDS = (
+    "postimg",
+    "pixhost",
+    "imgbox",
+    "imagebam",
+    "ibb.co",
+    "turboimagehost",
+    "imx.to",
+    "picbaron",
+    "imagetwist",
+)
+
+_THUMB_BLACKLIST = (
+    "blank.gif",
+    "blank.png",
+    "spacer",
+    "transparent",
+    "1x1",
+    "pixel.gif",
+    "default_og",
+    "default_avatar",
+    "default_photo",
+    "avatar",
+    "userphoto",
+    "ipsuserphoto",
+    "emoticon",
+    "emoji",
+    "smilies",
+    "twemoji",
+    "site_logo",
+    "logo.png",
+    "logo.jpg",
+    "logo.svg",
+    "loading.gif",
+    "placeholder",
+    "svg+xml",
+    "attachment-icon",
+    "theme_logo",
+    "favicon",
+    "ad_banner",
+    "ad_overlay",
+)
 
 
 def _get_session() -> requests.Session:
@@ -93,6 +169,136 @@ def _get_session() -> requests.Session:
     return session
 
 
+def _get_cffi_session(use_proxy: bool = False):
+    """Thread-local curl_cffi Session return karein (Cloudflare fallback ke liye)."""
+    if not HAS_CURL_CFFI or cffi_requests is None:
+        return None
+    if use_proxy and not SCRAPER_PROXIES:
+        return None
+
+    attr = "cffi_proxy_session" if use_proxy else "cffi_session"
+    sess = getattr(_thread_local, attr, None)
+    if sess is None:
+        try:
+            target_proxies = SCRAPER_PROXIES if use_proxy else (PROXIES or None)
+            sess = cffi_requests.Session(impersonate="chrome131", proxies=target_proxies)
+            setattr(_thread_local, attr, sess)
+        except Exception as e:
+            logger.debug(f"Could not create curl_cffi session (proxy={use_proxy}): {e}")
+            return None
+    return sess
+
+
+def _try_cf_get(url: str, fetch_headers: dict, timeout: int, use_proxy: bool = False):
+    """Cloudflare-aware transport try karein: curl_cffi -> cloudscraper."""
+    last_resp = None
+    sess = _get_cffi_session(use_proxy=use_proxy)
+    browsers = _CF_BROWSERS[:1] if use_proxy else _CF_BROWSERS
+
+    if sess is not None:
+        cf_headers = {
+            k: v
+            for k, v in fetch_headers.items()
+            if k.lower()
+            not in (
+                "connection",
+                "user-agent",
+                "accept",
+                "accept-encoding",
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+            )
+        }
+        warmed_origin = False
+        for browser in browsers:
+            try:
+                resp = sess.get(url, headers=cf_headers, impersonate=browser, timeout=timeout)
+                last_resp = resp
+                if resp.status_code < 400 or resp.status_code in (400, 404, 410):
+                    return resp
+                if resp.status_code == 403 and not warmed_origin:
+                    warmed_origin = True
+                    parsed = urlparse(url)
+                    if parsed.scheme and parsed.netloc:
+                        origin = f"{parsed.scheme}://{parsed.netloc}/"
+                        if url.rstrip("/") != origin.rstrip("/"):
+                            try:
+                                warm = sess.get(origin, headers=cf_headers, impersonate=browser, timeout=timeout)
+                                if warm.status_code < 400:
+                                    retry_headers = dict(cf_headers)
+                                    retry_headers["Referer"] = origin
+                                    retry_resp = sess.get(
+                                        url, headers=retry_headers, impersonate=browser, timeout=timeout
+                                    )
+                                    last_resp = retry_resp
+                                    if retry_resp.status_code < 400 or retry_resp.status_code in (400, 404, 410):
+                                        return retry_resp
+                            except Exception as warm_err:
+                                logger.debug(f"Origin warm-up note for {origin}: {warm_err}")
+            except Exception as e:
+                logger.debug(f"curl_cffi ({browser}, proxy={use_proxy}) note for {url}: {e}")
+
+    if HAS_CLOUDSCRAPER and cloudscraper is not None and (not use_proxy or last_resp is None):
+        try:
+            scraper_inst = getattr(_thread_local, "cloudscraper", None)
+            if scraper_inst is None:
+                scraper_inst = cloudscraper.create_scraper()
+                _thread_local.cloudscraper = scraper_inst
+            target_proxies = SCRAPER_PROXIES if use_proxy else (PROXIES or None)
+            resp = scraper_inst.get(
+                url,
+                headers=fetch_headers,
+                timeout=timeout,
+                proxies=target_proxies,
+            )
+            if resp.status_code < 400 or resp.status_code in (400, 404, 410):
+                return resp
+            if last_resp is None:
+                last_resp = resp
+        except Exception as e:
+            logger.debug(f"cloudscraper note (proxy={use_proxy}) for {url}: {e}")
+
+    return last_resp
+
+
+def _http_get(
+    url: str,
+    *,
+    headers: dict | None = None,
+    timeout: int = REQUEST_TIMEOUT,
+    allow_proxy: bool = True,
+):
+    """
+    Multi-tier GET:
+      1) Fast direct requests.Session
+      2) Anti-bot status (403/429/503) par curl_cffi -> cloudscraper fallback
+      3) Optional SCRAPER_PROXIES fallback agar direct block ho
+    """
+    fetch_headers = dict(HEADERS)
+    parsed = urlparse(url)
+    if parsed.scheme and parsed.netloc:
+        fetch_headers["Referer"] = f"{parsed.scheme}://{parsed.netloc}/"
+    if headers:
+        fetch_headers.update(headers)
+
+    session = _get_session()
+    resp = session.get(url, headers=fetch_headers, timeout=(min(CONNECT_TIMEOUT, timeout), timeout))
+    if resp.status_code in _ANTIBOT_STATUSES:
+        cf_resp = _try_cf_get(url, fetch_headers, timeout=timeout, use_proxy=False)
+        if cf_resp is not None and cf_resp.status_code < 400:
+            return cf_resp
+        if allow_proxy and SCRAPER_PROXIES:
+            proxy_resp = _try_cf_get(url, fetch_headers, timeout=timeout, use_proxy=True)
+            if proxy_resp is not None and proxy_resp.status_code < 400:
+                return proxy_resp
+            if proxy_resp is not None:
+                return proxy_resp
+        if cf_resp is not None:
+            return cf_resp
+    return resp
+
+
 # ===============================================================
 # URL & DOMAIN HELPERS
 # ===============================================================
@@ -109,6 +315,18 @@ def _is_domain_match(host: str, domain: str) -> bool:
     """Exact domain ya subdomain match check karein."""
     domain = domain.lower().lstrip(".")
     return bool(host) and (host == domain or host.endswith("." + domain))
+
+
+def _matches_provider_rule(domain: str, rule: str) -> bool:
+    """Domain ko exact, prefix ('dood.'), ya brand token rule se match karein."""
+    rule = rule.lower().strip()
+    if not rule or not domain:
+        return False
+    if rule.endswith("."):
+        return domain.startswith(rule) or ("." + rule) in domain
+    if "." in rule:
+        return _is_domain_match(domain, rule)
+    return rule in domain
 
 
 def _is_mirror_host(host: str) -> bool:
@@ -133,7 +351,6 @@ def _candidate_urls(url: str) -> list[str]:
 
     now = time.monotonic()
     with _mirror_lock:
-        # Expired failures saaf karein
         expired = [h for h, ts in _failed_mirrors.items() if now - ts >= _MIRROR_FAIL_TTL]
         for h in expired:
             _failed_mirrors.pop(h, None)
@@ -188,11 +405,10 @@ def _mark_mirror_working(host: str) -> None:
 
 def _fetch_single(url: str) -> tuple[BeautifulSoup, str]:
     """Ek single URL fetch karein aur (BeautifulSoup, final_url) return karein."""
-    session = _get_session()
     try:
-        resp = session.get(url, timeout=(CONNECT_TIMEOUT, REQUEST_TIMEOUT))
+        resp = _http_get(url, timeout=REQUEST_TIMEOUT, allow_proxy=True)
         resp.raise_for_status()
-        return BeautifulSoup(resp.text, "html.parser"), resp.url
+        return BeautifulSoup(resp.text, "html.parser"), str(resp.url)
     except requests.exceptions.Timeout as e:
         raise RuntimeError(f"Connection timeout ({REQUEST_TIMEOUT}s)") from e
     except requests.exceptions.ConnectionError as e:
@@ -202,6 +418,16 @@ def _fetch_single(url: str) -> tuple[BeautifulSoup, str]:
         err = RuntimeError(f"HTTP Error {status or '?'}")
         err.status_code = status  # type: ignore[attr-defined]
         raise err from e
+    except Exception as e:
+        if "timed out" in str(e).lower() or "timeout" in type(e).__name__.lower():
+            raise RuntimeError(f"Connection timeout ({REQUEST_TIMEOUT}s)") from e
+        err_resp = getattr(e, "response", None)
+        status = getattr(err_resp, "status_code", 0) or 0
+        if status:
+            err = RuntimeError(f"HTTP Error {status}")
+            err.status_code = status  # type: ignore[attr-defined]
+            raise err from e
+        raise RuntimeError(f"Website connection failed: {e}") from e
 
 
 def _fetch_soup(url: str) -> tuple[BeautifulSoup, str]:
@@ -220,7 +446,6 @@ def _fetch_soup(url: str) -> tuple[BeautifulSoup, str]:
             return soup, final_url
         except RuntimeError as e:
             status = getattr(e, "status_code", 0)
-            # 404 par fallback na karein (post delete ho sakta hai); network/5xx/403 par mirror try karein
             if status and status not in (403, 429) and status < 500:
                 logger.error(f"HTTP {status}: {candidate}")
                 raise
@@ -253,22 +478,31 @@ def get_post_key(url: str) -> str:
 
 
 # ===============================================================
-# STREAMING LINK DETECTION (priority/fallback ke saath)
+# STREAMING LINK DETECTION (priority/fallback + ad exclusion)
 # ===============================================================
 
 def _get_provider_key(url: str) -> str | None:
-    """URL ka provider key return karein (streamtape, streamfiles, etc.) ya None."""
-    if not url:
+    """URL ka provider key return karein (streamtape, doodstream, direct_mp4, etc.) ya None."""
+    if not url or not isinstance(url, str):
         return None
     domain = _extract_hostname(url)
     if not domain:
         return None
     if domain.startswith("www."):
         domain = domain[4:]
-    for provider, mirrors in STREAMING_PROVIDERS.items():
-        for mirror in mirrors:
-            if _is_domain_match(domain, mirror):
+
+    if any(_is_domain_match(domain, excl) or excl in domain for excl in EXCLUDED_STREAMING_DOMAINS):
+        return None
+
+    for provider, rules in STREAMING_PROVIDERS.items():
+        for rule in rules:
+            if _matches_provider_rule(domain, rule):
                 return provider
+
+    path_low = urlparse(url).path.lower()
+    if path_low.endswith(".mp4"):
+        return "direct_mp4"
+
     return None
 
 
@@ -303,7 +537,6 @@ def _extract_links_from_scope(scope, post_url: str) -> dict:
             if val:
                 _add_grouped_link(grouped, val, post_url)
 
-    # Plain-text URLs (agar kisi ne <a> tag ke bina link paste kiya ho)
     raw_text = scope.get_text(" ")
     for match in _URL_TEXT_RE.findall(raw_text):
         cleaned = match.rstrip(".,;:!?)]}")
@@ -315,8 +548,7 @@ def _extract_links_from_scope(scope, post_url: str) -> dict:
 def _extract_streaming_links(soup: BeautifulSoup, post_url: str) -> dict:
     """
     Post page se saare streaming links nikaalein, provider ke hisaab se group karke.
-    Pehle main post (commentContent[0]) check karta hai, warna fallback full page par.
-    Returns: {"streamtape": [url1, url2], "vidara": [url3], ...}
+    Pehle main post (commentContent[0]) check karta hai, warna fallback main scope par.
     """
     comments = soup.find_all("div", attrs={"data-role": "commentContent"})
     if comments:
@@ -324,7 +556,6 @@ def _extract_streaming_links(soup: BeautifulSoup, post_url: str) -> dict:
         if grouped:
             return grouped
 
-    # Fallback: main content ya full page (sidebar/header/footer chhodkar)
     main_scope = soup.find("main") or soup.find("div", id="ipsLayout_mainArea") or soup
     return _extract_links_from_scope(main_scope, post_url)
 
@@ -333,7 +564,6 @@ def _select_links_by_priority(grouped: dict, priority: list) -> tuple[str | None
     """
     Priority order ke hisaab se links select karein.
     Agar priority wala provider nahi mila, toh next provider try karega (fallback).
-    Returns: (selected_provider, list_of_links)
     """
     if not grouped:
         return None, []
@@ -350,7 +580,7 @@ def _select_links_by_priority(grouped: dict, priority: list) -> tuple[str | None
 
 
 # ===============================================================
-# TITLE + THUMBNAIL EXTRACTION
+# TITLE + MULTI-CANDIDATE THUMBNAIL PIPELINE
 # ===============================================================
 
 def _extract_title(soup: BeautifulSoup) -> str:
@@ -377,35 +607,225 @@ def _extract_title(soup: BeautifulSoup) -> str:
 
 
 def _is_valid_thumb_url(src: str | None) -> bool:
-    """Filter out spacer, emoticon, data URI, aur avatar images."""
-    if not src:
+    """Filter out spacer, emoticon, data URI, logos, aur avatar images."""
+    if not src or not isinstance(src, str):
         return False
     low = src.strip().lower()
     if not low or low.startswith("data:"):
         return False
-    skip_tokens = ("spacer", "emoticon", "emoji", "smilies", "twemoji", "default_photo")
-    return not any(tok in low for tok in skip_tokens)
+    return not any(tok in low for tok in _THUMB_BLACKLIST)
+
+
+def _clean_highres_image_url(url: str) -> str:
+    """Thumbnail / scaled image-host URLs ko original high-res URL mein convert karein."""
+    if not url or not isinstance(url, str):
+        return url
+
+    cleaned = url.strip()
+    cleaned = re.sub(r"\.thumb\.(jpg|jpeg|png|webp)(\.[a-f0-9]+)?$", r".\1", cleaned, flags=re.I)
+    cleaned = re.sub(r"\.thumb\.", ".", cleaned, flags=re.I)
+
+    if "pixhost.to/thumbs/" in cleaned:
+        cleaned = cleaned.replace("/thumbs/", "/images/")
+        cleaned = re.sub(r"https?://t(\d+)\.pixhost\.to", r"https://img\1.pixhost.to", cleaned)
+
+    if "imgbox.com" in cleaned and "thumbs" in cleaned:
+        cleaned = cleaned.replace("thumbs", "images").replace("_t.", "_o.")
+
+    if "postimg.cc" in cleaned and "/t/" in cleaned:
+        cleaned = cleaned.replace("/t/", "/")
+
+    cleaned = re.sub(r"-\d+x\d+\.(jpg|jpeg|png|webp)$", r".\1", cleaned, flags=re.I)
+    return cleaned
+
+
+def _extract_thumbnail_candidates(soup: BeautifulSoup, post_url: str) -> list[str]:
+    """Post se saare valid thumbnail candidates priority order mein extract karein."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add_candidate(raw_url: str | None) -> None:
+        if not _is_valid_thumb_url(raw_url):
+            return
+        cleaned = _clean_highres_image_url(raw_url)  # type: ignore[arg-type]
+        full = urljoin(post_url, cleaned)
+        if full.startswith(("http://", "https://")) and _is_valid_thumb_url(full) and full not in seen:
+            seen.add(full)
+            candidates.append(full)
+
+    comments = soup.find_all("div", attrs={"data-role": "commentContent"})
+    scopes = [comments[0]] if comments else []
+
+    for post_body in scopes:
+        # 1. Lazy/direct image attributes on ipsImage (direct CDN images first)
+        for img in post_body.find_all("img", class_=re.compile(r"ipsImage", re.I)):
+            for attr in ("data-highres", "data-src", "data-original", "data-lazy-src", "data-image", "src"):
+                add_candidate(img.get(attr))
+            parent = img.parent
+            if parent and parent.name == "a" and parent.get("href"):
+                add_candidate(parent["href"])
+
+        # 2. IPS attachment links & direct image/host links
+        for a in post_body.find_all("a", class_=re.compile(r"ipsAttachLink", re.I)):
+            add_candidate(a.get("href"))
+
+        for a in post_body.find_all("a", href=True):
+            href = a["href"].strip()
+            low_href = href.lower().split("?")[0]
+            if low_href.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp")):
+                add_candidate(href)
+            elif any(ih in low_href for ih in _IMAGE_HOST_KEYWORDS):
+                add_candidate(href)
+
+        # 3. Remaining <img> tags inside post body
+        for img in post_body.find_all("img"):
+            for attr in ("data-highres", "data-src", "data-original", "data-lazy-src", "data-image", "src"):
+                add_candidate(img.get(attr))
+            parent = img.parent
+            if parent and parent.name == "a" and parent.get("href"):
+                add_candidate(parent["href"])
+
+    # 4. Meta tags fallback (og:image / twitter:image)
+    for attrs in ({"property": "og:image"}, {"name": "og:image"}, {"name": "twitter:image"}):
+        meta = soup.find("meta", attrs=attrs)
+        if meta and meta.get("content"):
+            add_candidate(meta["content"])
+
+    return candidates
 
 
 def _extract_thumbnail(soup: BeautifulSoup, post_url: str) -> str | None:
-    """Post ka thumbnail nikaalein (og:image ya post body ke pehle valid image se)."""
-    for prop in (("meta", {"property": "og:image"}), ("meta", {"name": "twitter:image"})):
-        meta = soup.find(prop[0], attrs=prop[1])
-        if meta and meta.get("content"):
-            cand = urljoin(post_url, meta["content"].strip())
-            if cand.startswith(("http://", "https://")) and _is_valid_thumb_url(cand):
-                return cand
+    """Post ka pehla valid thumbnail candidate return karein."""
+    candidates = _extract_thumbnail_candidates(soup, post_url)
+    return candidates[0] if candidates else None
 
-    comments = soup.find_all("div", attrs={"data-role": "commentContent"})
-    for post_body in comments:
-        for img in post_body.find_all("img"):
-            for attr in ("data-src", "data-lazy-src", "data-original", "src"):
-                src = img.get(attr)
-                if _is_valid_thumb_url(src):
-                    full = urljoin(post_url, src.strip())
-                    if full.startswith(("http://", "https://")):
-                        return full
 
+def is_valid_image_bytes(data: bytes) -> bool:
+    """Verify magic bytes taaki HTML error pages ya broken files image na maani jayein."""
+    if not data or len(data) < 512:
+        return False
+    prefix = data[:32].strip()
+    if prefix.startswith(b"<") or b"<!doc" in prefix.lower() or b"<html" in prefix.lower():
+        return False
+    if data[:3] == b"\xff\xd8\xff":
+        return True
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return True
+    if data[:4] == b"RIFF" and len(data) >= 12 and data[8:12] == b"WEBP":
+        return True
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return True
+    if data[:2] == b"BM":
+        return True
+    return False
+
+
+def is_valid_thumbnail_image(data: bytes, min_width: int = 180, min_height: int = 180) -> bool:
+    """Pillow se verify karein ki image tiny icon/avatar se badi hai."""
+    if not data or len(data) < 512:
+        return False
+    if not HAS_PILLOW or Image is None:
+        return True
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            w, h = im.size
+            if w < min_width and h < min_height:
+                logger.info(f"Rejected tiny candidate thumbnail ({w}x{h} px)")
+                return False
+            return True
+    except Exception:
+        return True
+
+
+def optimize_image_for_telegram(data: bytes) -> bytes:
+    """Very tall vertical images ko dark padding dekar Telegram chat crop hone se bachayein."""
+    if not HAS_PILLOW or Image is None:
+        return data
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            w, h = im.size
+            if w > 0 and (h / w) > 1.7:
+                im = im.convert("RGB")
+                target_w = int(h * 0.67)
+                pad_left = max(0, (target_w - w) // 2)
+                new_im = Image.new("RGB", (target_w, h), (18, 18, 18))
+                new_im.paste(im, (pad_left, 0))
+                out_buf = io.BytesIO()
+                new_im.save(out_buf, format="JPEG", quality=92)
+                optimized = out_buf.getvalue()
+                if len(optimized) <= _MAX_THUMB_BYTES:
+                    return optimized
+            return data
+    except Exception as e:
+        logger.debug(f"Image optimization note: {e}")
+        return data
+
+
+def _resolve_image_viewer_url(viewer_url: str, html_text: str) -> str | None:
+    """Image-host viewer webpage se direct image URL extract karein."""
+    try:
+        soup = BeautifulSoup(html_text, "html.parser")
+        for attrs in ({"property": "og:image"}, {"name": "og:image"}, {"name": "twitter:image"}):
+            tag = soup.find("meta", attrs=attrs)
+            if tag and tag.get("content"):
+                c = tag["content"].strip()
+                if _is_valid_thumb_url(c) and c.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    return urljoin(viewer_url, c)
+
+        main_img = (
+            soup.find("img", class_=re.compile(r"\b(pic|img|centred|main-image|main_image)\b", re.I))
+            or soup.find("img", id=re.compile(r"^(main-image|image|show_image|img_obj|pic)$", re.I))
+        )
+        if main_img and main_img.get("src") and _is_valid_thumb_url(main_img["src"]):
+            return urljoin(viewer_url, main_img["src"].strip())
+
+        for img in soup.find_all("img", src=True):
+            src = img["src"].strip()
+            if src.lower().split("?")[0].endswith((".jpg", ".jpeg", ".png", ".webp")) and _is_valid_thumb_url(src):
+                return urljoin(viewer_url, src)
+    except Exception:
+        pass
+    return None
+
+
+def download_image_bytes(image_url: str, referer: str | None = None) -> bytes | None:
+    """
+    Thumbnail URL ko memory mein download karke validate aur optimize karein.
+    Agar viewer HTML page mile toh direct image URL resolve karke dubara fetch karega.
+    """
+    if not image_url or not isinstance(image_url, str):
+        return None
+    req_headers = {"Referer": referer} if referer else None
+
+    try:
+        resp = _http_get(image_url, headers=req_headers, timeout=min(12, REQUEST_TIMEOUT), allow_proxy=False)
+        if resp.status_code != 200 or not resp.content:
+            return None
+
+        if len(resp.content) <= _MAX_THUMB_BYTES and is_valid_image_bytes(resp.content):
+            if is_valid_thumbnail_image(resp.content):
+                return optimize_image_for_telegram(resp.content)
+            return None
+
+        content_type = resp.headers.get("Content-Type", "").lower()
+        if "text/html" in content_type or resp.content[:1] == b"<":
+            direct_url = _resolve_image_viewer_url(image_url, resp.text)
+            if direct_url and direct_url != image_url:
+                direct_resp = _http_get(
+                    direct_url,
+                    headers={"Referer": image_url},
+                    timeout=min(12, REQUEST_TIMEOUT),
+                    allow_proxy=False,
+                )
+                if (
+                    direct_resp.status_code == 200
+                    and len(direct_resp.content) <= _MAX_THUMB_BYTES
+                    and is_valid_image_bytes(direct_resp.content)
+                    and is_valid_thumbnail_image(direct_resp.content)
+                ):
+                    return optimize_image_for_telegram(direct_resp.content)
+    except Exception as e:
+        logger.debug(f"Could not download thumbnail bytes from {image_url}: {e}")
     return None
 
 
@@ -430,42 +850,350 @@ def _extract_candidate_title(a_tag) -> str:
     return text_title
 
 
-def get_post_links_from_forum(forum_url: str, limit: int = 5) -> list:
-    """
-    Forum page se post links nikaalein (polling ke liye).
-    Returns: list of {"title": ..., "url": ...}
-    """
-    soup, resolved_url = _fetch_soup(forum_url)
-    posts_by_url: dict[str, dict] = {}
+def _build_forum_page_url(forum_url: str, page: int = 1) -> str:
+    """Forum URL ko pagination aur start_date descending sort ke saath normalize karein."""
+    parsed = urlparse(forum_url)
+    path = re.sub(r"/page/\d+/?$", "/", parsed.path)
+    if not path.endswith("/"):
+        path += "/"
+    if page > 1:
+        path = f"{path}page/{page}/"
 
-    for a in soup.find_all("a", href=True):
-        # Sidebar widgets (e.g. Recent Topics) skip karein
-        if a.find_parent(["aside", "header", "footer"]) or a.find_parent(id="ipsLayout_sidebar"):
+    qs = parse_qs(parsed.query, keep_blank_values=False)
+    qs.pop("page", None)
+    qs["sortby"] = ["forums_topics.start_date"]
+    qs["sortdirection"] = ["desc"]
+    query = urlencode(qs, doseq=True)
+    return urlunparse((parsed.scheme or "https", parsed.netloc, path, "", query, ""))
+
+
+def _is_pinned_card(container) -> bool:
+    """Detect pinned/sticky topic cards taaki old pinned posts filter scan na rokein."""
+    if not container:
+        return False
+    if container.has_attr("data-pinned"):
+        return True
+    classes = " ".join(container.get("class") or []).lower()
+    if "pinned" in classes or "sticky" in classes:
+        return True
+    if container.find(class_=re.compile(r"fa-thumb-tack|pinned|ipsBadge_pinned", re.I)):
+        return True
+    return container.find(attrs={"title": re.compile(r"\bpinned\b", re.I)}) is not None
+
+
+def _extract_card_timestamp_ist(container):
+    """Topic card ke <time datetime=...> ya fallback relative text se IST datetime nikaalein."""
+    if not container:
+        return None
+    time_elem = None
+    for t in container.find_all("time"):
+        if not t.find_parent(class_=re.compile(r"ipsDataItem_lastPoster", re.I)):
+            time_elem = t
+            break
+    if time_elem is None:
+        time_elem = container.find("time")
+    if time_elem is None:
+        return None
+
+    dt = parse_iso_to_ist(time_elem.get("datetime"))
+    if dt is not None:
+        return dt
+    return parse_relative_to_ist(time_elem.get_text(strip=True))
+
+
+def _extract_forum_items_from_soup(soup: BeautifulSoup, resolved_url: str) -> list[dict]:
+    """
+    Forum page se structured topic items extract karein (title, url, dt_ist, is_pinned).
+    tthumb_grid_item + classic ipsDataItem + anchor fallback sabhi handle karta hai.
+    """
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    cards = soup.select("div.tthumb_grid_item")
+    if not cards:
+        cards = soup.find_all(
+            ["li", "div", "article", "tr"],
+            class_=re.compile(r"\b(ipsDataItem|cForumRow|cTopic)\b", re.I),
+        )
+
+    for card in cards:
+        if card.find_parent(["aside", "header", "footer"]) or card.find_parent(id="ipsLayout_sidebar"):
             continue
 
-        href = a["href"].strip()
-        full_url = urljoin(resolved_url, href)
+        title_container = (
+            card.find(class_=re.compile(r"tthumb_gal_title|ipsDataItem_title|ipsType_break|cForumRow_title", re.I))
+            or card.find("h4")
+        )
+        link_elem = None
+        if title_container:
+            link_elem = title_container.find("a", href=re.compile(r"/topic/", re.I))
+        if link_elem is None:
+            for cand_a in card.find_all("a", href=re.compile(r"/topic/", re.I)):
+                if _extract_candidate_title(cand_a):
+                    link_elem = cand_a
+                    break
+        if link_elem is None:
+            link_elem = card.find("a", href=re.compile(r"/topic/", re.I))
+        if link_elem is None:
+            continue
+
+        full_url = urljoin(resolved_url, link_elem["href"].strip())
         if not is_valid_dropmms_url(full_url) or not is_topic_url(full_url):
             continue
 
         clean_url = _clean_topic_url(full_url)
-        candidate_title = _extract_candidate_title(a)
+        if clean_url in seen:
+            continue
+        seen.add(clean_url)
 
+        title = _extract_candidate_title(link_elem) or "Untitled Post"
+        items.append({
+            "title": title,
+            "url": clean_url,
+            "dt_ist": _extract_card_timestamp_ist(card),
+            "is_pinned": _is_pinned_card(card),
+        })
+
+    if items:
+        return items
+
+    # Fallback: general anchor scan (jab unknown theme ho)
+    posts_by_url: dict[str, dict] = {}
+    for a in soup.find_all("a", href=True):
+        if a.find_parent(["aside", "header", "footer"]) or a.find_parent(id="ipsLayout_sidebar"):
+            continue
+        full_url = urljoin(resolved_url, a["href"].strip())
+        if not is_valid_dropmms_url(full_url) or not is_topic_url(full_url):
+            continue
+        clean_url = _clean_topic_url(full_url)
+        cand_title = _extract_candidate_title(a)
         if clean_url not in posts_by_url:
-            if len(posts_by_url) >= limit:
-                continue
+            parent_card = a.find_parent(["li", "div", "article", "tr"])
             posts_by_url[clean_url] = {
-                "title": candidate_title or "Untitled Post",
+                "title": cand_title or "Untitled Post",
                 "url": clean_url,
+                "dt_ist": _extract_card_timestamp_ist(parent_card),
+                "is_pinned": _is_pinned_card(parent_card),
             }
         else:
             existing = posts_by_url[clean_url]["title"]
-            if candidate_title and (
-                existing == "Untitled Post" or len(candidate_title) > len(existing)
-            ):
-                posts_by_url[clean_url]["title"] = candidate_title
+            if cand_title and (existing == "Untitled Post" or len(cand_title) > len(existing)):
+                posts_by_url[clean_url]["title"] = cand_title
 
-    return list(posts_by_url.values())[:limit]
+    return list(posts_by_url.values())
+
+
+def get_post_links_from_forum(forum_url: str, limit: int = 5) -> list:
+    """
+    Forum page se latest upload links nikaalein (start_date descending order mein).
+    Returns: list of {"title": ..., "url": ...}
+    """
+    sorted_url = _build_forum_page_url(forum_url, page=1)
+    soup, resolved_url = _fetch_soup(sorted_url)
+    items = _extract_forum_items_from_soup(soup, resolved_url)
+    non_pinned = [it for it in items if not it["is_pinned"]] or items
+    return [{"title": it["title"], "url": it["url"]} for it in non_pinned[:limit]]
+
+
+def get_filtered_forum_posts(
+    forum_url: str,
+    filter_spec: FilterSpec,
+    on_progress=None,
+    cancel_check=None,
+) -> dict:
+    """
+    Forum pages ko start_date descending order mein scan karke FilterSpec ke hisaab se posts nikaalein.
+    Returns: {"posts": [...], "pages_scanned": int, "truncated": bool, "cancelled": bool}
+    """
+    matched: list[dict] = []
+    seen: set[str] = set()
+    pages_scanned = 0
+    truncated = False
+    cancelled = False
+    consecutive_older = 0
+    max_pages = min(filter_spec.max_pages, MAX_RANGE_PAGES)
+
+    for page in range(1, max_pages + 1):
+        if cancel_check and cancel_check():
+            cancelled = True
+            break
+
+        if on_progress:
+            try:
+                on_progress(page, len(matched), max_pages)
+            except Exception:
+                pass
+
+        page_url = _build_forum_page_url(forum_url, page=page)
+        soup, resolved_url = _fetch_soup(page_url)
+        pages_scanned = page
+
+        items = _extract_forum_items_from_soup(soup, resolved_url)
+        if not items:
+            break
+
+        hit_stop = False
+        new_on_page = 0
+        for item in items:
+            if cancel_check and cancel_check():
+                cancelled = True
+                hit_stop = True
+                break
+
+            if item["url"] in seen:
+                continue
+            seen.add(item["url"])
+            new_on_page += 1
+
+            if item["is_pinned"] and filter_spec.kind != "latest_n":
+                if filter_spec.matches(item["dt_ist"]):
+                    matched.append(item)
+                    if len(matched) >= filter_spec.limit:
+                        truncated = True
+                        hit_stop = True
+                        break
+                continue
+
+            if filter_spec.should_stop_scanning(item["dt_ist"]):
+                consecutive_older += 1
+                if consecutive_older >= 2:
+                    hit_stop = True
+                    break
+                continue
+            else:
+                consecutive_older = 0
+
+            if filter_spec.matches(item["dt_ist"]):
+                matched.append(item)
+                if len(matched) >= filter_spec.limit:
+                    truncated = filter_spec.kind != "latest_n"
+                    hit_stop = True
+                    break
+
+        if hit_stop or new_on_page == 0:
+            break
+
+    return {
+        "posts": matched,
+        "pages_scanned": pages_scanned,
+        "truncated": truncated,
+        "cancelled": cancelled,
+    }
+
+
+_forums_cache_lock = threading.Lock()
+_forums_cache_data: list[dict] = []
+_forums_cache_ts: float = 0.0
+
+_FORUM_ID_RE = re.compile(r"/forum/(\d+)(?:-|/|$)", re.I)
+_NON_USABLE_FORUM_TOKENS = (
+    "announcement",
+    "posting guide",
+    "bookmark",
+    "private dns",
+    "unblock",
+    "dmca",
+    "support",
+    "request",
+)
+_VIDEO_FORUM_HINTS = (
+    "video",
+    "movi",
+    "live",
+    "stream",
+    "onlyfans",
+    "patreon",
+    "faphouse",
+    "hollywood",
+    "anime",
+    "hentai",
+    "global nude",
+    "exclusive leaks",
+    "paid collections",
+)
+
+
+def _is_usable_video_forum(title: str, url: str, stats_text: str) -> bool:
+    """Filter out announcements, DMCA, bookmarks, requests, aur photo-only sections."""
+    combined = f"{title} {url}".lower()
+    if any(tok in combined for tok in _NON_USABLE_FORUM_TOKENS):
+        return False
+    if "📸" in title:
+        return False
+    has_photo_word = any(w in title.lower() for w in ("picture", "photo", "pics"))
+    has_video_word = any(w in title.lower() for w in _VIDEO_FORUM_HINTS)
+    if has_photo_word and not has_video_word:
+        return False
+    if stats_text is not None and not stats_text.strip():
+        return False
+    return True
+
+
+def get_usable_forums(force_refresh: bool = False) -> list[dict]:
+    """
+    Site homepage se usable video forums ki clean deduplicated list return karein (cached).
+    Returns: [{"id": str, "title": str, "url": str, "stats": str}, ...]
+    """
+    global _forums_cache_data, _forums_cache_ts
+    now = time.monotonic()
+    with _forums_cache_lock:
+        if not force_refresh and _forums_cache_data and (now - _forums_cache_ts) < FORUM_CACHE_TTL:
+            return [dict(item) for item in _forums_cache_data]
+
+    soup, resolved_url = _fetch_soup(f"{BASE_URL}/")
+    forums_by_id: dict[str, dict] = {}
+
+    for row in soup.select("li.cForumRow"):
+        title_a = row.select_one("h4 a[href*='/forum/']") or row.find("a", href=re.compile(r"/forum/", re.I))
+        if not title_a:
+            continue
+        full_url = urljoin(resolved_url, title_a["href"].strip()).split("?")[0].split("#")[0]
+        if not full_url.endswith("/"):
+            full_url += "/"
+        if not is_valid_dropmms_url(full_url):
+            continue
+
+        m_id = _FORUM_ID_RE.search(full_url)
+        if not m_id:
+            continue
+        fid = m_id.group(1)
+
+        title = " ".join(title_a.get_text(" ", strip=True).split())
+        stats_el = row.select_one(".ipsDataItem_stats")
+        stats_txt = " ".join(stats_el.get_text(" ", strip=True).split()) if stats_el else ""
+
+        if not _is_usable_video_forum(title, full_url, stats_txt):
+            continue
+
+        if fid not in forums_by_id:
+            forums_by_id[fid] = {
+                "id": fid,
+                "title": title,
+                "url": full_url,
+                "stats": stats_txt,
+            }
+
+    if not forums_by_id:
+        for a in soup.find_all("a", href=re.compile(r"/forum/\d+", re.I)):
+            full_url = urljoin(resolved_url, a["href"].strip()).split("?")[0].split("#")[0]
+            if not full_url.endswith("/"):
+                full_url += "/"
+            if not is_valid_dropmms_url(full_url):
+                continue
+            m_id = _FORUM_ID_RE.search(full_url)
+            if not m_id:
+                continue
+            fid = m_id.group(1)
+            title = " ".join(a.get_text(" ", strip=True).split())
+            if title and _is_usable_video_forum(title, full_url, "1"):
+                forums_by_id.setdefault(fid, {"id": fid, "title": title, "url": full_url, "stats": ""})
+
+    result = list(forums_by_id.values())
+    if result:
+        with _forums_cache_lock:
+            _forums_cache_data = [dict(item) for item in result]
+            _forums_cache_ts = time.monotonic()
+    return result
 
 
 def get_post_details(post_url: str, priority: list = None) -> dict:
@@ -475,6 +1203,7 @@ def get_post_details(post_url: str, priority: list = None) -> dict:
     {
       "title": str,
       "thumbnail": str | None,
+      "thumbnail_candidates": list[str],
       "post_url": str,
       "provider": str | None,
       "streaming_links": list,
@@ -484,7 +1213,8 @@ def get_post_details(post_url: str, priority: list = None) -> dict:
     soup, resolved_url = _fetch_soup(post_url)
 
     title = _extract_title(soup)
-    thumbnail = _extract_thumbnail(soup, resolved_url)
+    thumbnail_candidates = _extract_thumbnail_candidates(soup, resolved_url)
+    thumbnail = thumbnail_candidates[0] if thumbnail_candidates else None
     grouped = _extract_streaming_links(soup, resolved_url)
 
     if priority is None:
@@ -495,6 +1225,7 @@ def get_post_details(post_url: str, priority: list = None) -> dict:
     return {
         "title": title,
         "thumbnail": thumbnail,
+        "thumbnail_candidates": thumbnail_candidates,
         "post_url": resolved_url,
         "provider": provider,
         "streaming_links": selected_links,

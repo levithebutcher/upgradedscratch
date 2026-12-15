@@ -69,7 +69,6 @@ def _parse_int_set(value: str | None) -> set[int]:
 # ===============================================================
 # 1. TELEGRAM CREDENTIALS & ACCESS CONTROL
 # ===============================================================
-# .env ya environment variables se load honge.
 API_ID = _parse_int(os.environ.get("API_ID"), 0) or 0
 API_HASH = os.environ.get("API_HASH", "").strip()
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip() or "YAHAN_APNA_TOKEN_DAALEIN"
@@ -116,21 +115,21 @@ FORUM_URL_PATTERN = "/forum/"        # Forum/category page ka URL
 
 
 # ===============================================================
-# 3. STREAMING PROVIDERS + MIRRORS
+# 3. STREAMING PROVIDERS + MIRRORS + AD EXCLUSIONS
 # ===============================================================
-# Har provider ke multiple mirror domains ho sakte hain.
-# Priority order user /priority command se change kar sakta hai.
-# Default priority: streamtape > streamfiles > vidara > lplaygo
-#
-# Mirrors list: agar koi domain change ho jaye, toh yahan add kar dein.
-# Bot URL ke domain ko check karega ki woh kisi provider ke mirror se match karta hai.
+# Har provider ke multiple mirror domains / domain rules ho sakte hain.
+# Rules ending with '.' (jaise 'dood.') prefix/subdomain match karti hain;
+# rules containing '.' exact/subdomain match karti hain;
+# plain tokens (jaise 'streamwish') domain mein substring match karti hain.
 
 STREAMING_PROVIDERS = {
     "streamtape": [
         "streamtape.com",
         "streamtape.to",
         "streamtape.net",
+        "streamta.pe",
         "strtape.cloud",
+        "strtape",
         "tapeadsenjoyer.com",
         "tapewithadblock.org",
         "streamadblockplus.com",
@@ -142,77 +141,127 @@ STREAMING_PROVIDERS = {
         "streamadblocker.xyz",
         "antiadtape.com",
         "adblocktape.wiki",
+        "tapecontent",
+        "watchadsontape",
+        "tapeblocker",
+        "adblockeronstape",
+        "advertape",
     ],
     "streamfiles": [
         "streamfiles.net",
         "streamfiles.com",
         "streamfiles.to",
+        "streamfile",
     ],
     "vidara": [
         "vidara.to",
         "vidara.so",
         "vidavra.com",
+        "vidara",
     ],
     "lplaygo": [
         "lplaygo.com",
         "luplaylu.com",
         "iplaygo.com",
+        "luluvido",
+        "luluvise",
+        "lulustream",
+        "luluvdo",
+        "playgo.",
+        "lplay.to",
+    ],
+    "doodstream": [
+        "doodstream",
+        "dood.",
+        "ds2play",
+        "do0od",
+        "d000d",
+        "d0o0d",
+    ],
+    "streamwish": [
+        "streamwish",
+        "wishembed",
+        "wishfast",
+        "flaswish",
+        "swhoi",
+        "sfastwish",
+        "embedwish",
+    ],
+    "filelions": [
+        "filelions",
+        "lionembed",
+    ],
+    "abstream": [
+        "abstream",
+        "abysscdn",
+    ],
+    "uqload": [
+        "uqload",
+    ],
+    "streamcash": [
+        "streamcash",
+    ],
+    "dropload": [
+        "dropload",
+    ],
+    "mixdrop": [
+        "mixdrop",
+        "mdzsmutpcvykb",
+    ],
+    "streamruby": [
+        "streamruby",
+    ],
+    "cloudfam": [
+        "cloudfam.io",
+        "cloudfam",
     ],
 }
 
+# Ad / tracker domains jo ignore kiye jayenge
+EXCLUDED_STREAMING_DOMAINS = (
+    "frdl.io",
+    "a-ads.com",
+    "tsyndicate.com",
+    "doubleclick.net",
+    "exoclick.com",
+    "juicyads.com",
+)
+
 # Default priority order (user /priority se badal sakta hai)
-DEFAULT_PRIORITY = ["streamtape", "streamfiles", "vidara", "lplaygo"]
+DEFAULT_PRIORITY = [
+    "streamtape",
+    "streamfiles",
+    "vidara",
+    "lplaygo",
+    "doodstream",
+    "streamwish",
+    "filelions",
+    "abstream",
+    "uqload",
+    "streamcash",
+    "dropload",
+    "mixdrop",
+    "streamruby",
+    "cloudfam",
+    "direct_mp4",
+]
 
 
 # ===============================================================
 # 4. MODES
 # ===============================================================
-# Mode 1 (Poster): Thumbnail + title + streaming link(s)
-# Mode 2 (Direct): Abhi implement NAHI hua. Neeche comment mein future plan hai.
-
 DEFAULT_MODE = "poster"   # "poster" ya "direct"
-
-# ---------------------------------------------------------------
-# MODE 2 (DIRECT VIDEO) — FUTURE REFERENCE / TODO
-# ---------------------------------------------------------------
-# Abhi yeh feature implement nahi hua. Jab karna ho, neeche diye gaye steps follow karein:
-#
-# 1. Post page se direct MP4 URL nikaalna:
-#    - Kuch posts mein direct .mp4 link hota hai (jaise tapeadsenjoyer.com wala).
-#    - Woh link Telegram ke sendVideo se bheja ja sakta hai.
-#    - Streaming pages (streamtape/vidara) se direct MP4 nikaalna complex hai —
-#      unke HTML/JS mein MP4 URL hidden hota hai. Har site ka alag logic chahiye.
-#
-# 2. Agar direct MP4 mile:
-#    - bot.send_video(chat_id, video=mp4_url, caption=title)
-#
-# 3. Agar direct MP4 na mile:
-#    - Fallback: streaming link text ke roop mein bhej dein.
-#
-# 4. Telegram Bot API limitation:
-#    - sendVideo sirf direct MP4 (ya Telegram server par uploaded file) leta hai.
-#    - Streaming HTML pages ko video ki tarah nahi bhej sakte.
-#
-# 5. Colab par test karte waqt dhyan rakhein:
-#    - Bade videos (50MB+) Telegram Bot API se nahi bhej sakte (limit hai).
-#    - Local Bot API server use karna padega agar bada video bhejna ho.
-# ---------------------------------------------------------------
 
 
 # ===============================================================
 # 5. POLLING (RSS-JAISA)
 # ===============================================================
-# Bot har POLL_INTERVAL_SECONDS seconds mein site check karega.
-# Naye posts automatically bhejega (jab /polling on ho).
-
 POLL_INTERVAL_SECONDS = 1800   # 30 minute
 POLL_FORUM_URL = (
     os.environ.get("POLL_FORUM_URL") or f"{BASE_URL}/forum/2-desi-new-videoz-hd-sd/"
 ).strip()
-POLL_MAX_POSTS = 5              # Ek baar mein max kitne naye posts bhejne hain
+POLL_MAX_POSTS = 5
 
-# Polling kis chat/user ko bhejni hai (Telegram chat/user ID)
-# Agar env mein set nahi hai, toh OWNER_ID fallback use hoga.
 POLL_TARGET_CHAT_ID = os.environ.get("POLL_TARGET_CHAT_ID", "").strip() or (
     str(OWNER_ID) if OWNER_ID is not None else ""
 )
@@ -221,11 +270,6 @@ POLL_TARGET_CHAT_ID = os.environ.get("POLL_TARGET_CHAT_ID", "").strip() or (
 # ===============================================================
 # 6. STORAGE (Colab + Google Drive)
 # ===============================================================
-# Colab par files runtime mein delete ho jaati hain.
-# Agar Google Drive mount kiya hai, toh yahan path daalein:
-#   /content/drive/MyDrive/telegram_bot_data
-# Agar Drive nahi use kar rahe, toh khali chhod dein (local folder use hoga).
-
 DATA_DIR = os.environ.get("DATA_DIR", "").strip()   # Khali = current folder
 
 SENT_POSTS_FILE = "sent_posts.json"
@@ -240,10 +284,27 @@ REQUEST_TIMEOUT = 20          # seconds
 CONNECT_TIMEOUT = 6           # fast mirror fallback ke liye connect timeout
 MAX_TITLE_LENGTH = 120        # Telegram message mein title kitna lamba dikhe
 MAX_LINKS_PER_POST = 10       # Ek post mein max kitne streaming links dikhayein
+MAX_RANGE_PAGES = 25          # Date/time filter scan ke liye max pages cap
+MAX_SCRAPE_RESULTS = 25       # Ek scrape run mein max posts cap
+FORUM_CACHE_TTL = 600         # /forums list cache duration (seconds)
 
-# Proxy (agar chahiye). Colab par usually zaroorat nahi padti.
-# Format: {"http": "http://user:pass@host:port", "https": "http://user:pass@host:port"}
+# Proxy configuration (optional)
+HTTP_PROXY = os.environ.get("HTTP_PROXY", "").strip()
+HTTPS_PROXY = os.environ.get("HTTPS_PROXY", "").strip()
+SCRAPER_PROXY = os.environ.get("SCRAPER_PROXY", "").strip()
+
 PROXIES = {}
+if HTTP_PROXY:
+    PROXIES["http"] = HTTP_PROXY
+if HTTPS_PROXY:
+    PROXIES["https"] = HTTPS_PROXY
+
+SCRAPER_PROXIES = {}
+if SCRAPER_PROXY:
+    SCRAPER_PROXIES["http"] = SCRAPER_PROXY
+    SCRAPER_PROXIES["https"] = SCRAPER_PROXY
+elif PROXIES:
+    SCRAPER_PROXIES = dict(PROXIES)
 
 
 # ===============================================================
