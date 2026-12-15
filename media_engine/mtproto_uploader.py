@@ -892,8 +892,14 @@ async def _upload_group_via_telethon(
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
 ) -> None:
-    """Telethon failover album uploader (supports real byte progress callbacks)."""
+    """Telethon failover album uploader (preserves per-video thumbnails + byte progress callbacks)."""
+    from telethon import TelegramClient
     from telethon.errors import FloodWaitError
+    from telethon.tl.types import (
+        DocumentAttributeFilename,
+        DocumentAttributeVideo,
+        InputMediaUploadedDocument,
+    )
 
     try:
         target_id = int(chat_id)
@@ -901,6 +907,7 @@ async def _upload_group_via_telethon(
         target_id = chat_id
 
     files = [str(it["path"]) for it in items]
+    has_thumbs = any(it.get("thumb") and Path(it["thumb"]).exists() for it in items)
     captions = [caption[:1024]] + [""] * max(0, len(files) - 1)
     total_bytes = sum(Path(it["path"]).stat().st_size for it in items if Path(it["path"]).exists())
     max_total = min(7200.0, max(300.0, (total_bytes / (50 * 1024)) + 120.0))
@@ -914,33 +921,84 @@ async def _upload_group_via_telethon(
         last_activity = [time.monotonic()]
         last_progress = [0.0]
 
-        def _tele_group_prog(cur, tot):
-            cur_f = float(cur or 0.0)
-            tot_f = float(tot or 1.0)
-            if cur_f > last_progress[0] or last_progress[0] == 0.0:
-                last_progress[0] = cur_f
+        def _emit_tele_prog(cur_bytes: float, tot_bytes: float):
+            if cur_bytes > last_progress[0] or last_progress[0] == 0.0:
+                last_progress[0] = cur_bytes
                 last_activity[0] = time.monotonic()
             if progress_callback is not None:
-                # Telethon _send_album emits (sent_count + s/t, len(files)) instead of raw bytes
-                if total_bytes > len(files) and tot_f <= len(files) + 0.1:
-                    byte_cur = int(min(1.0, cur_f / max(1.0, tot_f)) * total_bytes)
-                    byte_tot = total_bytes
-                else:
-                    byte_cur, byte_tot = int(cur_f), int(tot_f)
-                res = progress_callback(byte_cur, byte_tot)
+                res = progress_callback(int(cur_bytes), int(tot_bytes))
                 if asyncio.iscoroutine(res):
                     loop.create_task(res)
 
-        try:
-            await _await_with_stall_guard(
-                client.send_file(
+        def _tele_group_prog(cur, tot):
+            cur_f = float(cur or 0.0)
+            tot_f = float(tot or 1.0)
+            # Telethon _send_album emits (sent_count + s/t, len(files)) instead of raw bytes
+            if total_bytes > len(files) and tot_f <= len(files) + 0.1:
+                byte_cur = min(1.0, cur_f / max(1.0, tot_f)) * total_bytes
+                byte_tot = float(total_bytes)
+            else:
+                byte_cur, byte_tot = cur_f, tot_f
+            _emit_tele_prog(byte_cur, byte_tot)
+
+        async def _send_tele_album():
+            if has_thumbs and isinstance(client, TelegramClient):
+                media_docs = []
+                uploaded_acc = 0
+                for it in items:
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError("Upload cancelled by user")
+                    p = Path(it["path"])
+                    fsize = p.stat().st_size if p.exists() else 0
+                    up_file = await client.upload_file(
+                        str(p),
+                        progress_callback=lambda c, t, off=uploaded_acc: _emit_tele_prog(
+                            off + float(c or 0), float(total_bytes or t or 1)
+                        ),
+                    )
+                    uploaded_acc += fsize
+                    tp = it.get("thumb")
+                    up_thumb = (
+                        await client.upload_file(str(tp))
+                        if (tp and Path(tp).exists())
+                        else None
+                    )
+                    media_docs.append(
+                        InputMediaUploadedDocument(
+                            file=up_file,
+                            thumb=up_thumb,
+                            mime_type="video/mp4",
+                            attributes=[
+                                DocumentAttributeVideo(
+                                    duration=float(max(0, int(it.get("duration") or 0))),
+                                    w=int(it.get("width") or 0),
+                                    h=int(it.get("height") or 0),
+                                    supports_streaming=True,
+                                ),
+                                DocumentAttributeFilename(file_name=p.name),
+                            ],
+                        )
+                    )
+                return await client.send_file(
                     target_id,
-                    files,
+                    media_docs,
                     caption=captions,
                     parse_mode="html",
                     supports_streaming=True,
-                    progress_callback=_tele_group_prog,
-                ),
+                )
+
+            return await client.send_file(
+                target_id,
+                files,
+                caption=captions,
+                parse_mode="html",
+                supports_streaming=True,
+                progress_callback=_tele_group_prog,
+            )
+
+        try:
+            await _await_with_stall_guard(
+                _send_tele_album(),
                 last_activity_fn=lambda: last_activity[0],
                 stall_timeout=max(_MTPROTO_STALL_TIMEOUT, 120.0),
                 max_total_timeout=max_total,

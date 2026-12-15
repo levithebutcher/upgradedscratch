@@ -6,11 +6,20 @@
 
 import asyncio
 import html
+import io
 import logging
 import os
 from pathlib import Path
 import re
 import uuid
+
+try:
+    from PIL import Image, ImageStat
+    _HAS_PILLOW = True
+except ImportError:
+    Image = None
+    ImageStat = None
+    _HAS_PILLOW = False
 
 from formatter import _format_header_quote
 from media_engine.downloader import (
@@ -187,35 +196,187 @@ async def ensure_video_has_audio(file_path: Path) -> Path:
     return file_path
 
 
-async def generate_video_thumbnail(file_path: Path, thumb_path: Path, duration: int = 1) -> Path | None:
-    """Extract frame JPG thumbnail from video."""
-    seek_s = min(1, max(0, duration // 2))
+_VIDEO_THUMB_MAX_DIM = 320
+_VIDEO_THUMB_MAX_BYTES = 180 * 1024
+_VIDEO_THUMB_MIN_LUMA = 14.0
+
+
+def _normalize_video_thumbnail_sync(
+    src_path: Path,
+    dst_path: Path | None = None,
+    *,
+    remove_source: bool = False,
+) -> tuple[Path | None, float]:
+    """Normalize image into Telegram video thumbnail spec (RGB JPEG <= 320px, <= 180 KB)."""
+    if not src_path or not src_path.exists() or src_path.stat().st_size <= 0:
+        return None, 0.0
+
+    out_path = dst_path or src_path.with_suffix(".jpg")
+    if not _HAS_PILLOW or Image is None or ImageStat is None:
+        if src_path.stat().st_size > 200 * 1024:
+            return None, 0.0
+        if out_path != src_path:
+            os.replace(src_path, out_path)
+        return out_path, 50.0
+
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+    try:
+        with Image.open(src_path) as im:
+            rgb = im.convert("RGB")
+            w, h = rgb.size
+            if w <= 0 or h <= 0:
+                return None, 0.0
+            if max(w, h) > _VIDEO_THUMB_MAX_DIM:
+                rgb.thumbnail((_VIDEO_THUMB_MAX_DIM, _VIDEO_THUMB_MAX_DIM), resample)
+            luma = float(ImageStat.Stat(rgb.convert("L")).mean[0])
+
+            encoded: bytes | None = None
+            for q in (88, 76, 62, 48):
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=q, optimize=True)
+                data = buf.getvalue()
+                if len(data) <= _VIDEO_THUMB_MAX_BYTES:
+                    encoded = data
+                    break
+            if encoded is None:
+                rgb.thumbnail((240, 240), resample)
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=55, optimize=True)
+                encoded = buf.getvalue()
+
+        if len(encoded) > 200 * 1024:
+            return None, 0.0
+        out_path.write_bytes(encoded)
+        if remove_source and out_path != src_path:
+            src_path.unlink(missing_ok=True)
+        return out_path, luma
+    except Exception as e:
+        logger.debug(f"Video thumbnail normalize failed ({src_path.name}): {e}")
+        return None, 0.0
+
+
+async def normalize_video_thumbnail(
+    src_path: Path,
+    dst_path: Path | None = None,
+    *,
+    remove_source: bool = False,
+) -> Path | None:
+    """Async wrapper converting any image to Telegram-compliant <=320px <=180KB RGB JPEG."""
+    norm_path, _ = await asyncio.to_thread(
+        _normalize_video_thumbnail_sync, src_path, dst_path, remove_source=remove_source
+    )
+    return norm_path
+
+
+async def _run_thumb_ffmpeg(
+    file_path: Path,
+    seek_s: int,
+    out_path: Path,
+    *,
+    use_thumb_filter: bool,
+) -> bool:
+    """Extract one scaled frame via fast input-side seek and optional histogram filter."""
+    scale_expr = (
+        f"scale='min({_VIDEO_THUMB_MAX_DIM},iw)':'min({_VIDEO_THUMB_MAX_DIM},ih)':"
+        "force_original_aspect_ratio=decrease"
+    )
+    vf_expr = f"thumbnail=n=12,{scale_expr}" if use_thumb_filter else scale_expr
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
-        "-ss", str(seek_s),
+        "-ss", str(max(0, int(seek_s))),
         "-i", str(file_path),
-        "-vframes", "1", "-q:v", "2",
-        str(thumb_path),
+        "-vf", vf_expr,
+        "-frames:v", "1", "-q:v", "2",
+        str(out_path),
     ]
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        await proc.communicate()
-        if thumb_path.exists() and thumb_path.stat().st_size > 0:
-            return thumb_path
+        await asyncio.wait_for(proc.communicate(), timeout=20.0)
+        return proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0
     except Exception:
-        pass
-    return None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return False
+
+
+def _thumb_seek_offsets(duration: int) -> list[int]:
+    """Choose representative non-intro seek timestamps with dark-frame retry."""
+    dur = max(1, int(duration or 1))
+    if dur >= 12:
+        s1 = max(3, min(int(dur * 0.18), 45))
+        s2 = min(dur - 1, max(s1 + 2, int(dur * 0.48)))
+        raw = [s1, s2, 0]
+    elif dur >= 4:
+        s1 = max(2, dur // 3)
+        s2 = min(dur - 1, max(1, (dur * 2) // 3))
+        raw = [s1, s2, 0]
+    else:
+        raw = [max(0, dur // 2), 0]
+
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for s in raw:
+        if s not in seen:
+            seen.add(s)
+            ordered.append(s)
+    return ordered
+
+
+async def generate_video_thumbnail(file_path: Path, thumb_path: Path, duration: int = 1) -> Path | None:
+    """Extract smart non-black scaled JPEG frame from video complying with Telegram limits."""
+    dur = max(1, int(duration or 1))
+    seeks = _thumb_seek_offsets(dur)
+    use_filter = dur >= 5
+    best_path: Path | None = None
+    best_luma = -1.0
+
+    for idx, seek_s in enumerate(seeks):
+        tmp_raw = thumb_path.with_name(f"{thumb_path.stem}_try{idx}_{uuid.uuid4().hex[:6]}.jpg")
+        ok = await _run_thumb_ffmpeg(file_path, seek_s, tmp_raw, use_thumb_filter=use_filter)
+        if not ok and use_filter:
+            ok = await _run_thumb_ffmpeg(file_path, seek_s, tmp_raw, use_thumb_filter=False)
+        if not ok:
+            tmp_raw.unlink(missing_ok=True)
+            continue
+
+        norm_cand = thumb_path.with_name(f"{thumb_path.stem}_norm{idx}.jpg")
+        norm_path, luma = await asyncio.to_thread(_normalize_video_thumbnail_sync, tmp_raw, norm_cand)
+        tmp_raw.unlink(missing_ok=True)
+        if norm_path is None:
+            norm_cand.unlink(missing_ok=True)
+            continue
+
+        if luma > best_luma:
+            if best_path is not None and best_path != norm_path:
+                best_path.unlink(missing_ok=True)
+            best_path = norm_path
+            best_luma = luma
+        else:
+            norm_path.unlink(missing_ok=True)
+
+        if luma >= _VIDEO_THUMB_MIN_LUMA:
+            break
+
+    if best_path is None or not best_path.exists():
+        return None
+    if best_path != thumb_path:
+        os.replace(best_path, thumb_path)
+    return thumb_path if (thumb_path.exists() and thumb_path.stat().st_size > 0) else None
 
 
 async def prepare_video_for_upload(
     file_path: Path,
     custom_thumb_path: Path | None = None,
 ) -> tuple[Path, int, int, int, Path | None]:
-    """Validate video stream, fix missing audio, gather metadata, generate thumb if needed."""
+    """Validate video stream, fix missing audio, gather metadata, generate smart frame thumb."""
     duration, width, height, has_audio = await get_video_metadata(file_path)
     if width == 0 and height == 0 and duration <= 0:
         raise RuntimeError(f"Invalid media file (no video stream in {file_path.name})")
@@ -225,7 +386,10 @@ async def prepare_video_for_upload(
         duration, width, height, _ = await get_video_metadata(file_path)
 
     upload_duration = max(1, duration)
-    thumb_path = custom_thumb_path if (custom_thumb_path and custom_thumb_path.exists()) else None
+    thumb_path: Path | None = None
+    if custom_thumb_path and custom_thumb_path.exists():
+        norm_out = file_path.parent / f"thumb_custom_{uuid.uuid4().hex[:8]}.jpg"
+        thumb_path = await normalize_video_thumbnail(custom_thumb_path, norm_out)
     if thumb_path is None:
         cand = file_path.parent / f"thumb_{uuid.uuid4().hex[:8]}.jpg"
         thumb_path = await generate_video_thumbnail(file_path, cand, upload_duration)

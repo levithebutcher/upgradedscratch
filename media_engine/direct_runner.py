@@ -24,6 +24,7 @@ from media_engine.extractors.manager import extract_media_link
 from media_engine.media_prep import (
     build_direct_caption,
     download_extracted_media,
+    normalize_video_thumbnail,
     prepare_video_for_upload,
 )
 from media_engine.mtproto_uploader import upload_video_group_hybrid
@@ -165,20 +166,25 @@ class ProgressCard:
 
 
 async def _fetch_post_thumb_file(post: dict, dest_dir: Path) -> Path | None:
-    """Download post's scraped poster image locally to reuse as video thumbnail."""
+    """Emergency fallback: fetch poster & normalize to Telegram video-thumb spec (<=320px JPEG)."""
     cands = list(post.get("thumbnail_candidates") or [])
     if not cands and post.get("thumbnail"):
         cands = [post["thumbnail"]]
     post_url = post.get("post_url")
-    for u in cands[:2]:
+    for u in cands[:5]:
+        raw_path = dest_dir / "post_thumb_raw.tmp"
+        t_path = dest_dir / "post_thumb.jpg"
         try:
             raw = await asyncio.to_thread(download_image_bytes, u, post_url)
             if raw:
-                t_path = dest_dir / "post_thumb.jpg"
-                t_path.write_bytes(raw)
-                return t_path
+                raw_path.write_bytes(raw)
+                norm = await normalize_video_thumbnail(raw_path, t_path, remove_source=True)
+                if norm is not None:
+                    return norm
         except Exception:
-            continue
+            pass
+        finally:
+            raw_path.unlink(missing_ok=True)
     return None
 
 
@@ -394,6 +400,15 @@ async def _prepare_link_chunk(
     sem = asyncio.Semaphore(_LINK_CONCURRENCY)
     chunk_prog: dict[int, tuple[int, int]] = {}
     dl_clock_started = [False]
+    fb_thumb_lock = asyncio.Lock()
+    fb_thumb_state: dict = {"done": post_thumb is not None, "path": post_thumb}
+
+    async def _get_fallback_thumb() -> Path | None:
+        async with fb_thumb_lock:
+            if not fb_thumb_state["done"]:
+                fb_thumb_state["done"] = True
+                fb_thumb_state["path"] = await _fetch_post_thumb_file(post, post_dir)
+            return fb_thumb_state["path"]
 
     if ui_enabled[0] and pre_extracted is None:
         await card.set_text(
@@ -490,10 +505,14 @@ async def _prepare_link_chunk(
                 for part_path in split_parts:
                     if cancel_event.is_set():
                         raise asyncio.CancelledError("Cancelled by user")
+                    # Option 2: Always extract each video's own real smart frame;
+                    # fall back to normalized forum poster only if FFmpeg extraction fails.
                     prep_path, dur, w, h, prep_thumb = await prepare_video_for_upload(
-                        part_path, custom_thumb_path=post_thumb
+                        part_path, custom_thumb_path=None
                     )
-                    if prep_thumb and prep_thumb != post_thumb:
+                    if prep_thumb is None:
+                        prep_thumb = await _get_fallback_thumb()
+                    elif prep_thumb != post_thumb:
                         local_thumbs.append(prep_thumb)
                     local_items.append({
                         "path": prep_path,
@@ -607,7 +626,8 @@ async def _prepare_first_post_chunk(
 
     title = post.get("title") or "Untitled"
     title_esc = html.escape(title[:70])
-    post_thumb = await _fetch_post_thumb_file(post, post_dir)
+    # Option 2 extracts per-video real frames lazily during prep; avoid blocking upfront poster HTTP fetch
+    post_thumb: Path | None = None
     last_group_error = "Extraction failed"
 
     g0 = groups[0]
