@@ -10,6 +10,7 @@ import asyncio
 from contextlib import ExitStack
 import inspect
 import logging
+import math
 from pathlib import Path
 import time
 
@@ -215,7 +216,7 @@ async def get_mtproto_client():
             in_memory=False,
             no_updates=True,
             workers=16,
-            max_concurrent_transmissions=2,
+            max_concurrent_transmissions=6,
             sleep_threshold=60,
             parse_mode=enums.ParseMode.HTML,
         )
@@ -237,7 +238,7 @@ async def get_mtproto_client():
         _mtproto_client = client
         _mtproto_loop = loop
         logger.info(
-            f"Kurigram MTProto upload client started (local session, WAIT_TIMEOUT={MTPROTO_WAIT_TIMEOUT}s, max_tx=2)."
+            f"Kurigram MTProto upload client started (local session, WAIT_TIMEOUT={MTPROTO_WAIT_TIMEOUT}s, max_tx=6)."
         )
         return client
 
@@ -480,6 +481,176 @@ async def _upload_via_telethon(
             await asyncio.sleep(2)
 
 
+def _is_real_pyro_client(client) -> bool:
+    try:
+        from pyrogram import Client as PyroClient
+        return isinstance(client, PyroClient) and callable(getattr(client, "get_session", None))
+    except Exception:
+        return False
+
+
+async def _fast_save_file_kurigram(
+    client,
+    file_path: Path,
+    *,
+    conn_count: int = 6,
+    progress=None,
+    cancel_event: asyncio.Event | None = None,
+):
+    """
+    Multi-socket parallel file uploader using Kurigram temporary media sessions
+    to overcome high-RTT single-TCP throttling (512 KB parts across 2..6 sockets).
+    """
+    from pyrogram import raw
+
+    file_size = file_path.stat().st_size if file_path.exists() else 0
+    if file_size <= 0:
+        raise FileNotFoundError(f"Empty or missing file: {file_path}")
+
+    if file_size <= 10 * 1024 * 1024 or not _is_real_pyro_client(client):
+        return await client.save_file(str(file_path), progress=progress)
+
+    part_size = 512 * 1024
+    total_parts = int(math.ceil(file_size / part_size))
+    workers_n = min(max(2, conn_count), max(2, total_parts // 6))
+    dc_id = await client.storage.dc_id()
+    file_id = client.rnd_id()
+
+    raw_sessions = await asyncio.gather(
+        *[client.get_session(dc_id, is_media=True, temporary=True) for _ in range(workers_n)],
+        return_exceptions=True,
+    )
+    sessions = [s for s in raw_sessions if not isinstance(s, BaseException) and s is not None]
+    if not sessions:
+        return await client.save_file(str(file_path), progress=progress)
+
+    queue: asyncio.Queue = asyncio.Queue(maxsize=len(sessions) * 2)
+    uploaded_bytes = [0]
+    abort_err: list[BaseException] = []
+
+    async def _worker(sess) -> None:
+        while True:
+            item = await queue.get()
+            try:
+                if item is None:
+                    break
+                if abort_err or (cancel_event and cancel_event.is_set()):
+                    continue
+                part_idx, chunk_bytes = item
+                rpc = raw.functions.upload.SaveBigFilePart(
+                    file_id=file_id,
+                    file_part=part_idx,
+                    file_total_parts=total_parts,
+                    bytes=chunk_bytes,
+                )
+                for attempt_i in range(2):
+                    try:
+                        await sess.invoke(rpc)
+                        break
+                    except Exception:
+                        if attempt_i >= 1 or (cancel_event and cancel_event.is_set()):
+                            raise
+                        await asyncio.sleep(0.5)
+                uploaded_bytes[0] += len(chunk_bytes)
+                if progress is not None:
+                    res = progress(min(uploaded_bytes[0], file_size), file_size)
+                    if asyncio.iscoroutine(res):
+                        await res
+            except BaseException as exc:
+                if not abort_err:
+                    abort_err.append(exc)
+            finally:
+                queue.task_done()
+
+    workers = [asyncio.create_task(_worker(s)) for s in sessions]
+    try:
+        with open(file_path, "rb") as fp:
+            part_idx = 0
+            while True:
+                if abort_err or (cancel_event and cancel_event.is_set()):
+                    break
+                chunk = await asyncio.to_thread(fp.read, part_size)
+                if not chunk:
+                    break
+                await queue.put((part_idx, chunk))
+                part_idx += 1
+
+        for _ in workers:
+            await queue.put(None)
+        await queue.join()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+        if cancel_event and cancel_event.is_set():
+            raise asyncio.CancelledError("Upload cancelled by user")
+        if abort_err:
+            raise abort_err[0]
+
+        return raw.types.InputFileBig(id=file_id, parts=total_parts, name=file_path.name)
+    finally:
+        for w in workers:
+            if not w.done():
+                w.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await asyncio.gather(*[s.stop() for s in sessions], return_exceptions=True)
+
+
+async def _send_video_fast_kurigram(
+    client,
+    target_id: int | str,
+    file_path: Path,
+    *,
+    caption: str,
+    duration: int,
+    width: int,
+    height: int,
+    thumb_arg: str | None,
+    progress_hook,
+    cancel_event: asyncio.Event | None,
+) -> None:
+    """Upload single video using multi-socket _fast_save_file_kurigram + raw SendMedia."""
+    from pyrogram import enums, raw, utils
+    from pyrogram.errors import FilePartMissing
+
+    peer = await client.resolve_peer(target_id)
+    thumb_ref = await client.save_file(thumb_arg) if thumb_arg else None
+    file_ref = await _fast_save_file_kurigram(
+        client,
+        file_path,
+        conn_count=6,
+        progress=progress_hook,
+        cancel_event=cancel_event,
+    )
+    media = raw.types.InputMediaUploadedDocument(
+        mime_type=client.guess_mime_type(str(file_path)) or "video/mp4",
+        file=file_ref,
+        thumb=thumb_ref,
+        attributes=[
+            raw.types.DocumentAttributeVideo(
+                supports_streaming=True,
+                duration=duration,
+                w=width,
+                h=height,
+            ),
+            raw.types.DocumentAttributeFilename(file_name=file_path.name),
+        ],
+    )
+    cap_kwargs = await utils.parse_text_entities(client, caption[:1024], enums.ParseMode.HTML, None)
+    while True:
+        try:
+            rpc = raw.functions.messages.SendMedia(
+                peer=peer,
+                media=media,
+                random_id=client.rnd_id(),
+                **cap_kwargs,
+            )
+            await client.invoke(rpc)
+            return
+        except FilePartMissing as e:
+            if e.file_part is None:
+                raise
+            await client.save_file(str(file_path), file_id=file_ref.id, file_part=e.file_part)
+
+
 async def _upload_via_mtproto(
     chat_id: int | str,
     file_path: Path,
@@ -492,7 +663,7 @@ async def _upload_via_mtproto(
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
 ) -> None:
-    """Upload video via Kurigram MTProto (up to 2 tries w/ stall guard) then Telethon failover."""
+    """Upload video via Kurigram MTProto (multi-socket w/ stall guard) then Telethon failover."""
     from pyrogram import enums
     from pyrogram.errors import BadRequest, FloodWait
 
@@ -531,11 +702,27 @@ async def _upload_via_mtproto(
             if progress_callback is not None:
                 res = progress_callback(current, total)
                 if asyncio.iscoroutine(res):
-                    asyncio.run_coroutine_threadsafe(res, loop)
+                    if asyncio.get_running_loop() is loop:
+                        loop.create_task(res)
+                    else:
+                        asyncio.run_coroutine_threadsafe(res, loop)
 
         try:
-            await _await_with_stall_guard(
-                client.send_video(
+            if _is_real_pyro_client(client) and file_size > 10 * 1024 * 1024:
+                upload_coro = _send_video_fast_kurigram(
+                    client,
+                    target_id,
+                    file_path,
+                    caption=caption,
+                    duration=duration,
+                    width=width,
+                    height=height,
+                    thumb_arg=thumb_arg,
+                    progress_hook=_progress_hook,
+                    cancel_event=cancel_event,
+                )
+            else:
+                upload_coro = client.send_video(
                     chat_id=target_id,
                     video=str(file_path),
                     caption=caption[:1024],
@@ -546,7 +733,9 @@ async def _upload_via_mtproto(
                     thumb=thumb_arg,
                     supports_streaming=True,
                     progress=_progress_hook,
-                ),
+                )
+            await _await_with_stall_guard(
+                upload_coro,
                 last_activity_fn=lambda: last_activity[0],
                 stall_timeout=_MTPROTO_STALL_TIMEOUT,
                 max_total_timeout=max_total,
@@ -772,6 +961,106 @@ async def _upload_group_via_telethon(
             await asyncio.sleep(2)
 
 
+async def _upload_group_parallel_kurigram(
+    client,
+    target_id: int | str,
+    items: list[dict],
+    caption: str,
+    *,
+    progress_callback=None,
+    cancel_event: asyncio.Event | None = None,
+    last_activity: list[float] | None = None,
+) -> None:
+    """Upload 2..10 album videos concurrently via multi-socket save_file + SendMultiMedia."""
+    from pyrogram import enums, raw, utils
+    from pyrogram.errors import FilePartMissing
+
+    peer = await client.resolve_peer(target_id)
+    n_items = len(items)
+    total_bytes = sum(Path(it["path"]).stat().st_size for it in items if Path(it["path"]).exists())
+    item_prog = [0] * n_items
+    concurrent_vids = min(3, n_items)
+    conn_per_vid = max(2, 6 // max(1, concurrent_vids))
+    sem = asyncio.Semaphore(concurrent_vids)
+
+    async def _prep_and_upload_item(idx: int, it: dict):
+        p = Path(it["path"])
+        tp = it.get("thumb")
+        thumb_arg = str(tp) if (tp and Path(tp).exists()) else None
+
+        async def _item_prog(cur: int, tot: int):
+            item_prog[idx] = int(cur or 0)
+            if last_activity is not None:
+                last_activity[0] = time.monotonic()
+            if progress_callback is not None and total_bytes > 0:
+                res = progress_callback(min(sum(item_prog), total_bytes), total_bytes)
+                if asyncio.iscoroutine(res):
+                    await res
+
+        async with sem:
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("Upload cancelled by user")
+            thumb_ref = await client.save_file(thumb_arg) if thumb_arg else None
+            file_ref = await _fast_save_file_kurigram(
+                client,
+                p,
+                conn_count=conn_per_vid,
+                progress=_item_prog,
+                cancel_event=cancel_event,
+            )
+            item_size = p.stat().st_size if p.exists() else 0
+            if item_size > 0 and item_prog[idx] < item_size:
+                await _item_prog(item_size, item_size)
+            input_doc = raw.types.InputMediaUploadedDocument(
+                mime_type=client.guess_mime_type(str(p)) or "video/mp4",
+                file=file_ref,
+                thumb=thumb_ref,
+                attributes=[
+                    raw.types.DocumentAttributeVideo(
+                        supports_streaming=True,
+                        duration=int(it.get("duration") or 0),
+                        w=int(it.get("width") or 0),
+                        h=int(it.get("height") or 0),
+                    ),
+                    raw.types.DocumentAttributeFilename(file_name=p.name),
+                ],
+            )
+            while True:
+                try:
+                    uploaded_media = await client.invoke(
+                        raw.functions.messages.UploadMedia(peer=peer, media=input_doc)
+                    )
+                    break
+                except FilePartMissing as e:
+                    if e.file_part is None:
+                        raise
+                    await client.save_file(str(p), file_id=file_ref.id, file_part=e.file_part)
+
+            media_doc = raw.types.InputMediaDocument(
+                id=raw.types.InputDocument(
+                    id=uploaded_media.document.id,
+                    access_hash=uploaded_media.document.access_hash,
+                    file_reference=uploaded_media.document.file_reference,
+                )
+            )
+            cap_str = caption[:1024] if idx == 0 else ""
+            cap_mode = enums.ParseMode.HTML if idx == 0 else None
+            cap_kwargs = await utils.parse_text_entities(client, cap_str, cap_mode, None)
+            return raw.types.InputSingleMedia(
+                media=media_doc,
+                random_id=client.rnd_id(),
+                **cap_kwargs,
+            )
+
+    multi_media = list(
+        await asyncio.gather(*[_prep_and_upload_item(idx, it) for idx, it in enumerate(items)])
+    )
+    await client.invoke(
+        raw.functions.messages.SendMultiMedia(peer=peer, multi_media=multi_media),
+        sleep_threshold=60,
+    )
+
+
 async def _upload_group_via_mtproto(
     chat_id: int | str,
     items: list[dict],
@@ -779,7 +1068,7 @@ async def _upload_group_via_mtproto(
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
 ) -> None:
-    """Send 2..10 videos as one Telegram album via Kurigram MTProto (w/ timeout & Telethon failover)."""
+    """Send 2..10 videos as one Telegram album via parallel Kurigram MTProto (w/ Telethon failover)."""
     from pyrogram import enums
     from pyrogram.errors import FloodWait
     from pyrogram.types import InputMediaVideo as PyroInputMediaVideo
@@ -790,8 +1079,7 @@ async def _upload_group_via_mtproto(
         target_id = chat_id
 
     total_bytes = sum(Path(it["path"]).stat().st_size for it in items if Path(it["path"]).exists())
-    # Kurigram send_media_group exposes no progress callback; guard via dynamic album cap
-    group_timeout = min(3600.0, max(180.0, (total_bytes / (120 * 1024)) + 90.0))
+    group_total_cap = min(3600.0, max(180.0, (total_bytes / (60 * 1024)) + 90.0))
 
     kurigram_err: Exception | None = None
     flood_retries = 0
@@ -802,31 +1090,48 @@ async def _upload_group_via_mtproto(
             raise asyncio.CancelledError("Upload cancelled by user")
 
         client = await get_mtproto_client()
-        media = []
-        for idx, it in enumerate(items):
-            tp = it.get("thumb")
-            thumb_arg = str(tp) if (tp and Path(tp).exists()) else None
-            media.append(
-                PyroInputMediaVideo(
-                    media=str(it["path"]),
-                    thumb=thumb_arg,
-                    caption=caption[:1024] if idx == 0 else "",
-                    parse_mode=enums.ParseMode.HTML if idx == 0 else None,
-                    width=int(it.get("width") or 0),
-                    height=int(it.get("height") or 0),
-                    duration=int(it.get("duration") or 0),
-                    supports_streaming=True,
-                )
-            )
+        last_activity = [time.monotonic()]
         try:
-            start_ts = time.monotonic()
-            await _await_with_stall_guard(
-                client.send_media_group(chat_id=target_id, media=media),
-                last_activity_fn=lambda: start_ts,
-                stall_timeout=group_timeout,
-                max_total_timeout=group_timeout,
-                cancel_event=cancel_event,
-            )
+            if _is_real_pyro_client(client):
+                await _await_with_stall_guard(
+                    _upload_group_parallel_kurigram(
+                        client,
+                        target_id,
+                        items,
+                        caption,
+                        progress_callback=progress_callback,
+                        cancel_event=cancel_event,
+                        last_activity=last_activity,
+                    ),
+                    last_activity_fn=lambda: last_activity[0],
+                    stall_timeout=_MTPROTO_STALL_TIMEOUT,
+                    max_total_timeout=group_total_cap,
+                    cancel_event=cancel_event,
+                )
+            else:
+                media = []
+                for idx, it in enumerate(items):
+                    tp = it.get("thumb")
+                    thumb_arg = str(tp) if (tp and Path(tp).exists()) else None
+                    media.append(
+                        PyroInputMediaVideo(
+                            media=str(it["path"]),
+                            thumb=thumb_arg,
+                            caption=caption[:1024] if idx == 0 else "",
+                            parse_mode=enums.ParseMode.HTML if idx == 0 else None,
+                            width=int(it.get("width") or 0),
+                            height=int(it.get("height") or 0),
+                            duration=int(it.get("duration") or 0),
+                            supports_streaming=True,
+                        )
+                    )
+                await _await_with_stall_guard(
+                    client.send_media_group(chat_id=target_id, media=media),
+                    last_activity_fn=lambda: last_activity[0],
+                    stall_timeout=group_total_cap,
+                    max_total_timeout=group_total_cap,
+                    cancel_event=cancel_event,
+                )
             return
         except FloodWait as fw:
             flood_retries += 1

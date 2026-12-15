@@ -20,6 +20,7 @@ aiofiles>=24.1.0
 kurigram>=2.2.0
 Telethon>=1.36.0
 tgcrypto>=1.2.5; platform_system != "Windows"
+cryptg>=0.4.0; platform_system != "Windows"
 uvloop>=0.20.0; sys_platform != "win32"
 playwright>=1.48.0
 pycryptodomex>=3.20.0
