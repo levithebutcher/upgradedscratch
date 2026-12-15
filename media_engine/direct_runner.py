@@ -26,7 +26,7 @@ from media_engine.media_prep import (
     download_extracted_media,
     prepare_video_for_upload,
 )
-from media_engine.mtproto_uploader import upload_video_hybrid
+from media_engine.mtproto_uploader import upload_video_group_hybrid
 from media_engine.splitter import SAFE_SPLIT_LIMIT_BYTES, split_video_file
 from media_engine.staging import (
     cleanup_staging_job,
@@ -203,6 +203,97 @@ async def _send_notice(bot: Bot, chat_id: int | str, text: str) -> None:
         pass
 
 
+def _cleanup_batch_files(batch_items: list[dict], source_files: list[Path], gen_thumbs: list[Path]) -> None:
+    """Safely remove temporary media and thumbnail files after upload batch completes."""
+    for it in batch_items:
+        p = it.get("path")
+        if p is not None:
+            remove_path(p)
+    for sp in source_files:
+        remove_path(sp)
+    for tp in gen_thumbs:
+        remove_path(tp)
+    batch_items.clear()
+    source_files.clear()
+    gen_thumbs.clear()
+
+
+async def _flush_video_batch(
+    bot: Bot,
+    chat_id: int | str,
+    card: ProgressCard,
+    post: dict,
+    batch_items: list[dict],
+    source_files: list[Path],
+    gen_thumbs: list[Path],
+    *,
+    post_num: int,
+    total_posts: int,
+    provider: str,
+    album_num: int,
+    total_links: int,
+    cancel_event: asyncio.Event,
+) -> int:
+    """Upload accumulated 1..10 video items (single or Telegram album) and delete temp files."""
+    if not batch_items:
+        return 0
+
+    title = post.get("title") or "Untitled"
+    title_esc = html.escape(title[:70])
+    total_bytes = sum(Path(it["path"]).stat().st_size for it in batch_items if Path(it["path"]).exists())
+    count = len(batch_items)
+
+    try:
+        card.reset_stage_clock()
+        if count == 1:
+            await card.set_text(
+                f"<blockquote>📤 <b>ButcherScraper • Uploading</b>\n"
+                f"🎬 {title_esc}\n"
+                f"📍 Post <code>{post_num}/{total_posts}</code> • "
+                f"<code>{html.escape(provider)}</code> • <code>{_fmt_bytes(total_bytes)}</code></blockquote>",
+                force=True,
+            )
+        else:
+            await card.set_text(
+                f"<blockquote>📤 <b>ButcherScraper • Uploading Video Group</b>\n"
+                f"🎬 {title_esc}\n"
+                f"📍 Post <code>{post_num}/{total_posts}</code> • "
+                f"<code>{count}</code> video(s) • <code>{_fmt_bytes(total_bytes)}</code></blockquote>",
+                force=True,
+            )
+
+        async def _up_prog(cur: int, tot: int):
+            await card.update_transfer(
+                stage_icon="📤",
+                stage_label="Uploading" if count == 1 else "Uploading Group",
+                title=title,
+                post_idx=post_num,
+                total_posts=total_posts,
+                vid_idx=count,
+                total_vids=max(count, total_links),
+                provider=provider,
+                current=cur,
+                total=tot,
+            )
+
+        caption = build_direct_caption(
+            post,
+            part_idx=album_num,
+            total_parts=max(album_num, (total_links + 9) // 10) if total_links > 10 else 1,
+        )
+        await upload_video_group_hybrid(
+            bot,
+            chat_id,
+            batch_items,
+            caption=caption,
+            progress_callback=_up_prog,
+            cancel_event=cancel_event,
+        )
+        return count
+    finally:
+        _cleanup_batch_files(batch_items, source_files, gen_thumbs)
+
+
 def _short_reason(exc: Exception) -> str:
     msg = str(exc or type(exc).__name__).strip()
     return msg[:140] if msg else type(exc).__name__
@@ -302,92 +393,41 @@ async def run_direct_job(
 
                 grp_uploaded = 0
                 pending_skips: list[tuple[int, str]] = []
+                batch_items: list[dict] = []
+                batch_sources: list[Path] = []
+                batch_thumbs: list[Path] = []
+                album_num = 1
 
-                for v_idx, link_url in enumerate(links, 1):
-                    if cancel_check and cancel_check():
-                        cancel_event.set()
-                        post_cancelled = True
-                        break
+                try:
+                    for v_idx, link_url in enumerate(links, 1):
+                        if cancel_check and cancel_check():
+                            cancel_event.set()
+                            post_cancelled = True
+                            break
 
-                    await card.set_text(
-                        f"<blockquote>🔎 <b>ButcherScraper • Resolving</b>\n"
-                        f"🎬 {title_esc}\n"
-                        f"📍 Post <code>{post_num}/{total_posts}</code> • "
-                        f"Video <code>{v_idx}/{total_vids}</code> • "
-                        f"<code>{html.escape(provider)}{fb_tag}</code>\n"
-                        "⏳ <i>Resolving media stream on server...</i></blockquote>",
-                        force=True,
-                    )
-
-                    dl_path: Path | None = None
-                    split_parts: list[Path] = []
-                    gen_thumbs: list[Path] = []
-                    try:
-                        extracted = await extract_media_link(link_url)
-                        if not extracted or not extracted.get("url"):
-                            raise RuntimeError("Could not extract direct video URL")
-
-                        card.reset_stage_clock()
-
-                        async def _dl_prog(cur: int, tot: int):
-                            await card.update_transfer(
-                                stage_icon="📥",
-                                stage_label="Downloading",
-                                title=title,
-                                post_idx=post_num,
-                                total_posts=total_posts,
-                                vid_idx=v_idx,
-                                total_vids=total_vids,
-                                provider=provider,
-                                current=cur,
-                                total=tot,
-                            )
-
-                        dl_path = await download_extracted_media(
-                            extracted,
-                            post_dir,
-                            f"p{post_num}_v{v_idx}",
-                            progress_callback=_dl_prog,
-                            cancel_event=cancel_event,
+                        await card.set_text(
+                            f"<blockquote>🔎 <b>ButcherScraper • Resolving</b>\n"
+                            f"🎬 {title_esc}\n"
+                            f"📍 Post <code>{post_num}/{total_posts}</code> • "
+                            f"Video <code>{v_idx}/{total_vids}</code> • "
+                            f"<code>{html.escape(provider)}{fb_tag}</code>\n"
+                            "⏳ <i>Resolving media stream on server...</i></blockquote>",
+                            force=True,
                         )
 
-                        split_parts = await split_video_file(dl_path, SAFE_SPLIT_LIMIT_BYTES)
-                        total_parts_overall = total_vids if len(split_parts) == 1 else len(split_parts)
-
-                        for part_no, part_path in enumerate(split_parts, 1):
-                            if cancel_check and cancel_check():
-                                cancel_event.set()
-                                post_cancelled = True
-                                break
-
-                            prep_path, dur, w, h, prep_thumb = await prepare_video_for_upload(
-                                part_path, custom_thumb_path=post_thumb
-                            )
-                            if prep_thumb and prep_thumb != post_thumb:
-                                gen_thumbs.append(prep_thumb)
-
-                            caption = build_direct_caption(
-                                post,
-                                part_idx=part_no if len(split_parts) > 1 else v_idx,
-                                total_parts=total_parts_overall,
-                            )
+                        dl_path: Path | None = None
+                        split_parts: list[Path] = []
+                        try:
+                            extracted = await extract_media_link(link_url)
+                            if not extracted or not extracted.get("url"):
+                                raise RuntimeError("Could not extract direct video URL")
 
                             card.reset_stage_clock()
-                            fsize = prep_path.stat().st_size
-                            if fsize <= 49 * 1024 * 1024:
-                                await card.set_text(
-                                    f"<blockquote>📤 <b>ButcherScraper • Uploading</b>\n"
-                                    f"🎬 {title_esc}\n"
-                                    f"📍 Post <code>{post_num}/{total_posts}</code> • "
-                                    f"Video <code>{v_idx}/{total_vids}</code> • "
-                                    f"<code>{_fmt_bytes(fsize)}</code></blockquote>",
-                                    force=True,
-                                )
 
-                            async def _up_prog(cur: int, tot: int):
+                            async def _dl_prog(cur: int, tot: int):
                                 await card.update_transfer(
-                                    stage_icon="📤",
-                                    stage_label="Uploading",
+                                    stage_icon="📥",
+                                    stage_label="Downloading",
                                     title=title,
                                     post_idx=post_num,
                                     total_posts=total_posts,
@@ -398,23 +438,105 @@ async def run_direct_job(
                                     total=tot,
                                 )
 
-                            await upload_video_hybrid(
-                                bot,
-                                chat_id,
-                                prep_path,
-                                caption=caption,
-                                duration=dur,
-                                width=w,
-                                height=h,
-                                thumb_path=prep_thumb,
-                                progress_callback=_up_prog,
+                            dl_path = await download_extracted_media(
+                                extracted,
+                                post_dir,
+                                f"p{post_num}_v{v_idx}",
+                                progress_callback=_dl_prog,
                                 cancel_event=cancel_event,
                             )
+                            batch_sources.append(dl_path)
 
-                        grp_uploaded += 1
-                        videos_uploaded += 1
+                            split_parts = await split_video_file(dl_path, SAFE_SPLIT_LIMIT_BYTES)
+                            for sp in split_parts:
+                                if sp != dl_path:
+                                    batch_sources.append(sp)
 
-                        # Flush any earlier buffered skip notices once this provider proved alive
+                            for part_path in split_parts:
+                                if cancel_check and cancel_check():
+                                    cancel_event.set()
+                                    post_cancelled = True
+                                    break
+
+                                prep_path, dur, w, h, prep_thumb = await prepare_video_for_upload(
+                                    part_path, custom_thumb_path=post_thumb
+                                )
+                                if prep_thumb and prep_thumb != post_thumb:
+                                    batch_thumbs.append(prep_thumb)
+
+                                batch_items.append({
+                                    "path": prep_path,
+                                    "duration": dur,
+                                    "width": w,
+                                    "height": h,
+                                    "thumb": prep_thumb,
+                                })
+
+                                if len(batch_items) >= 10:
+                                    sent_n = await _flush_video_batch(
+                                        bot,
+                                        chat_id,
+                                        card,
+                                        post,
+                                        batch_items,
+                                        batch_sources,
+                                        batch_thumbs,
+                                        post_num=post_num,
+                                        total_posts=total_posts,
+                                        provider=provider,
+                                        album_num=album_num,
+                                        total_links=total_vids,
+                                        cancel_event=cancel_event,
+                                    )
+                                    grp_uploaded += sent_n
+                                    videos_uploaded += sent_n
+                                    album_num += 1
+                                    if inter_video_delay > 0 and not (cancel_check and cancel_check()):
+                                        await asyncio.sleep(inter_video_delay)
+
+                        except asyncio.CancelledError:
+                            cancel_event.set()
+                            post_cancelled = True
+                            break
+                        except Exception as e:
+                            reason_txt = _short_reason(e)
+                            last_group_error = f"{provider}: {reason_txt}"
+                            logger.warning(f"Mode 2 link failed ({link_url}): {e}")
+                            pending_skips.append((v_idx, reason_txt))
+                            if dl_path is not None and dl_path not in batch_sources:
+                                remove_path(dl_path)
+                            for sp in split_parts:
+                                if sp not in batch_sources:
+                                    remove_path(sp)
+
+                    if not post_cancelled and batch_items:
+                        try:
+                            sent_n = await _flush_video_batch(
+                                bot,
+                                chat_id,
+                                card,
+                                post,
+                                batch_items,
+                                batch_sources,
+                                batch_thumbs,
+                                post_num=post_num,
+                                total_posts=total_posts,
+                                provider=provider,
+                                album_num=album_num,
+                                total_links=total_vids,
+                                cancel_event=cancel_event,
+                            )
+                            grp_uploaded += sent_n
+                            videos_uploaded += sent_n
+                        except asyncio.CancelledError:
+                            cancel_event.set()
+                            post_cancelled = True
+                        except Exception as e:
+                            reason_txt = _short_reason(e)
+                            last_group_error = f"{provider}: {reason_txt}"
+                            logger.warning(f"Mode 2 album upload failed ({provider}): {e}")
+
+                    if grp_uploaded > 0 and pending_skips:
                         for skipped_idx, reason_txt in pending_skips:
                             videos_skipped += 1
                             await _send_notice(
@@ -423,42 +545,18 @@ async def run_direct_job(
                                 f"<blockquote>⚠️ <b>Skipped Video {skipped_idx}/{total_vids}</b> • <i>{title_esc}</i>\n"
                                 f"• Host: <code>{html.escape(provider)}</code> • <code>{html.escape(reason_txt)}</code></blockquote>",
                             )
-                        pending_skips.clear()
-
-                        if v_idx < total_vids and inter_video_delay > 0 and not (cancel_check and cancel_check()):
-                            await asyncio.sleep(inter_video_delay)
-
-                    except asyncio.CancelledError:
-                        cancel_event.set()
-                        post_cancelled = True
-                        break
-                    except Exception as e:
-                        reason_txt = _short_reason(e)
-                        last_group_error = f"{provider}: {reason_txt}"
-                        logger.warning(f"Mode 2 link failed ({link_url}): {e}")
-                        if grp_uploaded > 0 or not has_fallback:
-                            videos_skipped += 1
-                            await _send_notice(
-                                bot,
-                                chat_id,
-                                f"<blockquote>⚠️ <b>Skipped Video {v_idx}/{total_vids}</b> • <i>{title_esc}</i>\n"
-                                f"• Host: <code>{html.escape(provider)}</code> • <code>{html.escape(reason_txt)}</code></blockquote>",
-                            )
-                        else:
-                            pending_skips.append((v_idx, reason_txt))
-                    finally:
-                        for p_item in split_parts:
-                            remove_path(p_item)
-                        if dl_path is not None:
-                            remove_path(dl_path)
-                        for t_item in gen_thumbs:
-                            remove_path(t_item)
+                    elif grp_uploaded == 0 and not has_fallback and not post_cancelled:
+                        videos_skipped += len(pending_skips)
+                finally:
+                    _cleanup_batch_files(batch_items, batch_sources, batch_thumbs)
 
                 if post_cancelled:
                     break
 
                 if grp_uploaded > 0:
                     post_uploaded_count = grp_uploaded
+                    if inter_video_delay > 0 and post_num < total_posts and not (cancel_check and cancel_check()):
+                        await asyncio.sleep(inter_video_delay)
                     break
                 # All links of this priority provider failed; if fallback remains, try next silently
                 logger.info(
