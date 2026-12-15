@@ -60,7 +60,7 @@ def _format_settings_text(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> s
             f"<code>{html.escape(str(target or 'Not set'))}</code>)"
         )
     if mode == "direct":
-        lines.append("<i>Note: Direct video uses poster fallback for now.</i>")
+        lines.append("<i>Mode 2 active: Server download &amp; Telegram video upload.</i>")
     return "<blockquote>" + "\n".join(lines) + "</blockquote>"
 
 

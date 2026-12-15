@@ -308,6 +308,24 @@ elif PROXIES:
 
 
 # ===============================================================
-# 8. LOGGING
+# 8. MODE 2 (DIRECT VIDEO ENGINE & CREDENTIALS)
+# ===============================================================
+STREAMTAPE_LOGIN = os.environ.get("STREAMTAPE_LOGIN", "").strip()
+STREAMTAPE_KEY = os.environ.get("STREAMTAPE_KEY", "").strip()
+LPLAYGO_KEY = os.environ.get("LPLAYGO_KEY", "").strip()
+STREAMFILE_KEY = os.environ.get("STREAMFILE_KEY", "").strip()
+
+DIRECT_TEMP_DIR = os.path.join(
+    DATA_DIR or os.path.dirname(os.path.abspath(__file__)),
+    "temp",
+    "direct_jobs",
+)
+DIRECT_PROGRESS_INTERVAL = float(os.environ.get("DIRECT_PROGRESS_INTERVAL", "4.5") or 4.5)
+DIRECT_MIN_FREE_DISK_GB = float(os.environ.get("MIN_FREE_DISK_GB", "2.0") or 2.0)
+DIRECT_MAX_SPLIT_BYTES = int(1.90 * 1024 * 1024 * 1024)  # 1.90 GiB safe under 2 GB Telegram limit
+
+
+# ===============================================================
+# 9. LOGGING
 # ===============================================================
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").strip().upper()

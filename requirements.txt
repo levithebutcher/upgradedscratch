@@ -14,3 +14,9 @@ pillow>=10.0.0
 curl_cffi>=0.7.0
 cloudscraper>=1.2.71
 python-dateutil
+yt-dlp>=2024.10.0
+aiohttp>=3.9.0
+aiofiles>=24.1.0
+kurigram>=2.2.0
+playwright>=1.48.0
+pycryptodomex>=3.20.0

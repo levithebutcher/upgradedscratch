@@ -188,12 +188,11 @@ def _provider_display_name(provider_key: str) -> str:
 
 
 # ===============================================================
-# MODE 2: DIRECT VIDEO (Future — abhi implement nahi hua)
+# MODE 2: DIRECT VIDEO (Handled via media_engine.direct_runner)
 # ===============================================================
 
 def format_direct(details: dict) -> str:
-    """Mode 2 fallback."""
-    logger.info("Mode 2 (direct) abhi implement nahi hua — Mode 1 fallback use ho raha hai.")
+    """Text fallback agar direct video mode mein link card formatter call ho."""
     return format_poster(details)
 
 

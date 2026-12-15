@@ -12,9 +12,13 @@ from pathlib import Path
 
 TELEGRAM_BOT_TOKEN_REGEX = re.compile(r"\b\d{8,11}:[a-zA-Z0-9_-]{35}\b")
 API_HASH_REGEX = re.compile(r"\bAPI_HASH\s*=\s*['\"]?[a-fA-F0-9]{32}['\"]?")
+HOST_SECRET_REGEX = re.compile(
+    r"\b(?:STREAMTAPE_LOGIN|STREAMTAPE_KEY|LPLAYGO_KEY|STREAMFILE_KEY|SESSION_STRING|USER_SESSION_STRING)"
+    r"\s*=\s*['\"]?(?!your_)[A-Za-z0-9_=-]{12,}['\"]?(?=\s*(?:#|$))"
+)
 PRIVATE_KEY_REGEX = re.compile(r"-----BEGIN\s+(?:RSA|OPENSSH|DSA|EC|PGP)?\s*PRIVATE\s+KEY-----")
 
-IGNORED_DIRS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".idea", ".vscode"}
+IGNORED_DIRS = {".git", ".venv", ".pytest_cache", "__pycache__", ".idea", ".vscode", "temp", "downloads", "venv"}
 IGNORED_FILES = {".env", "sent_posts.json", "user_settings.json", "bot_state.json"}
 ALLOWED_EXTENSIONS = {".py", ".md", ".txt", ".json", ".ipynb", ".yml", ".yaml", ".example"}
 
@@ -76,6 +80,8 @@ def run_security_check() -> bool:
                 leaks.append((fpath.relative_to(root), "Telegram Bot Token"))
             if API_HASH_REGEX.findall(text):
                 leaks.append((fpath.relative_to(root), "API_HASH hex credential"))
+            if HOST_SECRET_REGEX.search(text):
+                leaks.append((fpath.relative_to(root), "Hardcoded host/session API secret"))
             if PRIVATE_KEY_REGEX.search(text):
                 leaks.append((fpath.relative_to(root), "Private cryptographic key block"))
 

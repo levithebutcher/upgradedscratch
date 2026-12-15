@@ -67,10 +67,16 @@ from forum_handlers import (
     clear_awaiting_filter,
     cleanup_ephemeral_msg,
     delete_message_safe,
+    end_scrape,
     is_chat_busy,
+    is_scrape_cancelled,
     request_stop,
+    start_scrape,
     track_ephemeral_msg,
 )
+from keyboards import build_stop_keyboard
+from media_engine.mtproto_uploader import close_mtproto_client
+from media_engine.staging import clean_stale_direct_jobs
 
 # ===============================================================
 # LOGGING SETUP (Console + Rotating bot.log)
@@ -209,6 +215,55 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ============ Case 1: Post link (/topic/) ============
     if is_topic_url(url):
+        if mode == "direct":
+            if is_chat_busy(chat_id):
+                await message.reply_text(
+                    "<blockquote>⚠️ Scrape already running in this chat. Use /stop first.</blockquote>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+
+            from media_engine.direct_runner import run_direct_job
+
+            await cleanup_ephemeral_msg(context, chat_id)
+            start_scrape(chat_id)
+            status_msg = await message.reply_text(
+                "<blockquote>⏳ Extracting priority links on server...</blockquote>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_stop_keyboard(),
+            )
+            cancel_fn = lambda cid=chat_id: is_scrape_cancelled(cid)
+            try:
+                details = await asyncio.to_thread(get_post_details, url, priority=priority)
+                run_res = await run_direct_job(
+                    context.bot,
+                    chat_id,
+                    [details],
+                    priority,
+                    label=details.get("title", ""),
+                    status_msg=status_msg,
+                    reply_markup=build_stop_keyboard(),
+                    cancel_check=cancel_fn,
+                )
+                await delete_message_safe(status_msg)
+                if run_res.get("cancelled"):
+                    await message.reply_text(
+                        f"<blockquote>🛑 <b>Stopped</b> • {run_res['videos_uploaded']} video(s) uploaded.</blockquote>",
+                        parse_mode=ParseMode.HTML,
+                    )
+            except Exception as e:
+                logger.exception(f"Direct post upload failed: {e}")
+                try:
+                    await status_msg.edit_text(
+                        f"<blockquote>❌ Error: <code>{html.escape(str(e)[:400])}</code></blockquote>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+            finally:
+                end_scrape(chat_id)
+            return
+
         if not is_chat_busy(chat_id):
             await cleanup_ephemeral_msg(context, chat_id)
         status_msg = await message.reply_text(
@@ -300,7 +355,14 @@ def start_health_server():
 
 
 async def post_init(app: Application) -> None:
-    """Register commands, run first-run setup, and resume saved polling state."""
+    """Register commands, wipe stale temp jobs, run first-run setup, and resume polling."""
+    try:
+        removed_tmp = clean_stale_direct_jobs()
+        if removed_tmp:
+            logger.info(f"Cleaned {removed_tmp} stale Mode 2 temp job folder(s).")
+    except Exception as e:
+        logger.debug(f"Temp startup cleanup note: {e}")
+
     try:
         await app.bot.set_my_commands([
             BotCommand("start", "Welcome guide"),
@@ -330,6 +392,11 @@ async def post_init(app: Application) -> None:
             logger.info("Polling auto-resumed from saved state.")
 
 
+async def post_shutdown(app: Application) -> None:
+    """Cleanly stop optional MTProto uploader client on shutdown."""
+    await close_mtproto_client()
+
+
 # ===============================================================
 # MAIN
 # ===============================================================
@@ -349,6 +416,7 @@ def main():
         .pool_timeout(15.0)
         .concurrent_updates(True)
         .post_init(post_init)
+        .post_shutdown(post_shutdown)
         .build()
     )
 

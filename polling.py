@@ -317,6 +317,55 @@ async def _deliver_poll_batch(
     return sent_count, failed_count
 
 
+async def prefetch_post_details_batch(
+    posts: list[dict],
+    *,
+    priority: list | None,
+    forum_title: str | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+    concurrency: int = _POLL_PREFETCH_CONCURRENCY,
+) -> tuple[list[dict], list[tuple[str, Exception]]]:
+    """Bounded concurrency se post details batch fetch karein (order preserved)."""
+    sem = asyncio.Semaphore(max(1, concurrency))
+
+    async def _one(post: dict):
+        async with sem:
+            if cancel_check and cancel_check():
+                return None, None
+            try:
+                det = await asyncio.to_thread(
+                    get_post_details,
+                    post["url"],
+                    priority=priority,
+                    forum_name=forum_title,
+                    dt_ist=post.get("dt_ist"),
+                )
+                return det, None
+            except Exception as e:
+                return None, (post["url"], e)
+
+    tasks = [asyncio.create_task(_one(p)) for p in posts]
+    details_list: list[dict] = []
+    errors: list[tuple[str, Exception]] = []
+    try:
+        for task in tasks:
+            if cancel_check and cancel_check():
+                break
+            det, err = await task
+            if err is not None:
+                errors.append(err)
+            elif det is not None:
+                details_list.append(det)
+    finally:
+        pending = [t for t in tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    return details_list, errors
+
+
 async def _send_poll_completion_notice(
     bot: Bot,
     target_chat_id: int | str,
@@ -326,10 +375,25 @@ async def _send_poll_completion_notice(
     is_catchup: bool,
     last_poll_dt,
     run_start,
+    direct_videos: int | None = None,
+    direct_skipped: int = 0,
 ) -> None:
     """New posts deliver hone ke baad minimal quoted summary card bhejein."""
-    header = "✅ <b>Poll Complete • Catch-Up</b>" if is_catchup else "✅ <b>Poll Complete</b>"
-    lines = [header, f"• Sent: <code>{sent_count}/{total_found}</code> new post(s)"]
+    tags = []
+    if direct_videos is not None:
+        tags.append("Direct Mode")
+    if is_catchup:
+        tags.append("Catch-Up")
+    suffix = f" • {' • '.join(tags)}" if tags else ""
+    header = f"✅ <b>Poll Complete{suffix}</b>"
+
+    if direct_videos is not None:
+        skip_txt = f" ({direct_skipped} skipped)" if direct_skipped else ""
+        stat_line = f"• Sent: <code>{sent_count}/{total_found}</code> post(s) • <code>{direct_videos}</code> video(s){skip_txt}"
+    else:
+        stat_line = f"• Sent: <code>{sent_count}/{total_found}</code> new post(s)"
+
+    lines = [header, stat_line]
     if is_catchup and last_poll_dt is not None:
         win_start = last_poll_dt.strftime("%d %b %I:%M %p").lstrip("0")
         win_end = run_start.strftime("%I:%M %p").lstrip("0")
@@ -402,6 +466,85 @@ async def poll_new_posts(context) -> None:
             return
 
         logger.info(f"Polling: found {len(new_posts)} new post(s) (catchup={is_catchup}).")
+        poll_settings = get_user_settings(target_chat_id)
+        poll_mode = poll_settings.get("mode", "poster")
+        poll_priority = poll_settings.get("priority")
+
+        if poll_mode == "direct":
+            from media_engine.direct_runner import run_direct_job
+
+            progress_msg = None
+            try:
+                progress_msg = await _call_with_retry_after(
+                    lambda: bot.send_message(
+                        chat_id=target_chat_id,
+                        text=f"<blockquote>📦 <b>Poll • Direct Mode</b>\n⏳ Preparing {len(new_posts)} post(s)...</blockquote>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                )
+            except TelegramError:
+                progress_msg = None
+
+            try:
+                details_list, detail_errs = await prefetch_post_details_batch(
+                    new_posts,
+                    priority=poll_priority,
+                )
+                for err_url, err in detail_errs:
+                    status = getattr(err, "status_code", 0)
+                    logger.error(f"Polling: scrape failed for {err_url}: {err}")
+                    if isinstance(err, RuntimeError) and status and 400 <= status < 500 and status not in (403, 429):
+                        mark_post_sent(err_url)
+
+                run_res = await run_direct_job(
+                    bot,
+                    target_chat_id,
+                    details_list,
+                    poll_priority,
+                    label="Polling",
+                    status_msg=progress_msg,
+                    on_post_done=lambda u, up, fail: mark_post_sent(u),
+                    inter_video_delay=_adaptive_post_delay(len(new_posts)),
+                )
+            finally:
+                if progress_msg is not None:
+                    try:
+                        await progress_msg.delete()
+                    except Exception:
+                        pass
+
+            duration_s = time.monotonic() - t0
+            sent_count = run_res["posts_succeeded"]
+            failed_count = run_res["posts_failed"] + len(detail_errs)
+            if sent_count == 0 and failed_count > 0:
+                record_poll_result(
+                    status="error",
+                    poll_started_iso=run_start.isoformat(),
+                    duration_s=duration_s,
+                    error=f"All {failed_count} post(s) failed to upload",
+                )
+                return
+
+            record_poll_result(
+                status="ok",
+                poll_started_iso=run_start.isoformat(),
+                new_count=sent_count,
+                duration_s=duration_s,
+            )
+            if sent_count > 0:
+                await _send_poll_completion_notice(
+                    bot,
+                    target_chat_id,
+                    sent_count=sent_count,
+                    total_found=len(new_posts),
+                    is_catchup=is_catchup,
+                    last_poll_dt=last_poll_dt,
+                    run_start=run_start,
+                    direct_videos=run_res["videos_uploaded"],
+                    direct_skipped=run_res["videos_skipped"],
+                )
+            return
+
         sent_count, failed_count = await _deliver_poll_batch(bot, target_chat_id, new_posts)
         duration_s = time.monotonic() - t0
 

@@ -1,0 +1,70 @@
+# media_engine/config_bridge.py
+# ---------------------------------------------------------------
+# Bridges parasite config.py/.env settings into the ported
+# extractor, downloader, and splitter modules.
+# ---------------------------------------------------------------
+
+from pathlib import Path
+import os
+
+from config import (
+    API_HASH,
+    API_ID,
+    BOT_TOKEN,
+    DATA_DIR,
+    DIRECT_MAX_SPLIT_BYTES,
+    DIRECT_MIN_FREE_DISK_GB,
+    DIRECT_TEMP_DIR,
+    LPLAYGO_KEY,
+    STREAMFILE_KEY,
+    STREAMTAPE_KEY,
+    STREAMTAPE_LOGIN,
+)
+
+ROOT_DIR = Path(DATA_DIR) if DATA_DIR else Path(__file__).resolve().parent.parent
+DOWNLOAD_DIR = Path(DIRECT_TEMP_DIR)
+TEMP_DIR = Path(DIRECT_TEMP_DIR) / "work"
+EXTRACT_DIR = Path(DIRECT_TEMP_DIR) / "extract"
+
+DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+TEMP_DIR.mkdir(parents=True, exist_ok=True)
+EXTRACT_DIR.mkdir(parents=True, exist_ok=True)
+
+MIN_FREE_DISK_GB = DIRECT_MIN_FREE_DISK_GB
+MAX_SPLIT_SIZE_BYTES = DIRECT_MAX_SPLIT_BYTES
+
+ARIA2_CONNECTIONS = int(os.environ.get("ARIA2_CONNECTIONS", "16") or 16)
+ARIA2_RPC_PORT = int(os.environ.get("ARIA2_RPC_PORT", "6800") or 6800)
+ARIA2_RPC_SECRET = os.environ.get("ARIA2_RPC_SECRET", "").strip()
+
+COOKIES_FILE = None
+_cookie_cand = ROOT_DIR / "cookies.txt"
+if _cookie_cand.exists() and _cookie_cand.stat().st_size > 0:
+    COOKIES_FILE = str(_cookie_cand.resolve())
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
+__all__ = [
+    "API_HASH",
+    "API_ID",
+    "BOT_TOKEN",
+    "ROOT_DIR",
+    "DOWNLOAD_DIR",
+    "TEMP_DIR",
+    "EXTRACT_DIR",
+    "MIN_FREE_DISK_GB",
+    "MAX_SPLIT_SIZE_BYTES",
+    "ARIA2_CONNECTIONS",
+    "ARIA2_RPC_PORT",
+    "ARIA2_RPC_SECRET",
+    "COOKIES_FILE",
+    "DEFAULT_USER_AGENT",
+    "STREAMTAPE_LOGIN",
+    "STREAMTAPE_KEY",
+    "LPLAYGO_KEY",
+    "STREAMFILE_KEY",
+]

@@ -28,7 +28,7 @@ from keyboards import (
     build_stop_keyboard,
     build_today_keyboard,
 )
-from polling import prefetch_post_thumbnail, send_formatted_post, _call_with_retry_after
+from polling import prefetch_post_details_batch, prefetch_post_thumbnail, send_formatted_post, _call_with_retry_after
 from scraper import get_filtered_forum_posts, get_post_details, get_usable_forums
 from storage import get_user_settings
 from time_filters import (
@@ -544,6 +544,79 @@ async def execute_filtered_scrape(
             )
             await _edit_message_safe(status_msg, text_out, reply_markup=menu_markup)
             _activate_resurfaced_menu(context, chat_id, forum, getattr(status_msg, "message_id", None))
+            return
+
+        if mode == "direct":
+            from media_engine.direct_runner import run_direct_job
+
+            await _edit_message_safe(
+                status_msg,
+                f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n"
+                f"📦 Staging {len(posts)} post(s) on server...</blockquote>",
+                reply_markup=build_stop_keyboard(),
+            )
+            details_list, detail_errs = await prefetch_post_details_batch(
+                posts,
+                priority=priority,
+                forum_title=forum.get("title"),
+                cancel_check=cancel_fn,
+            )
+            for err_url, err in detail_errs:
+                logger.error(f"Failed to scrape {err_url}: {err}")
+                if not cancel_fn():
+                    await _send_post_error(bot, chat_id, err_url)
+
+            run_res = (
+                await run_direct_job(
+                    bot,
+                    chat_id,
+                    details_list,
+                    priority,
+                    label=filter_spec.label,
+                    status_msg=status_msg,
+                    reply_markup=build_stop_keyboard(),
+                    cancel_check=cancel_fn,
+                )
+                if details_list and not cancel_fn()
+                else {
+                    "posts_succeeded": 0,
+                    "videos_uploaded": 0,
+                    "videos_skipped": 0,
+                    "cancelled": cancel_fn(),
+                }
+            )
+
+            status_msg_deleted = True
+            await delete_message_safe(status_msg)
+            if context is not None:
+                clear_ephemeral_tracking(context, chat_id)
+
+            v_up = run_res["videos_uploaded"]
+            v_skip = run_res["videos_skipped"]
+            p_ok = run_res["posts_succeeded"]
+            if cancel_fn() or run_res.get("cancelled"):
+                summary = f"<blockquote>🛑 <b>Stopped</b> • {v_up} video(s) uploaded ({p_ok}/{len(posts)} posts)</blockquote>"
+            else:
+                skip_part = f" • Skipped: {v_skip}" if v_skip else ""
+                cap_note = (
+                    f"\nℹ️ Cap ({MAX_SCRAPE_RESULTS}) reached — narrow range for more."
+                    if result.get("truncated")
+                    else ""
+                )
+                summary = (
+                    f"<blockquote>✅ <b>Done</b> • {v_up} video(s) ({p_ok}/{len(posts)} posts){skip_part} • <i>{label_esc}</i>"
+                    f"{cap_note}</blockquote>"
+                )
+
+            bottom_msg = await _call_with_retry_after(
+                lambda: bot.send_message(
+                    chat_id=chat_id,
+                    text=_completion_with_filter_menu(summary, forum),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=menu_markup,
+                )
+            )
+            _activate_resurfaced_menu(context, chat_id, forum, getattr(bottom_msg, "message_id", None))
             return
 
         await _edit_message_safe(
