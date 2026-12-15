@@ -57,6 +57,7 @@ _active_scrapes: set[int] = set()
 _cancelled_chats: set[int] = set()
 _PREFETCH_CONCURRENCY = 4
 _MODE1_STREAM_BATCH = 15
+_MODE2_STREAM_BATCH = 10
 
 
 async def _send_post_error(bot, chat_id: int | str, url: str) -> None:
@@ -562,53 +563,125 @@ async def execute_filtered_scrape(
 
         if mode == "direct":
             from media_engine.direct_runner import run_direct_job
+            from polling import _DIRECT_PREFETCH_CONCURRENCY
 
-            await _edit_message_safe(
-                status_msg,
-                f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n"
-                f"📦 Staging {len(posts)} post(s) on server...</blockquote>",
-                reply_markup=build_stop_keyboard(),
-            )
-            details_list, detail_errs = await prefetch_post_details_batch(
-                posts,
-                priority=priority,
-                forum_title=forum.get("title"),
-                cancel_check=cancel_fn,
-            )
-            for err_url, err in detail_errs:
-                logger.error(f"Failed to scrape {err_url}: {err}")
-                if not cancel_fn():
-                    await _send_post_error(bot, chat_id, err_url)
+            total_posts = len(posts)
+            batches = [
+                posts[i : i + _MODE2_STREAM_BATCH]
+                for i in range(0, total_posts, _MODE2_STREAM_BATCH)
+            ]
+            num_batches = len(batches)
 
-            run_res = (
-                await run_direct_job(
-                    bot,
-                    chat_id,
-                    details_list,
-                    priority,
-                    label=filter_spec.label,
-                    status_msg=status_msg,
-                    reply_markup=build_stop_keyboard(),
+            async def _gather_direct_batch(batch_posts: list[dict], batch_idx: int, show_flag: list[bool]):
+                last_gather_ts = [0.0]
+                b_total = len(batch_posts)
+                b_tag = f" (Batch {batch_idx + 1}/{num_batches})" if num_batches > 1 else ""
+                if show_flag[0]:
+                    last_gather_ts[0] = time.monotonic()
+                    await _edit_message_safe(
+                        status_msg,
+                        f"<blockquote>🔎 <b>{forum_title}</b> • <code>{label_esc}</code>\n"
+                        f"🔗 Gathering video links: <code>0/{b_total}</code>{b_tag}...</blockquote>",
+                        reply_markup=build_stop_keyboard(),
+                    )
+
+                async def _on_gather_prog(done: int, tot: int):
+                    if not show_flag[0] or cancel_fn():
+                        return
+                    now_t = time.monotonic()
+                    if (now_t - last_gather_ts[0]) < 2.5 and done < tot:
+                        return
+                    last_gather_ts[0] = now_t
+                    await _edit_message_safe(
+                        status_msg,
+                        f"<blockquote>🔎 <b>{forum_title}</b> • <code>{label_esc}</code>\n"
+                        f"🔗 Gathering video links: <code>{done}/{tot}</code>{b_tag}...</blockquote>",
+                        reply_markup=build_stop_keyboard(),
+                    )
+
+                return await prefetch_post_details_batch(
+                    batch_posts,
+                    priority=priority,
+                    forum_title=forum.get("title"),
                     cancel_check=cancel_fn,
+                    concurrency=_DIRECT_PREFETCH_CONCURRENCY,
+                    on_progress=_on_gather_prog,
                 )
-                if details_list and not cancel_fn()
-                else {
-                    "posts_succeeded": 0,
-                    "videos_uploaded": 0,
-                    "videos_skipped": 0,
-                    "cancelled": cancel_fn(),
-                }
-            )
+
+            v_up = 0
+            v_skip = 0
+            p_ok = 0
+            was_cancelled = False
+            next_gather_task: asyncio.Task | None = None
+            next_show_flag: list[bool] = [False]
+
+            try:
+                for b_idx, batch_posts in enumerate(batches):
+                    if cancel_fn():
+                        was_cancelled = True
+                        break
+
+                    if next_gather_task is not None:
+                        next_show_flag[0] = True
+                        cur_task = next_gather_task
+                        next_gather_task = None
+                        details_list, detail_errs = await cur_task
+                    else:
+                        details_list, detail_errs = await _gather_direct_batch(batch_posts, b_idx, [True])
+
+                    for err_url, err in detail_errs:
+                        logger.error(f"Failed to scrape {err_url}: {err}")
+                        if not cancel_fn():
+                            await _send_post_error(bot, chat_id, err_url)
+
+                    if cancel_fn():
+                        was_cancelled = True
+                        break
+
+                    # Gather next 10-post batch in background while current batch downloads & uploads
+                    if (b_idx + 1) < num_batches and not cancel_fn():
+                        next_show_flag = [False]
+                        next_gather_task = asyncio.create_task(
+                            _gather_direct_batch(batches[b_idx + 1], b_idx + 1, next_show_flag)
+                        )
+
+                    batch_label = (
+                        f"{filter_spec.label} ({b_idx + 1}/{num_batches})"
+                        if num_batches > 1
+                        else filter_spec.label
+                    )
+                    if details_list:
+                        run_res = await run_direct_job(
+                            bot,
+                            chat_id,
+                            details_list,
+                            priority,
+                            label=batch_label,
+                            status_msg=status_msg,
+                            reply_markup=build_stop_keyboard(),
+                            cancel_check=cancel_fn,
+                        )
+                        v_up += run_res["videos_uploaded"]
+                        v_skip += run_res["videos_skipped"]
+                        p_ok += run_res["posts_succeeded"]
+                        if run_res.get("cancelled") or cancel_fn():
+                            was_cancelled = True
+                            break
+            finally:
+                if next_gather_task is not None and not next_gather_task.done():
+                    next_gather_task.cancel()
+                if next_gather_task is not None:
+                    try:
+                        await next_gather_task
+                    except BaseException:
+                        pass
 
             status_msg_deleted = True
             await delete_message_safe(status_msg)
             if context is not None:
                 clear_ephemeral_tracking(context, chat_id)
 
-            v_up = run_res["videos_uploaded"]
-            v_skip = run_res["videos_skipped"]
-            p_ok = run_res["posts_succeeded"]
-            if cancel_fn() or run_res.get("cancelled"):
+            if cancel_fn() or was_cancelled:
                 summary = f"<blockquote>🛑 <b>Stopped</b> • {v_up} video(s) uploaded ({p_ok}/{len(posts)} posts)</blockquote>"
             else:
                 skip_part = f" • Skipped: {v_skip}" if v_skip else ""

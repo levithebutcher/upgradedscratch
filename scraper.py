@@ -753,35 +753,51 @@ def _extract_thumbnail_candidates(soup: BeautifulSoup, post_url: str) -> list[st
 
     comments = soup.find_all("div", attrs={"data-role": "commentContent"})
     scopes = [comments[0]] if comments else []
+    viewer_candidates: list[str] = []
+    seen_viewers: set[str] = set()
+
+    def add_viewer_candidate(raw_url: str | None) -> None:
+        if not _is_valid_thumb_url(raw_url):
+            return
+        cleaned = _clean_highres_image_url(raw_url)  # type: ignore[arg-type]
+        full = urljoin(post_url, cleaned)
+        if full.startswith(("http://", "https://")) and _is_valid_thumb_url(full) and full not in seen and full not in seen_viewers:
+            seen_viewers.add(full)
+            viewer_candidates.append(full)
 
     for post_body in scopes:
-        # 1. Lazy/direct image attributes on ipsImage (direct CDN images first)
+        # 1. Direct CDN <img> attributes first (so HTML viewer links never starve direct images)
         for img in post_body.find_all("img", class_=re.compile(r"ipsImage", re.I)):
             for attr in ("data-highres", "data-src", "data-original", "data-lazy-src", "data-image", "src"):
                 add_candidate(img.get(attr))
             parent = img.parent
             if parent and parent.name == "a" and parent.get("href"):
-                add_candidate(parent["href"])
+                add_viewer_candidate(parent["href"])
 
-        # 2. IPS attachment links & direct image/host links
-        for a in post_body.find_all("a", class_=re.compile(r"ipsAttachLink", re.I)):
-            add_candidate(a.get("href"))
-
-        for a in post_body.find_all("a", href=True):
-            href = a["href"].strip()
-            low_href = href.lower().split("?")[0]
-            if low_href.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp")):
-                add_candidate(href)
-            elif any(ih in low_href for ih in _IMAGE_HOST_KEYWORDS):
-                add_candidate(href)
-
-        # 3. Remaining <img> tags inside post body
         for img in post_body.find_all("img"):
             for attr in ("data-highres", "data-src", "data-original", "data-lazy-src", "data-image", "src"):
                 add_candidate(img.get(attr))
             parent = img.parent
             if parent and parent.name == "a" and parent.get("href"):
-                add_candidate(parent["href"])
+                add_viewer_candidate(parent["href"])
+
+        # 2. IPS attachment links & external image-host viewer links as fallback
+        for a in post_body.find_all("a", class_=re.compile(r"ipsAttachLink", re.I)):
+            add_viewer_candidate(a.get("href"))
+
+        for a in post_body.find_all("a", href=True):
+            href = a["href"].strip()
+            low_href = href.lower().split("?")[0]
+            if low_href.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp")):
+                add_viewer_candidate(href)
+            elif any(ih in low_href for ih in _IMAGE_HOST_KEYWORDS):
+                add_viewer_candidate(href)
+
+    # 3. Append viewer fallback links after all direct CDN image candidates
+    for vc in viewer_candidates:
+        if vc not in seen:
+            seen.add(vc)
+            candidates.append(vc)
 
     # 4. Meta tags fallback (og:image / twitter:image)
     for attrs in ({"property": "og:image"}, {"name": "og:image"}, {"name": "twitter:image"}):
@@ -818,7 +834,7 @@ def is_valid_image_bytes(data: bytes) -> bool:
     return False
 
 
-def is_valid_thumbnail_image(data: bytes, min_width: int = 180, min_height: int = 180) -> bool:
+def is_valid_thumbnail_image(data: bytes, min_width: int = 100, min_height: int = 100) -> bool:
     """Pillow se verify karein ki image tiny icon/avatar se badi hai."""
     if not data or len(data) < 512:
         return False
@@ -932,6 +948,9 @@ def _record_thumb_host_result(url: str, ok: bool) -> None:
             _failed_thumb_roots.pop(root, None)
             return
         _failed_thumb_hosts[host] = now
+        # Bare HTML viewer host (e.g. imagetwist.com) failures should not block img*.imagetwist.com CDNs
+        if host == root:
+            return
         prev = _failed_thumb_roots.get(root)
         if prev is None or (now - prev[1]) >= _THUMB_FAIL_TTL:
             _failed_thumb_roots[root] = (1, now)
@@ -940,7 +959,7 @@ def _record_thumb_host_result(url: str, ok: bool) -> None:
 
 
 def _fetch_thumb_url(url: str, referer: str | None = None):
-    """Fast zero-retry thumbnail fetch with fail-TTL host tracking."""
+    """Fast zero-retry thumbnail fetch with fail-TTL host tracking & 403 TLS recovery."""
     if _is_thumb_host_blocked(url):
         return None
     req_headers = {"Referer": referer} if referer else None
@@ -959,7 +978,17 @@ def _fetch_thumb_url(url: str, referer: str | None = None):
         logger.debug(f"Thumbnail fetch error for {url}: {e}")
         return None
 
-    if resp.status_code in (403, 429) or resp.status_code >= 500:
+    if resp.status_code in (403, 429):
+        cf_headers = dict(HEADERS)
+        if referer:
+            cf_headers["Referer"] = referer
+        cf_resp = _try_cf_get(url, cf_headers, timeout=_THUMB_READ_TIMEOUT, use_proxy=False)
+        if cf_resp is not None and cf_resp.status_code == 200 and cf_resp.content:
+            return cf_resp
+        _record_thumb_host_result(url, False)
+        return None
+
+    if resp.status_code >= 500:
         _record_thumb_host_result(url, False)
         return None
     return resp

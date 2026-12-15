@@ -207,6 +207,7 @@ def resolve_polling_chat_id() -> int | str | None:
 
 _poll_running = False
 _POLL_PREFETCH_CONCURRENCY = 4
+_DIRECT_PREFETCH_CONCURRENCY = 8
 
 
 def _adaptive_post_delay(total_posts: int) -> float:
@@ -324,11 +325,15 @@ async def prefetch_post_details_batch(
     forum_title: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
     concurrency: int = _POLL_PREFETCH_CONCURRENCY,
+    on_progress: Callable[[int, int], object] | None = None,
 ) -> tuple[list[dict], list[tuple[str, Exception]]]:
     """Bounded concurrency se post details batch fetch karein (order preserved)."""
     sem = asyncio.Semaphore(max(1, concurrency))
+    total = len(posts)
+    completed = 0
 
     async def _one(post: dict):
+        nonlocal completed
         async with sem:
             if cancel_check and cancel_check():
                 return None, None
@@ -343,6 +348,16 @@ async def prefetch_post_details_batch(
                 return det, None
             except Exception as e:
                 return None, (post["url"], e)
+            finally:
+                if not (cancel_check and cancel_check()):
+                    completed += 1
+                    if on_progress is not None:
+                        try:
+                            res = on_progress(completed, total)
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except Exception:
+                            pass
 
     tasks = [asyncio.create_task(_one(p)) for p in posts]
     details_list: list[dict] = []
@@ -489,6 +504,7 @@ async def poll_new_posts(context) -> None:
                 details_list, detail_errs = await prefetch_post_details_batch(
                     new_posts,
                     priority=poll_priority,
+                    concurrency=_DIRECT_PREFETCH_CONCURRENCY,
                 )
                 for err_url, err in detail_errs:
                     status = getattr(err, "status_code", 0)
