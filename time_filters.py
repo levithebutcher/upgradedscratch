@@ -258,7 +258,7 @@ def make_date_range_filter(start_date: date, end_date: date) -> FilterSpec:
 # NATURAL & SHORTHAND TEXT INPUT PARSER
 # ===============================================================
 
-def _parse_single_date(token: str, default_year: int) -> date | None:
+def _parse_single_date(token: str, default_year: int, ref_date: date | None = None) -> date | None:
     s = token.strip().replace(",", " ")
     s = " ".join(s.split())
 
@@ -283,9 +283,13 @@ def _parse_single_date(token: str, default_year: int) -> date | None:
     if m_dmy and m_dmy.group(2).lower() in _MONTH_MAP:
         d = int(m_dmy.group(1))
         m = _MONTH_MAP[m_dmy.group(2).lower()]
-        y = int(m_dmy.group(3)) if m_dmy.group(3) else default_year
+        explicit_year = m_dmy.group(3)
+        y = int(explicit_year) if explicit_year else default_year
         try:
-            return date(y, m, d)
+            parsed = date(y, m, d)
+            if not explicit_year and ref_date and parsed > ref_date + timedelta(days=2):
+                parsed = date(y - 1, m, d)
+            return parsed
         except ValueError:
             return None
 
@@ -293,9 +297,13 @@ def _parse_single_date(token: str, default_year: int) -> date | None:
     if m_mdy and m_mdy.group(1).lower() in _MONTH_MAP:
         m = _MONTH_MAP[m_mdy.group(1).lower()]
         d = int(m_mdy.group(2))
-        y = int(m_mdy.group(3)) if m_mdy.group(3) else default_year
+        explicit_year = m_mdy.group(3)
+        y = int(explicit_year) if explicit_year else default_year
         try:
-            return date(y, m, d)
+            parsed = date(y, m, d)
+            if not explicit_year and ref_date and parsed > ref_date + timedelta(days=2):
+                parsed = date(y - 1, m, d)
+            return parsed
         except ValueError:
             return None
 
@@ -311,7 +319,7 @@ def _parse_time_piece(piece: str, default_date: date, default_year: int) -> date
     target_date = default_date
     d_match = _DATE_TOKEN_RE.search(s)
     if d_match:
-        parsed_d = _parse_single_date(d_match.group(0), default_year)
+        parsed_d = _parse_single_date(d_match.group(0), default_year, ref_date=default_date)
         if parsed_d is None:
             return None
         target_date = parsed_d
@@ -446,7 +454,7 @@ def parse_filter_input(
         if unit.startswith(("h", "g")):
             return make_relative_filter(hours=val, ref_now=now)
         if unit.startswith("d"):
-            if val > 60:
+            if val > 365:
                 return None
             start_d = now.date() - timedelta(days=val - 1)
             return make_date_range_filter(start_d, now.date())
@@ -477,14 +485,14 @@ def parse_filter_input(
                 return make_time_range_filter(dt_start, dt_end)
 
         # Otherwise try date range
-        d_left = _parse_single_date(left, now.year)
-        d_right = _parse_single_date(right, now.year)
+        d_left = _parse_single_date(left, now.year, ref_date=now.date())
+        d_right = _parse_single_date(right, now.year, ref_date=now.date())
         if d_left and d_right:
             return make_date_range_filter(d_left, d_right)
 
     # 6. Single date (e.g. "5 dec 2026" or "2026-12-05")
     if expected_kind in (None, "date_range"):
-        d_single = _parse_single_date(cleaned, now.year)
+        d_single = _parse_single_date(cleaned, now.year, ref_date=now.date())
         if d_single:
             return make_date_range_filter(d_single, d_single)
 

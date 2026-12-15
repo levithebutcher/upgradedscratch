@@ -1053,6 +1053,28 @@ def get_post_links_from_forum(forum_url: str, limit: int = 5) -> list:
     return [{"title": it["title"], "url": it["url"]} for it in non_pinned[:limit]]
 
 
+def _extract_total_pages(soup: BeautifulSoup | None) -> int | None:
+    """Forum pagination se total pages count nikaalein (agar ipsPagination mile)."""
+    if soup is None:
+        return None
+    pages: list[int] = []
+    for ul in soup.select("ul.ipsPagination"):
+        dp = ul.get("data-pages")
+        if dp and str(dp).isdigit():
+            pages.append(int(dp))
+        for a in ul.select("a[data-page]"):
+            val = a.get("data-page")
+            if val and str(val).isdigit():
+                pages.append(int(val))
+    return max(pages) if pages else None
+
+
+def _page_oldest_dt(items: list[dict]):
+    """Page ke non-pinned items mein se sabse purana timestamp return karein."""
+    dts = [it["dt_ist"] for it in items if not it["is_pinned"] and it["dt_ist"] is not None]
+    return min(dts) if dts else None
+
+
 def get_filtered_forum_posts(
     forum_url: str,
     filter_spec: FilterSpec,
@@ -1061,32 +1083,105 @@ def get_filtered_forum_posts(
 ) -> dict:
     """
     Forum pages ko start_date descending order mein scan karke FilterSpec ke hisaab se posts nikaalein.
+    Purani date ranges ke liye Binary Search se seedha target page par jump karta hai.
     Returns: {"posts": [...], "pages_scanned": int, "truncated": bool, "cancelled": bool}
     """
     matched: list[dict] = []
     seen: set[str] = set()
-    pages_scanned = 0
+    page_cache: dict[int, list[dict]] = {}
+    pages_fetched = 0
     truncated = False
     cancelled = False
     consecutive_older = 0
     max_pages = min(filter_spec.max_pages, MAX_RANGE_PAGES)
 
-    for page in range(1, max_pages + 1):
+    def _get_page(p: int) -> tuple[list[dict], BeautifulSoup | None]:
+        nonlocal pages_fetched
+        if p in page_cache:
+            return page_cache[p], None
+        page_url = _build_forum_page_url(forum_url, page=p)
+        soup, resolved_url = _fetch_soup(page_url)
+        items = _extract_forum_items_from_soup(soup, resolved_url)
+        page_cache[p] = items
+        pages_fetched += 1
+        return items, soup
+
+    def _report(page_num: int, total_p: int) -> None:
+        if on_progress:
+            try:
+                on_progress(page_num, len(matched), total_p)
+            except Exception:
+                pass
+
+    if cancel_check and cancel_check():
+        return {"posts": [], "pages_scanned": 0, "truncated": False, "cancelled": True}
+
+    _report(1, max_pages)
+    p1_items, p1_soup = _get_page(1)
+    if not p1_items:
+        return {"posts": [], "pages_scanned": pages_fetched, "truncated": False, "cancelled": False}
+
+    total_pages = _extract_total_pages(p1_soup)
+    start_page = 1
+
+    # Binary search jump jab page 1 ke sabhi non-pinned posts target end_dt se naye hon
+    p1_oldest = _page_oldest_dt(p1_items)
+    if (
+        filter_spec.kind != "latest_n"
+        and filter_spec.end_dt is not None
+        and total_pages is not None
+        and total_pages > 1
+        and p1_oldest is not None
+        and p1_oldest > filter_spec.end_dt
+    ):
+        # Page 1 par koi pinned post range match kare toh miss na ho
+        for item in p1_items:
+            if item["is_pinned"] and item["url"] not in seen and filter_spec.matches(item["dt_ist"]):
+                seen.add(item["url"])
+                matched.append(item)
+
+        lo, hi = 2, total_pages
+        best_page = total_pages
+        while lo <= hi:
+            if cancel_check and cancel_check():
+                cancelled = True
+                break
+            mid = (lo + hi) // 2
+            _report(mid, total_pages)
+            mid_items, _ = _get_page(mid)
+            mid_oldest = _page_oldest_dt(mid_items)
+            if mid_oldest is None:
+                hi = mid - 1
+                continue
+            if mid_oldest > filter_spec.end_dt:
+                lo = mid + 1
+            else:
+                best_page = mid
+                hi = mid - 1
+
+        if cancelled:
+            return {"posts": matched, "pages_scanned": pages_fetched, "truncated": False, "cancelled": True}
+
+        # Agar forum ka sabse purana page bhi end_dt se naya hai toh koi matching post nahi
+        last_oldest = _page_oldest_dt(page_cache.get(best_page, []))
+        if best_page == total_pages and last_oldest is not None and last_oldest > filter_spec.end_dt:
+            return {"posts": matched, "pages_scanned": pages_fetched, "truncated": False, "cancelled": False}
+
+        start_page = best_page
+
+    end_scan_page = start_page + max_pages - 1
+    if total_pages is not None:
+        end_scan_page = min(total_pages, end_scan_page)
+
+    for page in range(start_page, end_scan_page + 1):
         if cancel_check and cancel_check():
             cancelled = True
             break
 
-        if on_progress:
-            try:
-                on_progress(page, len(matched), max_pages)
-            except Exception:
-                pass
+        if page != start_page or start_page > 1:
+            _report(page, end_scan_page)
 
-        page_url = _build_forum_page_url(forum_url, page=page)
-        soup, resolved_url = _fetch_soup(page_url)
-        pages_scanned = page
-
-        items = _extract_forum_items_from_soup(soup, resolved_url)
+        items, _ = _get_page(page)
         if not items:
             break
 
@@ -1133,7 +1228,7 @@ def get_filtered_forum_posts(
 
     return {
         "posts": matched,
-        "pages_scanned": pages_scanned,
+        "pages_scanned": pages_fetched,
         "truncated": truncated,
         "cancelled": cancelled,
     }
