@@ -1243,7 +1243,7 @@ def get_filtered_forum_posts(
     # Binary search jump jab page 1 ke sabhi non-pinned posts target end_dt se naye hon
     p1_oldest = _page_oldest_dt(p1_items)
     if (
-        filter_spec.kind != "latest_n"
+        filter_spec.kind not in ("latest_n", "search")
         and filter_spec.end_dt is not None
         and total_pages is not None
         and total_pages > 1
@@ -1252,7 +1252,7 @@ def get_filtered_forum_posts(
     ):
         # Page 1 par koi pinned post range match kare toh miss na ho
         for item in p1_items:
-            if item["is_pinned"] and item["url"] not in seen and filter_spec.matches(item["dt_ist"]):
+            if item["is_pinned"] and item["url"] not in seen and filter_spec.matches(item["dt_ist"], title=item.get("title")):
                 seen.add(item["url"])
                 matched.append(item)
 
@@ -1315,7 +1315,7 @@ def get_filtered_forum_posts(
             new_on_page += 1
 
             if item["is_pinned"] and filter_spec.kind != "latest_n":
-                if filter_spec.matches(item["dt_ist"]):
+                if filter_spec.matches(item["dt_ist"], title=item.get("title")):
                     matched.append(item)
                     if len(matched) >= filter_spec.limit:
                         truncated = True
@@ -1332,7 +1332,7 @@ def get_filtered_forum_posts(
             else:
                 consecutive_older = 0
 
-            if filter_spec.matches(item["dt_ist"]):
+            if filter_spec.matches(item["dt_ist"], title=item.get("title")):
                 matched.append(item)
                 if len(matched) >= filter_spec.limit:
                     truncated = filter_spec.kind != "latest_n"

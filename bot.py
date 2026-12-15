@@ -31,12 +31,9 @@ from telegram.ext import (
 from config import (
     BOT_TOKEN,
     DATA_DIR,
-    DEFAULT_PRIORITY,
     POLL_INTERVAL_SECONDS,
-    POLL_TARGET_CHAT_ID,
     SITE_DOMAINS,
     LOG_LEVEL,
-    is_admin,
 )
 from scraper import (
     get_post_details,
@@ -46,19 +43,22 @@ from scraper import (
 )
 from storage import (
     get_user_settings,
-    set_user_mode,
-    set_user_priority,
     has_sent_posts_file,
     get_polling_state,
-    set_polling_state,
 )
 from polling import (
     poll_new_posts,
     mark_existing_posts_as_sent,
     send_formatted_post,
-    resolve_polling_chat_id,
 )
-from keyboards import build_start_menu_keyboard
+from settings_handlers import (
+    cmd_settings,
+    cmd_status,
+    cmd_mode,
+    cmd_priority,
+    cmd_polling,
+    handle_settings_callback,
+)
 from forum_handlers import (
     cmd_forums,
     handle_forum_callback,
@@ -132,145 +132,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_chat_busy(chat_id):
         await cleanup_ephemeral_msg(context, chat_id)
 
-    settings = get_user_settings(user.id)
-    mode = settings["mode"]
-    priority = " > ".join(settings["priority"][:4])
-
     text = (
-        "<blockquote>🤖 <b>DropMMS Bot</b>\n"
-        "<i>Send a /topic/ or /forum/ URL, or browse below.</i>\n\n"
-        f"⚙️ Mode: <code>{mode}</code> • Priority: <code>{priority}</code></blockquote>"
+        "<blockquote>🔪 <b>ButcherScraper</b>\n"
+        "<i>Send a /topic/ or /forum/ link, or use /forums to browse.</i></blockquote>"
     )
-    sent = await message.reply_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=build_start_menu_keyboard(),
-    )
-    if not is_chat_busy(chat_id):
-        track_ephemeral_msg(context, chat_id, getattr(sent, "message_id", None))
-
-
-# ===============================================================
-# /mode COMMAND
-# ===============================================================
-async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.effective_message
-    user = update.effective_user
-    if not message or not user:
-        return
-
-    args = context.args or []
-    if not args:
-        settings = get_user_settings(user.id)
-        await message.reply_text(
-            f"<blockquote>⚙️ <b>Mode:</b> <code>{settings['mode']}</code>\n"
-            "Use: <code>/mode poster</code> or <code>/mode direct</code></blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    mode = args[0].lower().strip()
-    if mode not in ("poster", "direct"):
-        await message.reply_text(
-            "<blockquote>❌ Invalid mode. Use <code>poster</code> or <code>direct</code>.</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    set_user_mode(user.id, mode)
-    if mode == "direct":
-        await message.reply_text(
-            "<blockquote>✅ Mode set to <b>direct</b>.\n"
-            "<i>Note: Direct video is not yet enabled; poster fallback applies.</i></blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-    else:
-        await message.reply_text(
-            "<blockquote>✅ Mode set to <b>poster</b>.</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-
-
-# ===============================================================
-# /priority COMMAND
-# ===============================================================
-async def cmd_priority(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.effective_message
-    user = update.effective_user
-    if not message or not user:
-        return
-
-    args = context.args or []
-    valid_providers = set(DEFAULT_PRIORITY)
-
-    if not args:
-        settings = get_user_settings(user.id)
-        priority = " > ".join(settings["priority"])
-        await message.reply_text(
-            f"<blockquote>⚙️ <b>Priority:</b>\n<code>{priority}</code>\n\n"
-            "Use: <code>/priority streamtape doodstream vidara</code></blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    new_priority = []
-    for raw_p in args:
-        p = raw_p.lower().strip()
-        if p not in valid_providers:
-            await message.reply_text(
-                f"<blockquote>❌ Invalid provider: <code>{html.escape(p)}</code>\n"
-                f"Valid: <code>{', '.join(DEFAULT_PRIORITY)}</code></blockquote>",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-        if p not in new_priority:
-            new_priority.append(p)
-
-    for p in DEFAULT_PRIORITY:
-        if p not in new_priority:
-            new_priority.append(p)
-
-    set_user_priority(user.id, new_priority)
-    await message.reply_text(
-        f"<blockquote>✅ <b>Priority updated:</b>\n<code>{' > '.join(new_priority)}</code></blockquote>",
-        parse_mode=ParseMode.HTML,
-    )
-
-
-# ===============================================================
-# /status COMMAND
-# ===============================================================
-async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.effective_message
-    user = update.effective_user
-    if not message or not user:
-        return
-
-    settings = get_user_settings(user.id)
-    mode = settings["mode"]
-    priority = " > ".join(settings["priority"])
-
-    job_queue = context.application.job_queue
-    if job_queue is None:
-        polling_status = "UNAVAILABLE"
-    else:
-        polling_jobs = job_queue.get_jobs_by_name("polling")
-        polling_status = "ON" if polling_jobs else "OFF"
-
-    lines = [
-        "⚙️ <b>Settings</b>",
-        f"• Mode: <code>{mode}</code>",
-        f"• Priority: <code>{priority}</code>",
-        f"• Polling: <code>{polling_status}</code>",
-    ]
-    if is_admin(user.id):
-        target = resolve_polling_chat_id()
-        lines.append(f"• Target: <code>{target or 'Not set'}</code>")
-
-    await message.reply_text(
-        "<blockquote>" + "\n".join(lines) + "</blockquote>",
-        parse_mode=ParseMode.HTML,
-    )
+    await message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 # ===============================================================
@@ -299,98 +165,6 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ===============================================================
-# /polling COMMAND (Admin-only)
-# ===============================================================
-async def cmd_polling(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    message = update.effective_message
-    user = update.effective_user
-    if not message or not user:
-        return
-
-    if not is_admin(user.id):
-        await message.reply_text(
-            "<blockquote>⛔ Admin-only command.</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    job_queue = context.application.job_queue
-    if job_queue is None:
-        await message.reply_text(
-            "<blockquote>❌ JobQueue unavailable. Install <code>python-telegram-bot[job-queue]</code>.</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    args = context.args or []
-    if not args:
-        jobs = job_queue.get_jobs_by_name("polling")
-        status = "ON" if jobs else "OFF"
-        target = resolve_polling_chat_id()
-        await message.reply_text(
-            f"<blockquote>📡 <b>Polling:</b> <b>{status}</b>\n"
-            f"Target: <code>{target or 'Not set'}</code>\n"
-            "Use: <code>/polling on</code>, <code>/polling on here</code>, or <code>/polling off</code></blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    action = args[0].lower().strip()
-
-    if action == "on":
-        use_here = len(args) > 1 and args[1].lower().strip() == "here"
-        if use_here:
-            target_chat_id = str(message.chat_id)
-        else:
-            saved_target = get_polling_state().get("chat_id")
-            target_chat_id = saved_target or POLL_TARGET_CHAT_ID or str(message.chat_id)
-
-        set_polling_state(True, chat_id=target_chat_id)
-
-        existing = job_queue.get_jobs_by_name("polling")
-        if existing:
-            await message.reply_text(
-                f"<blockquote>✅ Polling already <b>ON</b> → <code>{html.escape(str(target_chat_id))}</code></blockquote>",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-
-        job_queue.run_repeating(
-            poll_new_posts,
-            interval=POLL_INTERVAL_SECONDS,
-            first=10,
-            name="polling",
-        )
-        await message.reply_text(
-            f"<blockquote>✅ Polling <b>ON</b> • Every {POLL_INTERVAL_SECONDS // 60}m → "
-            f"<code>{html.escape(str(target_chat_id))}</code></blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-
-    elif action == "off":
-        set_polling_state(False)
-        jobs = job_queue.get_jobs_by_name("polling")
-        if not jobs:
-            await message.reply_text(
-                "<blockquote>ℹ️ Polling is already <b>OFF</b>.</blockquote>",
-                parse_mode=ParseMode.HTML,
-            )
-            return
-        for job in jobs:
-            job.schedule_removal()
-        await message.reply_text(
-            "<blockquote>✅ Polling <b>OFF</b>.</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-
-    else:
-        await message.reply_text(
-            "<blockquote>❌ Use: <code>/polling on</code>, <code>/polling on here</code>, or <code>/polling off</code></blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-
-
-# ===============================================================
 # MESSAGE HANDLER (URL or hybrid chat filter input)
 # ===============================================================
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -409,7 +183,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text(
             "<blockquote>❌ Send a valid URL or use <code>/forums</code>.</blockquote>",
             parse_mode=ParseMode.HTML,
-            reply_markup=build_start_menu_keyboard(),
         )
         return
 
@@ -530,13 +303,11 @@ async def post_init(app: Application) -> None:
     """Register commands, run first-run setup, and resume saved polling state."""
     try:
         await app.bot.set_my_commands([
-            BotCommand("start", "Welcome & quick menu"),
+            BotCommand("start", "Welcome guide"),
             BotCommand("forums", "Browse video forums & filters"),
-            BotCommand("mode", "Set output mode (poster/direct)"),
-            BotCommand("priority", "Set provider priority"),
+            BotCommand("settings", "Mode, priority & polling settings"),
             BotCommand("status", "View settings & polling status"),
             BotCommand("stop", "Stop active scraping"),
-            BotCommand("polling", "Toggle auto polling (Admin)"),
         ])
     except Exception as e:
         logger.warning(f"Could not register bot commands: {e}")
@@ -584,13 +355,15 @@ def main():
     # Commands
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler(["forums", "scrape"], cmd_forums))
-    app.add_handler(CommandHandler("mode", cmd_mode))
-    app.add_handler(CommandHandler("priority", cmd_priority))
+    app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler(["stop", "cancel"], cmd_stop))
+    app.add_handler(CommandHandler("mode", cmd_mode))
+    app.add_handler(CommandHandler("priority", cmd_priority))
     app.add_handler(CommandHandler("polling", cmd_polling))
 
-    # Inline button callbacks
+    # Inline button callbacks (settings first, then forum/filter)
+    app.add_handler(CallbackQueryHandler(handle_settings_callback, pattern=r"^stg:"))
     app.add_handler(CallbackQueryHandler(handle_forum_callback))
 
     # Message handler (ignore edited messages)

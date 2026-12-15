@@ -24,9 +24,9 @@ from keyboards import (
     build_filter_menu_keyboard,
     build_forum_picker_keyboard,
     build_latest_n_keyboard,
-    build_relative_time_keyboard,
+    build_search_keyboard,
     build_stop_keyboard,
-    build_time_range_keyboard,
+    build_today_keyboard,
 )
 from polling import prefetch_post_thumbnail, send_formatted_post, _call_with_retry_after
 from scraper import get_filtered_forum_posts, get_post_details, get_usable_forums
@@ -295,7 +295,7 @@ def _filter_menu_text(forum: dict) -> str:
     return (
         f"<blockquote>📂 <b>{title}</b>{stats_line}\n"
         "🕒 <i>IST (UTC+05:30)</i></blockquote>\n\n"
-        "<blockquote><i>Tap an option or type directly:</i>\n"
+        "<blockquote><i>Tap a filter or type in chat:</i>\n"
         "<code>5</code> • <code>today</code> • <code>2h</code> • "
         "<code>10am-6pm</code> • <code>1 dec - 5 dec</code></blockquote>"
     )
@@ -308,37 +308,45 @@ def _completion_with_filter_menu(status_quote: str, forum: dict) -> str:
 
 def _subprompt_text(forum: dict, kind: str) -> str:
     title = html.escape(forum.get("title") or "Selected Forum")
+    if kind == "search":
+        return (
+            f"<blockquote>📂 <b>{title}</b> • Search\n"
+            "🔍 Type keyword(s) in chat to search posts:\n"
+            "<i>Example:</i> <code>viral</code> • <code>part 2</code> • <code>1080p</code></blockquote>"
+        )
     if kind == "latest_n":
         return (
-            f"<blockquote>📂 <b>{title}</b>\n"
-            f"🔢 Select count or type <code>1–{MAX_SCRAPE_RESULTS}</code></blockquote>"
+            f"<blockquote>📂 <b>{title}</b> • Latest N\n"
+            f"🔢 Tap preset or type <code>1–{MAX_SCRAPE_RESULTS}</code> in chat:\n"
+            "<i>Example:</i> <code>3</code> • <code>10</code> • <code>18</code></blockquote>"
         )
-    if kind == "relative":
-        return (
-            f"<blockquote>📂 <b>{title}</b>\n"
-            "⏱️ Select duration or type (e.g. <code>30m</code>, <code>2h</code>)</blockquote>"
-        )
-    if kind == "time_range":
+    if kind == "today":
         today_str = now_ist().strftime("%d %b %Y")
         return (
             f"<blockquote>📂 <b>{title}</b> • <i>{today_str} IST</i>\n"
-            "🕒 Select preset or type (e.g. <code>10am - 6pm</code>, <code>14 dec 10pm - 15 dec 2am</code>)</blockquote>"
+            "📅 Tap preset, or type <code>today</code> / hours / time range:\n"
+            "<i>Example:</i> <code>today</code> • <code>30m</code> • <code>6h</code> • <code>10am - 6pm</code></blockquote>"
         )
     return (
-        f"<blockquote>📂 <b>{title}</b> • <i>IST</i>\n"
-        "🗓️ Select preset or type (e.g. <code>1 dec 2026 - 5 dec 2026</code>)</blockquote>"
+        f"<blockquote>📂 <b>{title}</b> • Date Range (<i>IST</i>)\n"
+        "🗓️ Tap preset or type dates / <code>today</code> in chat:\n"
+        "<i>Example:</i> <code>today</code> • <code>yesterday</code> • <code>1 dec 2026 - 5 dec 2026</code></blockquote>"
     )
 
 
 def _invalid_input_hint(expected_kind: str | None) -> str:
+    if expected_kind == "search":
+        return "<blockquote>❌ Enter keyword(s) to search. Example: <code>viral</code></blockquote>"
     if expected_kind == "latest_n":
-        return f"<blockquote>❌ Enter a number between <code>1</code> and <code>{MAX_SCRAPE_RESULTS}</code>.</blockquote>"
+        return f"<blockquote>❌ Enter a number between <code>1</code> and <code>{MAX_SCRAPE_RESULTS}</code>. Example: <code>10</code></blockquote>"
+    if expected_kind == "today":
+        return "<blockquote>❌ Invalid time input. Try: <code>today</code>, <code>30m</code>, <code>6h</code>, <code>10am - 6pm</code></blockquote>"
     if expected_kind == "relative":
         return "<blockquote>❌ Invalid duration. Try: <code>30m</code>, <code>2h</code>, <code>last 4 hours</code></blockquote>"
     if expected_kind == "time_range":
         return "<blockquote>❌ Invalid time range. Try: <code>10am - 6pm</code>, <code>10:00 - 18:00</code></blockquote>"
     if expected_kind == "date_range":
-        return "<blockquote>❌ Invalid date range. Try: <code>1 dec 2026 - 5 dec 2026</code>, <code>2026-12-01 to 2026-12-05</code></blockquote>"
+        return "<blockquote>❌ Invalid date. Try: <code>today</code>, <code>yesterday</code>, <code>1 dec 2026 - 5 dec 2026</code></blockquote>"
     return (
         "<blockquote>❌ Invalid input. Try:\n"
         "<code>5</code> • <code>today</code> • <code>2h</code> • "
@@ -708,6 +716,8 @@ def _preset_to_filter_spec(preset: str) -> FilterSpec | None:
             return None
     if preset == "rel_30m":
         return make_relative_filter(minutes=30, ref_now=now)
+    if preset == "rel_1h":
+        return make_relative_filter(hours=1, ref_now=now)
     if preset == "rel_2h":
         return make_relative_filter(hours=2, ref_now=now)
     if preset == "rel_6h":
@@ -881,6 +891,14 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 context=context,
             )
             return
+        if action == "search":
+            _set_awaiting_filter(context, fid, expected_kind="search", menu_msg_id=msg_id)
+            await _edit_message_safe(
+                query,
+                _subprompt_text(forum, "search"),
+                reply_markup=build_search_keyboard(fid),
+            )
+            return
         if action == "latestn":
             _set_awaiting_filter(context, fid, expected_kind="latest_n", menu_msg_id=msg_id)
             await _edit_message_safe(
@@ -889,20 +907,12 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 reply_markup=build_latest_n_keyboard(fid),
             )
             return
-        if action == "rel":
-            _set_awaiting_filter(context, fid, expected_kind="relative", menu_msg_id=msg_id)
+        if action in ("today_menu", "rel", "trange"):
+            _set_awaiting_filter(context, fid, expected_kind="today", menu_msg_id=msg_id)
             await _edit_message_safe(
                 query,
-                _subprompt_text(forum, "relative"),
-                reply_markup=build_relative_time_keyboard(fid),
-            )
-            return
-        if action == "trange":
-            _set_awaiting_filter(context, fid, expected_kind="time_range", menu_msg_id=msg_id)
-            await _edit_message_safe(
-                query,
-                _subprompt_text(forum, "time_range"),
-                reply_markup=build_time_range_keyboard(fid),
+                _subprompt_text(forum, "today"),
+                reply_markup=build_today_keyboard(fid),
             )
             return
         if action == "drange":

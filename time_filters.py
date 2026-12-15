@@ -56,15 +56,21 @@ _TIME_TOKEN_RE = re.compile(
 class FilterSpec:
     """Forum post filtering configuration (IST timezone)."""
 
-    kind: str  # "latest_n" | "today" | "relative" | "time_range" | "date_range"
+    kind: str  # "latest_n" | "today" | "relative" | "time_range" | "date_range" | "search"
     label: str
     limit: int = MAX_SCRAPE_RESULTS
     start_dt: datetime | None = None
     end_dt: datetime | None = None
     max_pages: int = MAX_RANGE_PAGES
+    query: str = ""
 
-    def matches(self, dt_ist: datetime | None) -> bool:
-        if self.kind == "latest_n":
+    def matches(self, dt_ist: datetime | None, title: str | None = None) -> bool:
+        if self.query:
+            title_low = (title or "").lower()
+            tokens = [tok for tok in self.query.lower().split() if tok]
+            if not tokens or not all(tok in title_low for tok in tokens):
+                return False
+        if self.kind in ("latest_n", "search"):
             return True
         if dt_ist is None:
             return False
@@ -76,7 +82,7 @@ class FilterSpec:
 
     def should_stop_scanning(self, dt_ist: datetime | None) -> bool:
         """Start-date descending order mein agar post start_dt se purana ho toh scan rokein."""
-        if self.kind == "latest_n" or self.start_dt is None or dt_ist is None:
+        if self.kind in ("latest_n", "search") or self.start_dt is None or dt_ist is None:
             return False
         return dt_ist < self.start_dt
 
@@ -232,6 +238,20 @@ def make_time_range_filter(start_dt: datetime, end_dt: datetime) -> FilterSpec:
         start_dt=start_dt,
         end_dt=end_dt,
         max_pages=MAX_RANGE_PAGES,
+    )
+
+
+def make_search_filter(query: str) -> FilterSpec | None:
+    cleaned = " ".join((query or "").split())
+    if not cleaned:
+        return None
+    short_q = cleaned[:36] + ("…" if len(cleaned) > 36 else "")
+    return FilterSpec(
+        kind="search",
+        label=f"Search: {short_q}",
+        limit=MAX_SCRAPE_RESULTS,
+        max_pages=MAX_RANGE_PAGES,
+        query=cleaned,
     )
 
 
@@ -415,7 +435,15 @@ def parse_filter_input(
     if not cleaned:
         return None
 
+    if expected_kind == "search":
+        return make_search_filter(cleaned)
+
     low = cleaned.lower()
+
+    if expected_kind is None:
+        m_search = re.fullmatch(r"(?:search|find)\s+(.+)", cleaned, re.I)
+        if m_search:
+            return make_search_filter(m_search.group(1))
 
     # 1. Pure integer count -> latest_n (unless specifically expecting something else, still intuitive)
     if re.fullmatch(r"\d{1,3}", low):
@@ -472,7 +500,7 @@ def parse_filter_input(
                 re.I,
             )
         )
-        if has_time_hint or expected_kind == "time_range":
+        if has_time_hint or expected_kind in ("time_range", "today"):
             dt_start = _parse_time_piece(left, now.date(), now.year)
             dt_end = _parse_time_piece(right, (dt_start.date() if dt_start else now.date()), now.year)
             if dt_start and dt_end:

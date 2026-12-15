@@ -1,6 +1,6 @@
 # keyboards.py
 # ---------------------------------------------------------------
-# Telegram InlineKeyboardMarkup factories (/forums, filter menu, presets, stop/cancel).
+# Telegram InlineKeyboardMarkup factories (/forums, filter menu, presets, settings, stop/cancel).
 # Sabhi callback_data strings <= 64 bytes limit ke andar rakhi gayi hain.
 # ---------------------------------------------------------------
 
@@ -12,12 +12,6 @@ def _short_label(text: str, max_len: int = 24) -> str:
     if len(cleaned) <= max_len:
         return cleaned
     return cleaned[: max_len - 1].rstrip() + "…"
-
-
-def build_start_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📂 Browse Forums", callback_data="fp:0")],
-    ])
 
 
 def build_forum_picker_keyboard(
@@ -55,15 +49,11 @@ def build_forum_picker_keyboard(
 def build_filter_menu_keyboard(forum_id: str, include_back: bool = True) -> InlineKeyboardMarkup:
     rows = [
         [
-            InlineKeyboardButton("⚡ Latest 5", callback_data=f"fm:{forum_id}:latest5"),
+            InlineKeyboardButton("🔍 Search", callback_data=f"fm:{forum_id}:search"),
             InlineKeyboardButton("🔢 Latest N", callback_data=f"fm:{forum_id}:latestn"),
         ],
         [
-            InlineKeyboardButton("📅 Today", callback_data=f"fm:{forum_id}:today"),
-            InlineKeyboardButton("⏱️ Last Hours", callback_data=f"fm:{forum_id}:rel"),
-        ],
-        [
-            InlineKeyboardButton("🕒 Time Range", callback_data=f"fm:{forum_id}:trange"),
+            InlineKeyboardButton("📅 Today", callback_data=f"fm:{forum_id}:today_menu"),
             InlineKeyboardButton("🗓️ Date Range", callback_data=f"fm:{forum_id}:drange"),
         ],
     ]
@@ -75,17 +65,20 @@ def build_filter_menu_keyboard(forum_id: str, include_back: bool = True) -> Inli
     return InlineKeyboardMarkup(rows)
 
 
+def build_search_keyboard(forum_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🔙 Back", callback_data=f"fs:{forum_id}"),
+            InlineKeyboardButton("❌ Cancel", callback_data="fcancel"),
+        ],
+    ])
+
+
 def build_latest_n_keyboard(forum_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("3", callback_data=f"fq:{forum_id}:n_3"),
-            InlineKeyboardButton("5", callback_data=f"fq:{forum_id}:n_5"),
-            InlineKeyboardButton("10", callback_data=f"fq:{forum_id}:n_10"),
-        ],
-        [
-            InlineKeyboardButton("15", callback_data=f"fq:{forum_id}:n_15"),
-            InlineKeyboardButton("20", callback_data=f"fq:{forum_id}:n_20"),
-            InlineKeyboardButton("25", callback_data=f"fq:{forum_id}:n_25"),
+            InlineKeyboardButton("⚡ Latest 5", callback_data=f"fq:{forum_id}:n_5"),
+            InlineKeyboardButton("🔢 Latest 24", callback_data=f"fq:{forum_id}:n_24"),
         ],
         [
             InlineKeyboardButton("🔙 Back", callback_data=f"fs:{forum_id}"),
@@ -94,33 +87,11 @@ def build_latest_n_keyboard(forum_id: str) -> InlineKeyboardMarkup:
     ])
 
 
-def build_relative_time_keyboard(forum_id: str) -> InlineKeyboardMarkup:
+def build_today_keyboard(forum_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("30 Mins", callback_data=f"fq:{forum_id}:rel_30m"),
-            InlineKeyboardButton("2 Hours", callback_data=f"fq:{forum_id}:rel_2h"),
-            InlineKeyboardButton("6 Hours", callback_data=f"fq:{forum_id}:rel_6h"),
-        ],
-        [
-            InlineKeyboardButton("12 Hours", callback_data=f"fq:{forum_id}:rel_12h"),
-            InlineKeyboardButton("24 Hours", callback_data=f"fq:{forum_id}:rel_24h"),
-        ],
-        [
-            InlineKeyboardButton("🔙 Back", callback_data=f"fs:{forum_id}"),
-            InlineKeyboardButton("❌ Cancel", callback_data="fcancel"),
-        ],
-    ])
-
-
-def build_time_range_keyboard(forum_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("🌅 6AM–12PM", callback_data=f"fq:{forum_id}:tr_6_12"),
-            InlineKeyboardButton("☀️ 12PM–6PM", callback_data=f"fq:{forum_id}:tr_12_18"),
-        ],
-        [
-            InlineKeyboardButton("🌆 6PM–12AM", callback_data=f"fq:{forum_id}:tr_18_24"),
-            InlineKeyboardButton("🕙 10AM–6PM", callback_data=f"fq:{forum_id}:tr_10_18"),
+            InlineKeyboardButton("⏱️ Last Hour", callback_data=f"fq:{forum_id}:rel_1h"),
+            InlineKeyboardButton("⏱️ Last 24h", callback_data=f"fq:{forum_id}:rel_24h"),
         ],
         [
             InlineKeyboardButton("🔙 Back", callback_data=f"fs:{forum_id}"),
@@ -132,7 +103,6 @@ def build_time_range_keyboard(forum_id: str) -> InlineKeyboardMarkup:
 def build_date_range_keyboard(forum_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("Yesterday", callback_data=f"fq:{forum_id}:dr_yday"),
             InlineKeyboardButton("Last 3 Days", callback_data=f"fq:{forum_id}:dr_3d"),
             InlineKeyboardButton("Last 7 Days", callback_data=f"fq:{forum_id}:dr_7d"),
         ],
@@ -146,4 +116,79 @@ def build_date_range_keyboard(forum_id: str) -> InlineKeyboardMarkup:
 def build_stop_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🛑 Stop", callback_data="fstop")],
+    ])
+
+
+def build_settings_keyboard(
+    mode: str,
+    top_provider: str,
+    *,
+    is_admin_user: bool = False,
+    polling_on: bool = False,
+    jobqueue_ok: bool = True,
+) -> InlineKeyboardMarkup:
+    mode_label = "🎬 Mode: Poster ⇄" if mode == "poster" else "📥 Mode: Direct ⇄"
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(mode_label, callback_data="stg:mode")],
+        [InlineKeyboardButton(f"🎯 Priority: #{1} {top_provider}", callback_data="stg:prio:0")],
+    ]
+    if is_admin_user and jobqueue_ok:
+        poll_label = "📡 Polling: ON" if polling_on else "📡 Polling: OFF"
+        rows.append([
+            InlineKeyboardButton(poll_label, callback_data="stg:poll_toggle"),
+            InlineKeyboardButton("📍 Target: Here", callback_data="stg:poll_here"),
+        ])
+    rows.append([InlineKeyboardButton("❌ Close", callback_data="stg:close")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_priority_keyboard(
+    providers: list[str],
+    top_provider: str,
+    page: int = 0,
+    page_size: int = 10,
+) -> tuple[InlineKeyboardMarkup, int, int]:
+    total_pages = max(1, (len(providers) + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    start = page * page_size
+    slice_items = providers[start : start + page_size]
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for i in range(0, len(slice_items), 2):
+        row = []
+        for p in slice_items[i : i + 2]:
+            label = f"✅ {p}" if p == top_provider else p
+            row.append(InlineKeyboardButton(label, callback_data=f"stg:p:{p}"))
+        rows.append(row)
+
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"stg:prio:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data="noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"stg:prio:{page + 1}"))
+        rows.append(nav_row)
+
+    rows.append([
+        InlineKeyboardButton("↺ Reset", callback_data="stg:prio_reset"),
+        InlineKeyboardButton("🔙 Back", callback_data="stg:main"),
+        InlineKeyboardButton("❌ Close", callback_data="stg:close"),
+    ])
+    return InlineKeyboardMarkup(rows), page, total_pages
+
+
+def build_polling_keyboard(polling_on: bool) -> InlineKeyboardMarkup:
+    on_label = "✅ Polling ON" if polling_on else "🟢 Turn ON"
+    off_label = "✅ Polling OFF" if not polling_on else "🔴 Turn OFF"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(on_label, callback_data="stg:poll_on"),
+            InlineKeyboardButton(off_label, callback_data="stg:poll_off"),
+        ],
+        [InlineKeyboardButton("📍 Target: This Chat", callback_data="stg:poll_here")],
+        [
+            InlineKeyboardButton("🔙 Settings", callback_data="stg:main"),
+            InlineKeyboardButton("❌ Close", callback_data="stg:close"),
+        ],
     ])
