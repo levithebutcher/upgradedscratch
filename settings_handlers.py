@@ -60,8 +60,9 @@ def _format_settings_text(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> s
     ]
     if is_admin(user_id):
         poll_label = "UNAVAILABLE" if not jq_ok else ("ON" if poll_on else "OFF")
+        scope_short = "Site" if _polling_scope() == "site" else "Single"
         lines.append(
-            f"• Polling: <code>{poll_label}</code> ({POLL_INTERVAL_SECONDS // 60}m → "
+            f"• Polling: <code>{poll_label}</code> ({POLL_INTERVAL_SECONDS // 60}m • {scope_short} → "
             f"<code>{html.escape(str(target or 'Not set'))}</code>)"
         )
     if mode == "direct":

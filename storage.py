@@ -269,6 +269,7 @@ def _default_polling_state() -> dict:
     return {
         "enabled": False,
         "chat_id": "",
+        "last_env_target": "",
         "scope": POLL_SCOPE,
         "last_poll_at": "",
         "last_success_at": "",
@@ -286,6 +287,7 @@ def _normalize_polling_dict(polling) -> dict:
         return base
     base["enabled"] = bool(polling.get("enabled", False))
     base["chat_id"] = str(polling.get("chat_id", "") or "")
+    base["last_env_target"] = str(polling.get("last_env_target", "") or "")
     raw_scope = str(polling.get("scope", POLL_SCOPE) or POLL_SCOPE).strip().lower()
     base["scope"] = raw_scope if raw_scope in ("site", "single") else POLL_SCOPE
     base["last_poll_at"] = str(polling.get("last_poll_at", "") or "")
@@ -352,6 +354,26 @@ def set_polling_state(enabled: bool, chat_id: int | str | None = None) -> None:
             polling["chat_id"] = str(chat_id)
         state["polling"] = polling
         _save_json(BOT_STATE_FILE, state)
+
+
+def sync_env_polling_target(env_target: str) -> str | None:
+    """
+    Agar .env / Colab POLL_TARGET_CHAT_ID explicitly badla gaya ho toh Drive bot_state.json
+    ka chat_id startup par update karein (lekin manual UI changes tab tak preserve rahein jab tak env na badle).
+    """
+    clean_env = (env_target or "").strip()
+    if not clean_env:
+        return None
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        polling = _normalize_polling_dict(state.get("polling"))
+        if clean_env != polling.get("last_env_target"):
+            polling["chat_id"] = clean_env
+            polling["last_env_target"] = clean_env
+            state["polling"] = polling
+            _save_json(BOT_STATE_FILE, state)
+            return clean_env
+    return None
 
 
 def record_poll_result(

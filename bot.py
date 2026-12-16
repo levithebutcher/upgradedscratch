@@ -31,6 +31,7 @@ from telegram.ext import (
 from config import (
     BOT_TOKEN,
     DATA_DIR,
+    ENV_POLL_TARGET_CHAT_ID,
     POLL_INTERVAL_SECONDS,
     SITE_DOMAINS,
     LOG_LEVEL,
@@ -47,6 +48,7 @@ from storage import (
     has_sent_posts_file,
     get_polling_state,
     list_manual_jobs,
+    sync_env_polling_target,
 )
 from keyboards import build_resume_job_keyboard
 from polling import (
@@ -410,6 +412,10 @@ async def post_init(app: Application) -> None:
             await asyncio.to_thread(mark_existing_posts_as_sent, 20)
         except Exception as e:
             logger.warning(f"Could not mark existing posts: {e}")
+
+    synced_target = sync_env_polling_target(ENV_POLL_TARGET_CHAT_ID)
+    if synced_target:
+        logger.info(f"Synced polling target from env/Colab: {synced_target}")
 
     polling_state = get_polling_state()
     if polling_state.get("enabled") and app.job_queue is not None:

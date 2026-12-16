@@ -265,7 +265,8 @@ POLL_FORUM_URL = (
 ).strip()
 POLL_MAX_POSTS = 5
 
-POLL_TARGET_CHAT_ID = os.environ.get("POLL_TARGET_CHAT_ID", "").strip() or (
+ENV_POLL_TARGET_CHAT_ID = os.environ.get("POLL_TARGET_CHAT_ID", "").strip()
+POLL_TARGET_CHAT_ID = ENV_POLL_TARGET_CHAT_ID or (
     str(OWNER_ID) if OWNER_ID is not None else ""
 )
 

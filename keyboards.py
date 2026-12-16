@@ -157,7 +157,11 @@ def build_settings_keyboard(
         poll_label = "📡 Polling: ON" if polling_on else "📡 Polling: OFF"
         rows.append([
             InlineKeyboardButton(poll_label, callback_data="stg:poll_toggle"),
-            InlineKeyboardButton("📍 Target: Here", callback_data="stg:poll_here"),
+            InlineKeyboardButton("🌐 Polling Setup", callback_data="stg:poll_menu"),
+        ])
+        rows.append([
+            InlineKeyboardButton("📍 This Chat", callback_data="stg:poll_here"),
+            InlineKeyboardButton("📣 Set Channel/Group", callback_data="stg:poll_set_target"),
         ])
     rows.append([InlineKeyboardButton("❌ Close", callback_data="stg:close")])
     return InlineKeyboardMarkup(rows)
