@@ -775,8 +775,40 @@ def _parse_luluvid_content(html: str) -> tuple:
     return None, "direct", title
 
 
-async def _fetch_stealth_text(url: str, headers: dict, retries: int = 3) -> str:
-    """Uses curl_cffi with rotating browser TLS impersonations and backoff to bypass Cloudflare rate-limits."""
+_DEAD_PAGE_TEXT_MARKERS = (
+    "file is no longer available as it expired or has been deleted",
+    "the file you were looking for could not be found",
+    "this file does not exist",
+    "file has expired and does not exist",
+    "the file was deleted",
+)
+_DEAD_PAGE_REGEX = re.compile(
+    r"(?:<h[1-3][^>]*>\s*file\s+not\s+found\s*</h[1-3]>"
+    r"|<title>\s*(?:404(?:\s+not\s+found)?|file\s+not\s+found)\s*</title>)",
+    re.IGNORECASE,
+)
+
+
+def _is_dead_file_page(html: str) -> bool:
+    """Returns True when host HTML unambiguously indicates a deleted or expired file."""
+    if not html:
+        return False
+    lowered = html.lower()
+    return any(marker in lowered for marker in _DEAD_PAGE_TEXT_MARKERS) or bool(_DEAD_PAGE_REGEX.search(html))
+
+
+def _all_probes_dead(probe_status: dict[str, int], urls: list[str]) -> int | None:
+    """Returns 404/410 when every candidate URL explicitly reported missing media."""
+    if not urls:
+        return None
+    statuses = [probe_status.get(u) for u in urls]
+    if all(st in (404, 410) for st in statuses):
+        return 410 if 410 in statuses else 404
+    return None
+
+
+async def _fetch_stealth_probe(url: str, headers: dict, retries: int = 3) -> tuple[str, int]:
+    """Fetches text via curl_cffi with browser TLS impersonation, returning (html, http_status)."""
     from curl_cffi.requests import AsyncSession
     profiles = ["chrome124", "chrome120", "safari15_5"]
     req_headers = {
@@ -794,26 +826,38 @@ async def _fetch_stealth_text(url: str, headers: dict, retries: int = 3) -> str:
     if headers:
         req_headers.update(headers)
 
+    last_status = 0
     for attempt in range(1, retries + 1):
         profile = profiles[(attempt - 1) % len(profiles)]
         try:
             async with AsyncSession(impersonate=profile, timeout=15) as session:
                 resp = await session.get(url, headers=req_headers)
-                if resp.status_code == 200 and resp.text:
-                    return resp.text
-                elif resp.status_code in (403, 429, 502, 503, 504, 520, 521, 522):
+                last_status = int(resp.status_code or 0)
+                if last_status == 200 and resp.text:
+                    return resp.text, 200
+                if last_status in (404, 410):
+                    return "", last_status
+                if last_status in (403, 429, 502, 503, 504, 520, 521, 522):
                     if attempt < retries:
                         wait_sec = 1.5 * attempt
                         logger.warning(
-                            f"Host {url} returned HTTP {resp.status_code} on {profile}. Retrying in {wait_sec:.1f}s (attempt {attempt}/{retries})..."
+                            f"Host {url} returned HTTP {last_status} on {profile}. Retrying in {wait_sec:.1f}s (attempt {attempt}/{retries})..."
                         )
                         await asyncio.sleep(wait_sec)
+                else:
+                    return "", last_status
         except Exception as e:
             if attempt < retries:
                 await asyncio.sleep(1.0 * attempt)
             else:
                 logger.debug(f"curl_cffi fetch failed for {url} ({profile}): {e}")
-    return ""
+    return "", last_status
+
+
+async def _fetch_stealth_text(url: str, headers: dict, retries: int = 3) -> str:
+    """Uses curl_cffi with rotating browser TLS impersonations and backoff to bypass Cloudflare rate-limits."""
+    html, _ = await _fetch_stealth_probe(url, headers, retries=retries)
+    return html
 
 
 async def resolve_luluvid(url: str) -> dict:
@@ -839,6 +883,7 @@ async def resolve_luluvid(url: str) -> dict:
         candidate_urls.append(f"https://lulustream.com/{file_id}")
     if url not in candidate_urls:
         candidate_urls.append(url)
+    candidate_urls = list(dict.fromkeys(candidate_urls))
 
     # Fast API check for Lplaygo if API key is provided
     if "lplaygo" in parsed.netloc and file_id and LPLAYGO_KEY:
@@ -861,11 +906,14 @@ async def resolve_luluvid(url: str) -> dict:
             logger.debug(f"Lplaygo API direct link lookup failed: {e}")
 
     title = "luluvideo.mp4"
+    probe_status: dict[str, int] = {}
 
     # 1. Stealth TLS fetch via curl_cffi (Primary: obtains genuine token with Chrome TLS impersonation)
     for target_url in candidate_urls:
         try:
-            html = await _fetch_stealth_text(target_url, headers)
+            html, status_code = await _fetch_stealth_probe(target_url, headers)
+            if status_code:
+                probe_status[target_url] = status_code
             if html:
                 stream_url, stream_type, page_title = _parse_luluvid_content(html)
                 if page_title:
@@ -882,39 +930,64 @@ async def resolve_luluvid(url: str) -> dict:
                         "title": title,
                         "headers": stream_headers
                     }
+                if _is_dead_file_page(html):
+                    logger.warning(f"LuluStream/LuluVideo file deleted / expired ({target_url})")
+                    raise MediaUnavailableError(f"File deleted / Not Found on host (HTTP 404)")
+        except MediaUnavailableError:
+            raise
         except Exception as e:
             logger.debug(f"LuluStream curl_cffi extraction failed for {target_url}: {e}")
 
-    # 2. Fast asynchronous static fetch via aiohttp (Fallback)
-    try:
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            for target_url in candidate_urls:
-                try:
-                    async with session.get(target_url, allow_redirects=True) as resp:
-                        if resp.status != 200:
-                            continue
-                        html = await resp.text()
-                except Exception:
-                    continue
+    dead_code = _all_probes_dead(probe_status, candidate_urls)
+    if dead_code:
+        logger.warning(f"LuluStream/LuluVideo file unavailable HTTP {dead_code} ({url})")
+        raise MediaUnavailableError(f"File deleted / Not Found on host (HTTP {dead_code})")
 
-                stream_url, stream_type, page_title = _parse_luluvid_content(html)
-                if page_title:
-                    title = page_title
-                if stream_url:
-                    stream_headers = {
-                        "User-Agent": DEFAULT_USER_AGENT,
-                        "Referer": f"{base_origin}/"
-                    }
-                    logger.info(f"LuluStream/LuluVideo stream resolved via aiohttp: {title}")
-                    return {
-                        "type": stream_type,
-                        "url": stream_url,
-                        "title": title,
-                        "headers": stream_headers
-                    }
-    except Exception as e:
-        logger.debug(f"LuluStream aiohttp extraction failed for {url}: {e}")
+    # 2. Fast asynchronous static fetch via aiohttp (Fallback for non-404 candidates)
+    pending_urls = [u for u in candidate_urls if probe_status.get(u) not in (404, 410)]
+    if pending_urls:
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+                for target_url in pending_urls:
+                    try:
+                        async with session.get(target_url, allow_redirects=True) as resp:
+                            probe_status[target_url] = resp.status
+                            if resp.status in (404, 410):
+                                continue
+                            if resp.status != 200:
+                                continue
+                            html = await resp.text()
+                    except Exception:
+                        continue
+
+                    stream_url, stream_type, page_title = _parse_luluvid_content(html)
+                    if page_title:
+                        title = page_title
+                    if stream_url:
+                        stream_headers = {
+                            "User-Agent": DEFAULT_USER_AGENT,
+                            "Referer": f"{base_origin}/"
+                        }
+                        logger.info(f"LuluStream/LuluVideo stream resolved via aiohttp: {title}")
+                        return {
+                            "type": stream_type,
+                            "url": stream_url,
+                            "title": title,
+                            "headers": stream_headers
+                        }
+                    if _is_dead_file_page(html):
+                        logger.warning(f"LuluStream/LuluVideo file deleted / expired ({target_url})")
+                        raise MediaUnavailableError(f"File deleted / Not Found on host (HTTP 404)")
+        except MediaUnavailableError:
+            raise
+        except Exception as e:
+            logger.debug(f"LuluStream aiohttp extraction failed for {url}: {e}")
+
+    dead_code = _all_probes_dead(probe_status, candidate_urls)
+    if dead_code:
+        logger.warning(f"LuluStream/LuluVideo file unavailable HTTP {dead_code} ({url})")
+        raise MediaUnavailableError(f"File deleted / Not Found on host (HTTP {dead_code})")
 
     # 3. Playwright Fallback if static regex failed (handles Cloudflare/JS challenge or dynamic token injection)
     pw_target = candidate_urls[0] if candidate_urls else url
@@ -974,8 +1047,10 @@ async def resolve_streamfiles(url: str) -> dict:
         candidate_urls.append(f"{base_origin}/{file_id}")
     if url not in candidate_urls:
         candidate_urls.append(url)
+    candidate_urls = list(dict.fromkeys(candidate_urls))
 
     title = "streamfiles_video.mp4"
+    probe_status: dict[str, int] = {}
 
     def _extract_streamfiles_html(html_text: str):
         if not html_text:
@@ -1003,6 +1078,9 @@ async def resolve_streamfiles(url: str) -> dict:
             for target_u in candidate_urls:
                 try:
                     async with session.get(target_u, allow_redirects=True) as resp:
+                        probe_status[target_u] = resp.status
+                        if resp.status in (404, 410):
+                            continue
                         if resp.status == 200:
                             html = await resp.text()
                             m3u8_url, parsed_title = _extract_streamfiles_html(html)
@@ -1016,15 +1094,30 @@ async def resolve_streamfiles(url: str) -> dict:
                                     "title": title,
                                     "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": "https://streamfile.net/"}
                                 }
+                            if _is_dead_file_page(html):
+                                logger.warning(f"StreamFiles file deleted / expired ({target_u})")
+                                raise MediaUnavailableError("File deleted / Not Found on host (HTTP 404)")
+                except MediaUnavailableError:
+                    raise
                 except Exception:
                     continue
+    except MediaUnavailableError:
+        raise
     except Exception as e:
         logger.debug(f"StreamFiles aiohttp extraction failed for {url}: {e}")
 
+    dead_code = _all_probes_dead(probe_status, candidate_urls)
+    if dead_code:
+        logger.warning(f"StreamFiles file unavailable HTTP {dead_code} ({url})")
+        raise MediaUnavailableError(f"File deleted / Not Found on host (HTTP {dead_code})")
+
     # 2. Stealth TLS fetch via curl_cffi
-    for target_u in candidate_urls:
+    pending_urls = [u for u in candidate_urls if probe_status.get(u) not in (404, 410)]
+    for target_u in pending_urls:
         try:
-            html = await _fetch_stealth_text(target_u, headers)
+            html, status_code = await _fetch_stealth_probe(target_u, headers)
+            if status_code:
+                probe_status[target_u] = status_code
             if html:
                 m3u8_url, parsed_title = _extract_streamfiles_html(html)
                 if parsed_title:
@@ -1037,8 +1130,18 @@ async def resolve_streamfiles(url: str) -> dict:
                         "title": title,
                         "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": "https://streamfile.net/"}
                     }
+                if _is_dead_file_page(html):
+                    logger.warning(f"StreamFiles file deleted / expired ({target_u})")
+                    raise MediaUnavailableError("File deleted / Not Found on host (HTTP 404)")
+        except MediaUnavailableError:
+            raise
         except Exception as e:
             logger.debug(f"StreamFiles curl_cffi extraction failed for {target_u}: {e}")
+
+    dead_code = _all_probes_dead(probe_status, candidate_urls)
+    if dead_code:
+        logger.warning(f"StreamFiles file unavailable HTTP {dead_code} ({url})")
+        raise MediaUnavailableError(f"File deleted / Not Found on host (HTTP {dead_code})")
 
     # 3. Playwright Fallback
     res = await _playwright_fallback(url, label="StreamFiles")

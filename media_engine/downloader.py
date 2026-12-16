@@ -614,6 +614,10 @@ def _ffmpeg_supports_allowed_extensions() -> bool:
     return _ffmpeg_supports_hls_flag("allowed_extensions")
 
 
+_CURL_HLS_CONCURRENCY = 12
+_NRE_MISSING_WARNED = False
+
+
 async def _download_m3u8_via_curl_cffi(
     m3u8_url: str,
     target_path: Path,
@@ -643,7 +647,7 @@ async def _download_m3u8_via_curl_cffi(
     tmp_dir = Path(tempfile.mkdtemp(prefix="hls_curl_"))
 
     try:
-        async with AsyncSession(impersonate="chrome120") as session:
+        async with AsyncSession(impersonate="chrome124", max_clients=16) as session:
             # 1. Fetch master playlist
             r = await session.get(m3u8_url, headers=h, timeout=15, allow_redirects=True)
             if r.status_code != 200:
@@ -704,8 +708,8 @@ async def _download_m3u8_via_curl_cffi(
             local_m3u8 = tmp_dir / "local.m3u8"
             local_m3u8.write_text("\n".join(local_lines), encoding="utf-8")
 
-            # Accelerated parallel chunk downloader (3 concurrent streams with exponential backoff on CDN rate limits)
-            sem = asyncio.Semaphore(3)
+            # Accelerated parallel chunk downloader (12 concurrent streams with gentle backoff on CDN rate limits)
+            sem = asyncio.Semaphore(_CURL_HLS_CONCURRENCY)
             downloaded_bytes = 0
 
             async def dl_segment(idx, seg_u, dest):
@@ -725,17 +729,18 @@ async def _download_m3u8_via_curl_cffi(
                                     await progress_callback(downloaded_bytes, 0)
                                 return
                             elif r_s.status_code in (429, 403, 500, 502, 503, 504, 520, 521, 522):
+                                wait_s = min(6.0, 1.5 * (attempt + 1))
                                 logger.debug(
-                                    f"HLS segment {idx} HTTP {r_s.status_code}, backing off {2.0 * (attempt + 1):.1f}s (attempt {attempt+1}/6)..."
+                                    f"HLS segment {idx} HTTP {r_s.status_code}, backing off {wait_s:.1f}s (attempt {attempt+1}/3)..."
                                 )
-                                await asyncio.sleep(2.0 * (attempt + 1))
+                                await asyncio.sleep(wait_s)
                             else:
                                 await asyncio.sleep(1.0)
                         except asyncio.CancelledError:
                             raise
                         except Exception as e:
                             logger.debug(f"HLS segment {idx} network error on attempt {attempt+1}: {e}")
-                            await asyncio.sleep(2.0)
+                            await asyncio.sleep(1.5)
                     raise RuntimeError(f"Failed to download segment {idx}")
 
             tasks = [dl_segment(idx, u, dest) for idx, u, dest in segments]
@@ -772,7 +777,7 @@ async def _download_m3u8_via_curl_cffi(
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        logger.debug(f"curl_cffi HLS download fallback failed: {e}")
+        logger.warning(f"curl_cffi HLS download fallback failed ({target_path.name}): {e}")
         return False
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -855,7 +860,7 @@ async def _download_m3u8_via_ytdlp(
             target_path.unlink(missing_ok=True)
         raise
     except Exception as e:
-        logger.debug(f"yt-dlp m3u8 download failed: {e}")
+        logger.warning(f"yt-dlp native HLS failed ({target_path.name}): {str(e)[:220]}; trying curl_cffi fallback...")
         return False
 
 
@@ -867,8 +872,12 @@ async def _download_m3u8_via_n_m3u8dl_re(
     cancel_event: asyncio.Event = None,
 ) -> bool:
     """Blazing-fast C#/.NET HLS downloader via N_m3u8DL-RE CLI when installed on system PATH."""
+    global _NRE_MISSING_WARNED
     exe = shutil.which("N_m3u8DL-RE")
     if not exe:
+        if not _NRE_MISSING_WARNED:
+            _NRE_MISSING_WARNED = True
+            logger.warning("N_m3u8DL-RE binary not found on PATH; using yt-dlp native HLS engine.")
         return False
 
     work_dir = target_path.parent / f".nre_{target_path.stem}_{int(time.time() * 1000) % 10000}"
@@ -920,7 +929,12 @@ async def _download_m3u8_via_n_m3u8dl_re(
 
         if proc.returncode != 0:
             err_b = await proc.stderr.read() if proc.stderr else b""
-            logger.debug(f"N_m3u8DL-RE exited {proc.returncode}: {err_b.decode('utf-8', errors='ignore')[-250:]}")
+            err_txt = err_b.decode("utf-8", errors="ignore")[-250:].strip()
+            logger.warning(
+                f"N_m3u8DL-RE exited {proc.returncode} ({target_path.name})"
+                + (f": {err_txt}" if err_txt else "")
+                + "; falling back to yt-dlp."
+            )
             return False
 
         candidates = sorted(
@@ -929,6 +943,7 @@ async def _download_m3u8_via_n_m3u8dl_re(
             reverse=True,
         )
         if not candidates:
+            logger.warning(f"N_m3u8DL-RE produced no MP4 output ({target_path.name}); falling back to yt-dlp.")
             return False
         shutil.move(str(candidates[0]), str(target_path))
         return target_path.exists() and target_path.stat().st_size > 0
@@ -938,7 +953,7 @@ async def _download_m3u8_via_n_m3u8dl_re(
         target_path.unlink(missing_ok=True)
         raise
     except Exception as e:
-        logger.debug(f"N_m3u8DL-RE failed: {e}")
+        logger.warning(f"N_m3u8DL-RE failed ({target_path.name}): {e}; falling back to yt-dlp.")
         return False
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
