@@ -8,6 +8,7 @@
 
 import asyncio
 from contextlib import ExitStack
+from hashlib import md5
 import inspect
 import logging
 import math
@@ -39,7 +40,9 @@ from media_engine.config_bridge import (
 
 logger = logging.getLogger(__name__)
 
-_BOT_API_SAFE_BYTES = 45 * 1024 * 1024  # 45 MiB safe under 50 MB Bot API limit
+_BOT_API_SAFE_BYTES = 4 * 1024 * 1024   # Only < 4 MiB uses HTTP Bot API; >= 4 MiB uses fast MTProto pool
+_FAST_UPLOAD_MIN_BYTES = 4 * 1024 * 1024
+_MTPROTO_POOL_SIZE = 8
 _MAX_ALBUM_SIZE = 10
 MTPROTO_WAIT_TIMEOUT = 45
 _MTPROTO_STALL_TIMEOUT = 90.0
@@ -60,6 +63,11 @@ _mtproto_client = None
 _mtproto_loop = None
 _mtproto_lock: asyncio.Lock | None = None
 _mtproto_lock_loop = None
+_media_pool: list = []
+_media_pool_owner = None
+_media_pool_dc: int | None = None
+_media_pool_lock: asyncio.Lock | None = None
+_media_pool_lock_loop = None
 
 _telethon_client = None
 _telethon_loop = None
@@ -153,10 +161,22 @@ def _filter_client_kwargs(client_cls, kwargs: dict) -> dict:
         return kwargs
 
 
+async def _stop_media_pool() -> None:
+    """Close all persistent pooled MTProto media sockets cleanly."""
+    global _media_pool, _media_pool_owner, _media_pool_dc
+    sessions = list(_media_pool)
+    _media_pool.clear()
+    _media_pool_owner = None
+    _media_pool_dc = None
+    if sessions:
+        await asyncio.gather(*[s.stop() for s in sessions], return_exceptions=True)
+
+
 async def _reset_mtproto_client(*, delete_session: bool = False) -> None:
-    """Stop and clear Kurigram client so next call reconnects cleanly."""
+    """Stop and clear Kurigram client + persistent media pool so next call reconnects cleanly."""
     global _mtproto_client, _mtproto_loop
     async with _get_mtproto_lock():
+        await _stop_media_pool()
         if _mtproto_client is not None:
             try:
                 await _mtproto_client.stop()
@@ -216,7 +236,7 @@ async def get_mtproto_client():
             in_memory=False,
             no_updates=True,
             workers=16,
-            max_concurrent_transmissions=6,
+            max_concurrent_transmissions=10,
             sleep_threshold=60,
             parse_mode=enums.ParseMode.HTML,
         )
@@ -238,7 +258,7 @@ async def get_mtproto_client():
         _mtproto_client = client
         _mtproto_loop = loop
         logger.info(
-            f"Kurigram MTProto upload client started (local session, WAIT_TIMEOUT={MTPROTO_WAIT_TIMEOUT}s, max_tx=6)."
+            f"Kurigram MTProto upload client started (local session, WAIT_TIMEOUT={MTPROTO_WAIT_TIMEOUT}s, max_tx=10, pool={_MTPROTO_POOL_SIZE})."
         )
         return client
 
@@ -489,17 +509,85 @@ def _is_real_pyro_client(client) -> bool:
         return False
 
 
+def _get_media_pool_lock() -> asyncio.Lock:
+    global _media_pool_lock, _media_pool_lock_loop
+    loop = asyncio.get_running_loop()
+    if _media_pool_lock is None or _media_pool_lock_loop is not loop:
+        _media_pool_lock = asyncio.Lock()
+        _media_pool_lock_loop = loop
+    return _media_pool_lock
+
+
+async def _acquire_media_sessions(
+    client,
+    dc_id: int,
+    count: int,
+    *,
+    pool_offset: int = 0,
+) -> tuple[list, bool]:
+    """
+    Return (sessions, stop_after).
+    Reuses persistent warm DC media sockets for the active Kurigram singleton
+    to eliminate per-video TCP/MTProto handshake latency; creates ephemeral sessions
+    for standalone/test clients so callers clean them up in finally.
+    """
+    global _media_pool_owner, _media_pool_dc
+    desired = max(2, int(count or 2))
+
+    if _mtproto_client is not None and client is _mtproto_client:
+        async with _get_media_pool_lock():
+            if _media_pool_owner is not client or _media_pool_dc != dc_id:
+                await _stop_media_pool()
+                _media_pool_owner = client
+                _media_pool_dc = dc_id
+            alive = [s for s in _media_pool if getattr(s, "is_connected", True) is not False]
+            _media_pool[:] = alive
+            target_total = min(_MTPROTO_POOL_SIZE, max(desired, len(alive)))
+            missing = max(0, target_total - len(alive))
+            if missing > 0:
+                created = await asyncio.gather(
+                    *[client.get_session(dc_id, is_media=True, temporary=True) for _ in range(missing)],
+                    return_exceptions=True,
+                )
+                for s in created:
+                    if not isinstance(s, BaseException) and s is not None:
+                        _media_pool.append(s)
+            if _media_pool:
+                take_n = min(desired, len(_media_pool))
+                selected = [_media_pool[(pool_offset + i) % len(_media_pool)] for i in range(take_n)]
+                return selected, False
+
+    raw_sessions = await asyncio.gather(
+        *[client.get_session(dc_id, is_media=True, temporary=True) for _ in range(desired)],
+        return_exceptions=True,
+    )
+    return [s for s in raw_sessions if not isinstance(s, BaseException) and s is not None], True
+
+
+async def _resolve_target_peer(client, target_id: int | str):
+    """Resolve user/group/channel peer, warming up channel access_hash if uncached."""
+    try:
+        return await client.resolve_peer(target_id)
+    except Exception:
+        try:
+            await client.get_chat(target_id)
+        except Exception:
+            pass
+        return await client.resolve_peer(target_id)
+
+
 async def _fast_save_file_kurigram(
     client,
     file_path: Path,
     *,
-    conn_count: int = 6,
+    conn_count: int = _MTPROTO_POOL_SIZE,
+    pool_offset: int = 0,
     progress=None,
     cancel_event: asyncio.Event | None = None,
 ):
     """
-    Multi-socket parallel file uploader using Kurigram temporary media sessions
-    to overcome high-RTT single-TCP throttling (512 KB parts across 2..6 sockets).
+    Multi-socket parallel file uploader using persistent Kurigram media sessions.
+    Uses SaveBigFilePart (>10 MiB) or SaveFilePart+MD5 (4..10 MiB) over 2..8 DC sockets.
     """
     from pyrogram import raw
 
@@ -507,26 +595,26 @@ async def _fast_save_file_kurigram(
     if file_size <= 0:
         raise FileNotFoundError(f"Empty or missing file: {file_path}")
 
-    if file_size <= 10 * 1024 * 1024 or not _is_real_pyro_client(client):
+    if file_size < _FAST_UPLOAD_MIN_BYTES or not _is_real_pyro_client(client):
         return await client.save_file(str(file_path), progress=progress)
 
+    is_big = file_size > 10 * 1024 * 1024
     part_size = 512 * 1024
     total_parts = int(math.ceil(file_size / part_size))
-    workers_n = min(max(2, conn_count), max(2, total_parts // 6))
+    workers_n = min(max(2, conn_count), max(2, total_parts // 3))
     dc_id = await client.storage.dc_id()
     file_id = client.rnd_id()
 
-    raw_sessions = await asyncio.gather(
-        *[client.get_session(dc_id, is_media=True, temporary=True) for _ in range(workers_n)],
-        return_exceptions=True,
+    sessions, stop_after = await _acquire_media_sessions(
+        client, dc_id, workers_n, pool_offset=pool_offset
     )
-    sessions = [s for s in raw_sessions if not isinstance(s, BaseException) and s is not None]
     if not sessions:
         return await client.save_file(str(file_path), progress=progress)
 
-    queue: asyncio.Queue = asyncio.Queue(maxsize=len(sessions) * 2)
+    queue: asyncio.Queue = asyncio.Queue(maxsize=max(workers_n * 2, len(sessions) * 2))
     uploaded_bytes = [0]
     abort_err: list[BaseException] = []
+    md5_sum = None if is_big else md5()
 
     async def _worker(sess) -> None:
         while True:
@@ -537,12 +625,19 @@ async def _fast_save_file_kurigram(
                 if abort_err or (cancel_event and cancel_event.is_set()):
                     continue
                 part_idx, chunk_bytes = item
-                rpc = raw.functions.upload.SaveBigFilePart(
-                    file_id=file_id,
-                    file_part=part_idx,
-                    file_total_parts=total_parts,
-                    bytes=chunk_bytes,
-                )
+                if is_big:
+                    rpc = raw.functions.upload.SaveBigFilePart(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        file_total_parts=total_parts,
+                        bytes=chunk_bytes,
+                    )
+                else:
+                    rpc = raw.functions.upload.SaveFilePart(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        bytes=chunk_bytes,
+                    )
                 for attempt_i in range(2):
                     try:
                         await sess.invoke(rpc)
@@ -550,7 +645,7 @@ async def _fast_save_file_kurigram(
                     except Exception:
                         if attempt_i >= 1 or (cancel_event and cancel_event.is_set()):
                             raise
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(0.4)
                 uploaded_bytes[0] += len(chunk_bytes)
                 if progress is not None:
                     res = progress(min(uploaded_bytes[0], file_size), file_size)
@@ -562,7 +657,8 @@ async def _fast_save_file_kurigram(
             finally:
                 queue.task_done()
 
-    workers = [asyncio.create_task(_worker(s)) for s in sessions]
+    worker_count = max(workers_n, len(sessions))
+    workers = [asyncio.create_task(_worker(sessions[i % len(sessions)])) for i in range(worker_count)]
     try:
         with open(file_path, "rb") as fp:
             part_idx = 0
@@ -572,6 +668,8 @@ async def _fast_save_file_kurigram(
                 chunk = await asyncio.to_thread(fp.read, part_size)
                 if not chunk:
                     break
+                if md5_sum is not None:
+                    md5_sum.update(chunk)
                 await queue.put((part_idx, chunk))
                 part_idx += 1
 
@@ -583,15 +681,26 @@ async def _fast_save_file_kurigram(
         if cancel_event and cancel_event.is_set():
             raise asyncio.CancelledError("Upload cancelled by user")
         if abort_err:
+            if not stop_after:
+                async with _get_media_pool_lock():
+                    await _stop_media_pool()
             raise abort_err[0]
 
-        return raw.types.InputFileBig(id=file_id, parts=total_parts, name=file_path.name)
+        if is_big:
+            return raw.types.InputFileBig(id=file_id, parts=total_parts, name=file_path.name)
+        return raw.types.InputFile(
+            id=file_id,
+            parts=total_parts,
+            name=file_path.name,
+            md5_checksum=md5_sum.hexdigest(),
+        )
     finally:
         for w in workers:
             if not w.done():
                 w.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
-        await asyncio.gather(*[s.stop() for s in sessions], return_exceptions=True)
+        if stop_after:
+            await asyncio.gather(*[s.stop() for s in sessions], return_exceptions=True)
 
 
 async def _send_video_fast_kurigram(
@@ -611,12 +720,12 @@ async def _send_video_fast_kurigram(
     from pyrogram import enums, raw, utils
     from pyrogram.errors import FilePartMissing
 
-    peer = await client.resolve_peer(target_id)
+    peer = await _resolve_target_peer(client, target_id)
     thumb_ref = await client.save_file(thumb_arg) if thumb_arg else None
     file_ref = await _fast_save_file_kurigram(
         client,
         file_path,
-        conn_count=6,
+        conn_count=_MTPROTO_POOL_SIZE,
         progress=progress_hook,
         cancel_event=cancel_event,
     )
@@ -708,7 +817,7 @@ async def _upload_via_mtproto(
                         asyncio.run_coroutine_threadsafe(res, loop)
 
         try:
-            if _is_real_pyro_client(client) and file_size > 10 * 1024 * 1024:
+            if _is_real_pyro_client(client) and file_size >= _FAST_UPLOAD_MIN_BYTES:
                 upload_coro = _send_video_fast_kurigram(
                     client,
                     target_id,
@@ -1033,12 +1142,12 @@ async def _upload_group_parallel_kurigram(
     from pyrogram import enums, raw, utils
     from pyrogram.errors import FilePartMissing
 
-    peer = await client.resolve_peer(target_id)
+    peer = await _resolve_target_peer(client, target_id)
     n_items = len(items)
     total_bytes = sum(Path(it["path"]).stat().st_size for it in items if Path(it["path"]).exists())
     item_prog = [0] * n_items
-    concurrent_vids = min(3, n_items)
-    conn_per_vid = max(2, 6 // max(1, concurrent_vids))
+    concurrent_vids = min(4, n_items)
+    conn_per_vid = max(2, _MTPROTO_POOL_SIZE // max(1, concurrent_vids))
     sem = asyncio.Semaphore(concurrent_vids)
 
     async def _prep_and_upload_item(idx: int, it: dict):
@@ -1063,6 +1172,7 @@ async def _upload_group_parallel_kurigram(
                 client,
                 p,
                 conn_count=conn_per_vid,
+                pool_offset=idx * conn_per_vid,
                 progress=_item_prog,
                 cancel_event=cancel_event,
             )

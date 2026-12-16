@@ -12,9 +12,10 @@ from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
-from config import DEFAULT_PRIORITY, POLL_INTERVAL_SECONDS, POLL_TARGET_CHAT_ID, is_admin
-from forum_handlers import _answer_query_safe, _edit_message_safe, delete_message_safe
+from config import DEFAULT_PRIORITY, POLL_INTERVAL_SECONDS, POLL_SCOPE, POLL_TARGET_CHAT_ID, is_admin
+from forum_handlers import _answer_query_safe, _edit_message_safe, clear_awaiting_filter, delete_message_safe
 from keyboards import (
+    build_poll_target_prompt_keyboard,
     build_polling_keyboard,
     build_priority_keyboard,
     build_resume_job_keyboard,
@@ -26,6 +27,7 @@ from storage import (
     get_polling_state,
     get_sent_stats,
     get_user_settings,
+    set_polling_scope,
     set_polling_state,
     set_user_mode,
     set_user_priority,
@@ -77,12 +79,26 @@ def _format_priority_text(user_id: int, page: int, total_pages: int) -> str:
     )
 
 
+def _polling_scope() -> str:
+    state = get_polling_state()
+    sc = str(state.get("scope") or POLL_SCOPE or "site").lower()
+    return "single" if sc == "single" else "site"
+
+
+def clear_awaiting_poll_target(context: ContextTypes.DEFAULT_TYPE | None) -> None:
+    if context is not None and getattr(context, "user_data", None) is not None:
+        context.user_data.pop("awaiting_poll_target", None)
+
+
 def _format_polling_text(context: ContextTypes.DEFAULT_TYPE) -> str:
     jq_ok, poll_on, target = _polling_snapshot(context)
     status = "UNAVAILABLE" if not jq_ok else ("ON" if poll_on else "OFF")
+    scope = _polling_scope()
+    scope_txt = "🌐 Whole Site (All Video Forums)" if scope == "site" else "📂 Single Default Forum"
     return (
         f"<blockquote>📡 <b>Auto Polling</b>\n"
         f"• Status: <b>{status}</b>\n"
+        f"• Scope: <code>{scope_txt}</code>\n"
         f"• Interval: <code>{POLL_INTERVAL_SECONDS // 60}m</code>\n"
         f"• Target: <code>{html.escape(str(target or 'Not set'))}</code></blockquote>"
     )
@@ -346,7 +362,7 @@ async def cmd_polling(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await message.reply_text(
         _format_polling_text(context),
         parse_mode=ParseMode.HTML,
-        reply_markup=build_polling_keyboard(poll_on),
+        reply_markup=build_polling_keyboard(poll_on, scope=_polling_scope()),
     )
 
 
@@ -367,6 +383,7 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
         return
 
     if data == "stg:close":
+        clear_awaiting_poll_target(context)
         await _answer_query_safe(query, "Closed")
         await delete_message_safe(message)
         return
@@ -436,10 +453,60 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
         )
         return
 
-    if data in ("stg:poll_toggle", "stg:poll_on", "stg:poll_off", "stg:poll_here"):
+    if data in (
+        "stg:poll_toggle",
+        "stg:poll_on",
+        "stg:poll_off",
+        "stg:poll_here",
+        "stg:poll_scope",
+        "stg:poll_menu",
+        "stg:poll_set_target",
+    ):
         if not is_admin(user.id):
             await _answer_query_safe(query, "Admin only", show_alert=True)
             return
+
+        if data == "stg:poll_set_target":
+            clear_awaiting_filter(context)
+            context.user_data["awaiting_poll_target"] = {
+                "menu_chat_id": message.chat_id,
+                "menu_msg_id": getattr(message, "message_id", None),
+            }
+            await _answer_query_safe(query)
+            await _edit_message_safe(
+                query,
+                "<blockquote>📣 <b>Set Polling Channel / Group</b>\n"
+                "1️⃣ Add this bot as <b>Admin</b> (with Post permission) in your Channel or Group.\n"
+                "2️⃣ <b>Forward any message</b> from that Channel/Group here, <b>OR</b> send its Chat ID / username.\n\n"
+                "<i>Examples: <code>-1001234567890</code> • <code>@mychannel</code></i></blockquote>",
+                reply_markup=build_poll_target_prompt_keyboard(),
+            )
+            return
+
+        if data == "stg:poll_menu":
+            clear_awaiting_poll_target(context)
+            _, poll_on, _ = _polling_snapshot(context)
+            await _answer_query_safe(query)
+            await _edit_message_safe(
+                query,
+                _format_polling_text(context),
+                reply_markup=build_polling_keyboard(poll_on, scope=_polling_scope()),
+            )
+            return
+
+        if data == "stg:poll_scope":
+            clear_awaiting_poll_target(context)
+            new_scope = set_polling_scope("single" if _polling_scope() == "site" else "site")
+            _, poll_on, _ = _polling_snapshot(context)
+            lbl = "Whole Site" if new_scope == "site" else "Single Forum"
+            await _answer_query_safe(query, f"Scope → {lbl}")
+            await _edit_message_safe(
+                query,
+                _format_polling_text(context),
+                reply_markup=build_polling_keyboard(poll_on, scope=new_scope),
+            )
+            return
+
         jq_ok, poll_on, _ = _polling_snapshot(context)
         if not jq_ok:
             await _answer_query_safe(query, "JobQueue unavailable", show_alert=True)
@@ -484,8 +551,91 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
         await _edit_message_safe(
             query,
             _format_polling_text(context),
-            reply_markup=build_polling_keyboard(new_poll_on),
+            reply_markup=build_polling_keyboard(new_poll_on, scope=_polling_scope()),
         )
         return
 
     await _answer_query_safe(query)
+
+
+def _extract_poll_target_candidate(message) -> int | str | None:
+    """Resolve forwarded channel/group origin or typed chat ID / @username."""
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        chat_obj = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        if chat_obj is not None and getattr(chat_obj, "id", None) is not None:
+            return int(chat_obj.id)
+    fwd_chat = getattr(message, "forward_from_chat", None)
+    if fwd_chat is not None and getattr(fwd_chat, "id", None) is not None:
+        return int(fwd_chat.id)
+
+    raw = (getattr(message, "text", None) or "").strip()
+    if not raw:
+        return None
+    if raw.lstrip("-").isdigit():
+        return int(raw)
+    if raw.startswith("@") and len(raw) > 2:
+        return raw.split()[0]
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
+        if raw.lower().startswith(prefix):
+            slug = raw[len(prefix):].split("/")[0].split("?")[0].strip()
+            if slug and not slug.startswith("+") and slug.lower() != "c":
+                return f"@{slug}"
+    return None
+
+
+async def try_handle_poll_target_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Handle forwarded channel/group message or ID when awaiting_poll_target is active."""
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user or not getattr(context, "user_data", None):
+        return False
+
+    state = context.user_data.get("awaiting_poll_target")
+    if not state:
+        return False
+    if not is_admin(user.id):
+        clear_awaiting_poll_target(context)
+        return False
+
+    cand = _extract_poll_target_candidate(message)
+    if cand is None:
+        await message.reply_text(
+            "<blockquote>❌ Could not detect a Channel/Group.\n"
+            "Forward a post from your Channel/Group, or send <code>-100...</code> / <code>@username</code>.</blockquote>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_poll_target_prompt_keyboard(),
+        )
+        return True
+
+    try:
+        chat_obj = await context.bot.get_chat(cand)
+        await context.bot.send_message(
+            chat_id=chat_obj.id,
+            text=(
+                "<blockquote>✅ <b>ButcherScraper Polling Linked</b>\n"
+                "Auto-polling posts and Direct Mode videos will be delivered here.</blockquote>"
+            ),
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception as e:
+        await message.reply_text(
+            f"<blockquote>❌ Could not post in target (<code>{html.escape(str(cand))}</code>):\n"
+            f"<code>{html.escape(str(e)[:220])}</code>\n\n"
+            "<i>Make sure the bot is added as Admin with Post Messages permission.</i></blockquote>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=build_poll_target_prompt_keyboard(),
+        )
+        return True
+
+    clear_awaiting_poll_target(context)
+    _, poll_on, _ = _polling_snapshot(context)
+    set_polling_state(poll_on, chat_id=str(chat_obj.id))
+    title = getattr(chat_obj, "title", None) or getattr(chat_obj, "username", None) or str(chat_obj.id)
+    await message.reply_text(
+        f"<blockquote>✅ <b>Target Updated:</b> <code>{html.escape(str(title))}</code> (<code>{chat_obj.id}</code>)</blockquote>\n\n"
+        + _format_polling_text(context),
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_polling_keyboard(poll_on, scope=_polling_scope()),
+    )
+    return True

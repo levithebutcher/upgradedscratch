@@ -25,6 +25,8 @@ from config import (
     BOT_STATE_FILE,
     DEFAULT_MODE,
     DEFAULT_PRIORITY,
+    OWNER_ID,
+    POLL_SCOPE,
 )
 
 logger = logging.getLogger(__name__)
@@ -267,6 +269,7 @@ def _default_polling_state() -> dict:
     return {
         "enabled": False,
         "chat_id": "",
+        "scope": POLL_SCOPE,
         "last_poll_at": "",
         "last_success_at": "",
         "last_new_count": 0,
@@ -283,6 +286,8 @@ def _normalize_polling_dict(polling) -> dict:
         return base
     base["enabled"] = bool(polling.get("enabled", False))
     base["chat_id"] = str(polling.get("chat_id", "") or "")
+    raw_scope = str(polling.get("scope", POLL_SCOPE) or POLL_SCOPE).strip().lower()
+    base["scope"] = raw_scope if raw_scope in ("site", "single") else POLL_SCOPE
     base["last_poll_at"] = str(polling.get("last_poll_at", "") or "")
     base["last_success_at"] = str(polling.get("last_success_at", "") or "")
     try:
@@ -300,6 +305,34 @@ def _normalize_polling_dict(polling) -> dict:
     except (ValueError, TypeError):
         base["total_sent"] = 0
     return base
+
+
+def set_polling_scope(scope: str) -> str:
+    """Polling scope ('site' ya 'single') persist karein aur saved value return karein."""
+    norm = "single" if str(scope or "").strip().lower() == "single" else "site"
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        polling = _normalize_polling_dict(state.get("polling"))
+        polling["scope"] = norm
+        state["polling"] = polling
+        _save_json(BOT_STATE_FILE, state)
+    return norm
+
+
+def resolve_effective_poll_settings(target_chat_id: int | str) -> dict:
+    """
+    Group/Channel polling (negative -100... chat_id) always follows OWNER_ID's live
+    /settings (Direct/Poster mode & Priority) since channels/groups do not set per-user mode.
+    """
+    key = str(target_chat_id)
+    if OWNER_ID is not None and key != str(OWNER_ID):
+        if key.startswith("-"):
+            return get_user_settings(OWNER_ID)
+        with _lock:
+            raw_all = _load_user_settings()
+        if key not in raw_all:
+            return get_user_settings(OWNER_ID)
+    return get_user_settings(target_chat_id)
 
 
 def get_polling_state() -> dict:

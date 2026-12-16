@@ -21,14 +21,19 @@ from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TelegramError
 
 from config import (
+    OWNER_ID,
     POLL_FORUM_URL,
     POLL_INTERVAL_SECONDS,
     POLL_MAX_POSTS,
+    POLL_SCOPE,
     POLL_TARGET_CHAT_ID,
 )
+from keyboards import build_stop_keyboard
 from scraper import (
     get_filtered_forum_posts,
     get_post_links_from_forum,
+    get_site_filtered_posts,
+    get_site_recent_posts,
     get_post_details,
     download_image_bytes,
 )
@@ -38,6 +43,12 @@ from storage import (
     get_user_settings,
     get_polling_state,
     record_poll_result,
+)
+from transfer_coordinator import (
+    acquire_direct_slot,
+    is_direct_busy,
+    register_poll_cancel,
+    unregister_poll_cancel,
 )
 from time_filters import make_catchup_filter, now_ist, parse_iso_to_ist
 from formatter import (
@@ -208,6 +219,14 @@ def resolve_polling_chat_id() -> int | str | None:
 _poll_running = False
 _POLL_PREFETCH_CONCURRENCY = 4
 _DIRECT_PREFETCH_CONCURRENCY = 8
+_POLL_DIRECT_CHUNK = 10
+
+
+def _resolve_poll_settings(target_chat_id: int | str) -> dict:
+    """Group/channel (-100...) targets inherit OWNER_ID's live Direct/Poster mode & priority."""
+    if OWNER_ID is not None and str(target_chat_id) != str(OWNER_ID) and str(target_chat_id).startswith("-"):
+        return get_user_settings(OWNER_ID)
+    return get_user_settings(target_chat_id)
 
 
 def _adaptive_post_delay(total_posts: int) -> float:
@@ -259,7 +278,7 @@ async def _deliver_poll_batch(
     posts: list[dict],
 ) -> tuple[int, int]:
     """New/catch-up posts ko fast prefetch aur adaptive delay ke saath bhejein."""
-    settings = get_user_settings(target_chat_id)
+    settings = _resolve_poll_settings(target_chat_id)
     mode = settings.get("mode", "poster")
     priority = settings.get("priority")
 
@@ -452,6 +471,7 @@ async def poll_new_posts(context) -> None:
     bot: Bot = context.bot
 
     logger.info("Polling started: checking for new posts...")
+    poll_scope = str(state.get("scope") or POLL_SCOPE or "site").lower()
 
     try:
         if last_poll_dt is not None:
@@ -459,14 +479,29 @@ async def poll_new_posts(context) -> None:
             is_catchup = gap_s > (POLL_INTERVAL_SECONDS * 1.5)
             catchup_start = last_poll_dt - timedelta(minutes=2)
             filter_spec = make_catchup_filter(catchup_start, run_start + timedelta(minutes=1))
-            res = await asyncio.to_thread(get_filtered_forum_posts, POLL_FORUM_URL, filter_spec)
+            if poll_scope == "site":
+                res = await asyncio.to_thread(
+                    get_site_filtered_posts,
+                    filter_spec,
+                    fallback_forum_url=POLL_FORUM_URL,
+                )
+            else:
+                res = await asyncio.to_thread(get_filtered_forum_posts, POLL_FORUM_URL, filter_spec)
             posts = res.get("posts") or []
             new_posts = [p for p in posts if not is_post_sent(p["url"])]
             new_posts.reverse()  # Oldest -> newest chronological order
         else:
-            posts = await asyncio.to_thread(
-                get_post_links_from_forum, POLL_FORUM_URL, limit=POLL_MAX_POSTS * 2
-            )
+            if poll_scope == "site":
+                posts = await asyncio.to_thread(
+                    get_site_recent_posts,
+                    limit=POLL_MAX_POSTS * 2,
+                    per_forum_limit=3,
+                    fallback_forum_url=POLL_FORUM_URL,
+                )
+            else:
+                posts = await asyncio.to_thread(
+                    get_post_links_from_forum, POLL_FORUM_URL, limit=POLL_MAX_POSTS * 2
+                )
             new_posts = [p for p in (posts or []) if not is_post_sent(p["url"])][:POLL_MAX_POSTS]
             new_posts.reverse()
 
@@ -480,49 +515,99 @@ async def poll_new_posts(context) -> None:
             logger.info("Polling: no new posts.")
             return
 
-        logger.info(f"Polling: found {len(new_posts)} new post(s) (catchup={is_catchup}).")
-        poll_settings = get_user_settings(target_chat_id)
+        logger.info(f"Polling: found {len(new_posts)} new post(s) (scope={poll_scope}, catchup={is_catchup}).")
+        poll_settings = _resolve_poll_settings(target_chat_id)
         poll_mode = poll_settings.get("mode", "poster")
         poll_priority = poll_settings.get("priority")
 
         if poll_mode == "direct":
             from media_engine.direct_runner import run_direct_job
 
+            cancel_ev = asyncio.Event()
+            register_poll_cancel(cancel_ev, target_chat_id)
+            queued_txt = (
+                f"<blockquote>⏳ <b>Poll • Direct Mode</b>\n"
+                f"📦 Found <code>{len(new_posts)}</code> post(s) — waiting for active manual job...</blockquote>"
+                if is_direct_busy()
+                else f"<blockquote>📦 <b>Poll • Direct Mode</b>\n⏳ Preparing {len(new_posts)} post(s)...</blockquote>"
+            )
             progress_msg = None
             try:
                 progress_msg = await _call_with_retry_after(
                     lambda: bot.send_message(
                         chat_id=target_chat_id,
-                        text=f"<blockquote>📦 <b>Poll • Direct Mode</b>\n⏳ Preparing {len(new_posts)} post(s)...</blockquote>",
+                        text=queued_txt,
                         parse_mode=ParseMode.HTML,
+                        reply_markup=build_stop_keyboard(),
                     )
                 )
             except TelegramError:
                 progress_msg = None
 
-            try:
-                details_list, detail_errs = await prefetch_post_details_batch(
-                    new_posts,
-                    priority=poll_priority,
-                    concurrency=_DIRECT_PREFETCH_CONCURRENCY,
-                )
-                for err_url, err in detail_errs:
-                    status = getattr(err, "status_code", 0)
-                    logger.error(f"Polling: scrape failed for {err_url}: {err}")
-                    if isinstance(err, RuntimeError) and status and 400 <= status < 500 and status not in (403, 429):
-                        mark_post_sent(err_url)
+            sent_count = 0
+            failed_count = 0
+            direct_videos = 0
+            direct_skipped = 0
+            was_cancelled = False
+            batches = [
+                new_posts[i : i + _POLL_DIRECT_CHUNK]
+                for i in range(0, len(new_posts), _POLL_DIRECT_CHUNK)
+            ]
 
-                run_res = await run_direct_job(
-                    bot,
-                    target_chat_id,
-                    details_list,
-                    poll_priority,
-                    label="Polling",
-                    status_msg=progress_msg,
-                    on_post_done=lambda u, up, fail: mark_post_sent(u),
-                    inter_video_delay=_adaptive_post_delay(len(new_posts)),
-                )
+            try:
+                async with acquire_direct_slot(
+                    kind="polling",
+                    chat_id=target_chat_id,
+                    label=f"Polling ({poll_scope})",
+                    cancel_event=cancel_ev,
+                ):
+                    for b_idx, batch in enumerate(batches):
+                        if cancel_ev.is_set():
+                            was_cancelled = True
+                            break
+                        details_list, detail_errs = await prefetch_post_details_batch(
+                            batch,
+                            priority=poll_priority,
+                            cancel_check=lambda: cancel_ev.is_set(),
+                            concurrency=_DIRECT_PREFETCH_CONCURRENCY,
+                        )
+                        for err_url, err in detail_errs:
+                            status = getattr(err, "status_code", 0)
+                            logger.error(f"Polling: scrape failed for {err_url}: {err}")
+                            failed_count += 1
+                            if isinstance(err, RuntimeError) and status and 400 <= status < 500 and status not in (403, 429):
+                                mark_post_sent(err_url)
+
+                        if cancel_ev.is_set():
+                            was_cancelled = True
+                            break
+                        if not details_list:
+                            continue
+
+                        b_tag = f" ({b_idx + 1}/{len(batches)})" if len(batches) > 1 else ""
+                        run_res = await run_direct_job(
+                            bot,
+                            target_chat_id,
+                            details_list,
+                            poll_priority,
+                            label=f"Polling{b_tag}",
+                            status_msg=progress_msg,
+                            reply_markup=build_stop_keyboard(),
+                            cancel_check=lambda: cancel_ev.is_set(),
+                            on_post_done=lambda u, up, fail: mark_post_sent(u),
+                            inter_video_delay=_adaptive_post_delay(len(new_posts)),
+                        )
+                        sent_count += int(run_res.get("posts_succeeded", 0))
+                        failed_count += int(run_res.get("posts_failed", 0))
+                        direct_videos += int(run_res.get("videos_uploaded", 0))
+                        direct_skipped += int(run_res.get("videos_skipped", 0))
+                        if run_res.get("cancelled") or cancel_ev.is_set():
+                            was_cancelled = True
+                            break
+            except asyncio.CancelledError:
+                was_cancelled = True
             finally:
+                unregister_poll_cancel(cancel_ev)
                 if progress_msg is not None:
                     try:
                         await progress_msg.delete()
@@ -530,8 +615,25 @@ async def poll_new_posts(context) -> None:
                         pass
 
             duration_s = time.monotonic() - t0
-            sent_count = run_res["posts_succeeded"]
-            failed_count = run_res["posts_failed"] + len(detail_errs)
+            if was_cancelled:
+                record_poll_result(
+                    status="error",
+                    poll_started_iso=run_start.isoformat(),
+                    duration_s=duration_s,
+                    error="Polling stopped by user",
+                )
+                try:
+                    await _call_with_retry_after(
+                        lambda: bot.send_message(
+                            chat_id=target_chat_id,
+                            text=f"<blockquote>🛑 <b>Polling Stopped</b> • {direct_videos} video(s) uploaded ({sent_count}/{len(new_posts)} posts)</blockquote>",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    )
+                except TelegramError:
+                    pass
+                return
+
             if sent_count == 0 and failed_count > 0:
                 record_poll_result(
                     status="error",
@@ -556,8 +658,8 @@ async def poll_new_posts(context) -> None:
                     is_catchup=is_catchup,
                     last_poll_dt=last_poll_dt,
                     run_start=run_start,
-                    direct_videos=run_res["videos_uploaded"],
-                    direct_skipped=run_res["videos_skipped"],
+                    direct_videos=direct_videos,
+                    direct_skipped=direct_skipped,
                 )
             return
 
@@ -620,12 +722,21 @@ async def poll_new_posts(context) -> None:
 
 def mark_existing_posts_as_sent(limit: int = 20) -> None:
     """
-    Bot ke pehli baar chalne par, forum ke existing posts ko 'sent' mark kar dein.
+    Bot ke pehli baar chalne par site/forum ke existing posts ko 'sent' mark kar dein.
     Isse polling pehli baar mein hi purane posts ka backlog nahi bhejegi.
     """
     logger.info("Marking existing posts as sent (first-run setup)...")
     try:
-        posts = get_post_links_from_forum(POLL_FORUM_URL, limit=limit)
+        state = get_polling_state()
+        scope = str(state.get("scope") or POLL_SCOPE or "site").lower()
+        if scope == "site":
+            posts = get_site_recent_posts(
+                limit=0,
+                per_forum_limit=limit,
+                fallback_forum_url=POLL_FORUM_URL,
+            )
+        else:
+            posts = get_post_links_from_forum(POLL_FORUM_URL, limit=limit)
         for post in posts:
             if not is_post_sent(post["url"]):
                 mark_post_sent(post["url"])

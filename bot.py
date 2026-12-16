@@ -34,6 +34,7 @@ from config import (
     POLL_INTERVAL_SECONDS,
     SITE_DOMAINS,
     LOG_LEVEL,
+    is_admin,
 )
 from scraper import (
     get_post_details,
@@ -54,12 +55,14 @@ from polling import (
     send_formatted_post,
 )
 from settings_handlers import (
+    clear_awaiting_poll_target,
     cmd_settings,
     cmd_status,
     cmd_mode,
     cmd_priority,
     cmd_polling,
     handle_settings_callback,
+    try_handle_poll_target_input,
 )
 from forum_handlers import (
     cmd_forums,
@@ -79,6 +82,7 @@ from forum_handlers import (
 from keyboards import build_stop_keyboard
 from media_engine.mtproto_uploader import close_mtproto_client
 from media_engine.staging import clean_stale_direct_jobs
+from transfer_coordinator import acquire_manual_direct_slot, is_direct_busy
 
 # ===============================================================
 # LOGGING SETUP (Console + Rotating bot.log)
@@ -137,6 +141,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     chat_id = message.chat_id
     clear_awaiting_filter(context)
+    clear_awaiting_poll_target(context)
     if not is_chat_busy(chat_id):
         await cleanup_ephemeral_msg(context, chat_id)
 
@@ -157,7 +162,9 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     chat_id = message.chat_id
     clear_awaiting_filter(context)
-    was_active = request_stop(chat_id)
+    clear_awaiting_poll_target(context)
+    uid = getattr(update.effective_user, "id", None)
+    was_active = request_stop(chat_id, is_admin_caller=is_admin(uid))
 
     if was_active:
         await message.reply_text(
@@ -178,7 +185,14 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     user = update.effective_user
-    if not message or not user or not message.text:
+    if not message or not user:
+        return
+
+    # 0. Forwarded channel/group or ID input for polling target setup
+    if await try_handle_poll_target_input(update, context):
+        return
+
+    if not message.text:
         return
 
     raw_text = message.text.strip()
@@ -194,8 +208,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # URL received -> clear any stale filter prompt state
+    # URL received -> clear any stale filter / target prompt state
     clear_awaiting_filter(context)
+    clear_awaiting_poll_target(context)
 
     if not is_valid_dropmms_url(url):
         domains_str = ", ".join(SITE_DOMAINS[:4]) + ", ..."
@@ -229,30 +244,44 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await cleanup_ephemeral_msg(context, chat_id)
             start_scrape(chat_id)
+            init_txt = (
+                "<blockquote>⌛ Active polling upload finishing first — queued next...</blockquote>"
+                if is_direct_busy()
+                else "<blockquote>⏳ Extracting priority links on server...</blockquote>"
+            )
             status_msg = await message.reply_text(
-                "<blockquote>⏳ Extracting priority links on server...</blockquote>",
+                init_txt,
                 parse_mode=ParseMode.HTML,
                 reply_markup=build_stop_keyboard(),
             )
             cancel_fn = lambda cid=chat_id: is_scrape_cancelled(cid)
             try:
                 details = await asyncio.to_thread(get_post_details, url, priority=priority)
-                run_res = await run_direct_job(
-                    context.bot,
-                    chat_id,
-                    [details],
-                    priority,
-                    label=details.get("title", ""),
-                    status_msg=status_msg,
-                    reply_markup=build_stop_keyboard(),
-                    cancel_check=cancel_fn,
-                )
+                async with acquire_manual_direct_slot(
+                    chat_id, label=details.get("title", ""), is_cancelled_fn=cancel_fn
+                ):
+                    run_res = await run_direct_job(
+                        context.bot,
+                        chat_id,
+                        [details],
+                        priority,
+                        label=details.get("title", ""),
+                        status_msg=status_msg,
+                        reply_markup=build_stop_keyboard(),
+                        cancel_check=cancel_fn,
+                    )
                 await delete_message_safe(status_msg)
-                if run_res.get("cancelled"):
+                if run_res.get("cancelled") or cancel_fn():
                     await message.reply_text(
                         f"<blockquote>🛑 <b>Stopped</b> • {run_res['videos_uploaded']} video(s) uploaded.</blockquote>",
                         parse_mode=ParseMode.HTML,
                     )
+            except asyncio.CancelledError:
+                await delete_message_safe(status_msg)
+                await message.reply_text(
+                    "<blockquote>🛑 <b>Stopped</b> • Cancelled while queued.</blockquote>",
+                    parse_mode=ParseMode.HTML,
+                )
             except Exception as e:
                 logger.exception(f"Direct post upload failed: {e}")
                 try:
@@ -473,10 +502,10 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_settings_callback, pattern=r"^stg:"))
     app.add_handler(CallbackQueryHandler(handle_forum_callback))
 
-    # Message handler (ignore edited messages)
+    # Message handler (text, URLs, or forwarded channel/group messages; ignore edited messages)
     app.add_handler(
         MessageHandler(
-            filters.TEXT & ~filters.COMMAND & ~filters.UpdateType.EDITED_MESSAGE,
+            (filters.TEXT | filters.FORWARDED) & ~filters.COMMAND & ~filters.UpdateType.EDITED_MESSAGE,
             handle_message,
         )
     )

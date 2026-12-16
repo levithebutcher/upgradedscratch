@@ -257,6 +257,9 @@ DEFAULT_MODE = "poster"   # "poster" ya "direct"
 # 5. POLLING (RSS-JAISA)
 # ===============================================================
 POLL_INTERVAL_SECONDS = 1800   # 30 minute
+POLL_SCOPE = (os.environ.get("POLL_SCOPE") or "site").strip().lower()
+if POLL_SCOPE not in ("site", "single"):
+    POLL_SCOPE = "site"
 POLL_FORUM_URL = (
     os.environ.get("POLL_FORUM_URL") or f"{BASE_URL}/forum/2-desi-new-videoz-hd-sd/"
 ).strip()

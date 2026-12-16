@@ -12,6 +12,9 @@
 #     aur Telegram chat aspect-ratio optimization
 # ---------------------------------------------------------------
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
+from datetime import datetime, timezone
 import io
 import re
 import time
@@ -1493,6 +1496,132 @@ def get_usable_forums(force_refresh: bool = False) -> list[dict]:
             _forums_cache_data = [dict(item) for item in result]
             _forums_cache_ts = time.monotonic()
     return result
+
+
+def get_site_recent_posts(
+    *,
+    limit: int = 10,
+    per_forum_limit: int = 5,
+    concurrency: int = 5,
+    fallback_forum_url: str | None = None,
+) -> list[dict]:
+    """
+    Website ke sabhi usable video forums se parallel latest posts nikaalein (chronological sorted).
+    First-run setup aur initial whole-site poll ke liye use hota hai.
+    """
+    forums = get_usable_forums(force_refresh=True)
+    if not forums and fallback_forum_url:
+        forums = [{"id": "default", "title": "Default Forum", "url": fallback_forum_url}]
+    if not forums:
+        return []
+
+    def _scan_one(f: dict) -> list[dict]:
+        sorted_url = _build_forum_page_url(f["url"], page=1)
+        soup, resolved_url = _fetch_soup(sorted_url)
+        items = _extract_forum_items_from_soup(soup, resolved_url)
+        non_pinned = [it for it in items if not it["is_pinned"]] or items
+        out = []
+        for it in non_pinned[:per_forum_limit]:
+            out.append({
+                "title": it["title"],
+                "url": it["url"],
+                "dt_ist": it.get("dt_ist"),
+                "is_pinned": bool(it.get("is_pinned", False)),
+                "forum_title": f.get("title", ""),
+            })
+        return out
+
+    all_items: list[dict] = []
+    seen_keys: set[str] = set()
+    errors = 0
+    last_err: Exception | None = None
+    workers = max(1, min(concurrency, len(forums)))
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_scan_one, f) for f in forums]
+        for fut in as_completed(futs):
+            try:
+                for it in fut.result():
+                    ckey = _post_cache_key(it["url"])
+                    if ckey not in seen_keys:
+                        seen_keys.add(ckey)
+                        all_items.append(it)
+            except Exception as e:
+                errors += 1
+                last_err = e
+                logger.warning(f"Site poll forum scan failed: {e}")
+
+    if not all_items and errors == len(forums) and last_err is not None:
+        raise last_err
+
+    min_dt = datetime.min.replace(tzinfo=timezone.utc)
+    all_items.sort(key=lambda p: p.get("dt_ist") or min_dt, reverse=True)
+    if limit > 0:
+        return all_items[:limit]
+    return all_items
+
+
+def get_site_filtered_posts(
+    filter_spec: FilterSpec,
+    *,
+    max_pages_per_forum: int = 8,
+    concurrency: int = 5,
+    fallback_forum_url: str | None = None,
+) -> dict:
+    """
+    Catch-up/time-filtered window ke hisaab se website ke sabhi usable forums parallel scan karein.
+    Returns: {"posts": [...newest->oldest...], "forums_scanned": int, "errors": int}
+    """
+    forums = get_usable_forums(force_refresh=True)
+    if not forums and fallback_forum_url:
+        forums = [{"id": "default", "title": "Default Forum", "url": fallback_forum_url}]
+    if not forums:
+        return {"posts": [], "forums_scanned": 0, "errors": 0}
+
+    scoped_spec = replace(
+        filter_spec,
+        limit=0,
+        max_pages=min(max(1, filter_spec.max_pages), max_pages_per_forum),
+    )
+
+    def _scan_one(f: dict) -> list[dict]:
+        res = get_filtered_forum_posts(f["url"], scoped_spec)
+        items = res.get("posts") or []
+        for it in items:
+            if not it.get("forum_title"):
+                it["forum_title"] = f.get("title", "")
+        return items
+
+    merged: list[dict] = []
+    seen_keys: set[str] = set()
+    errors = 0
+    last_err: Exception | None = None
+    workers = max(1, min(concurrency, len(forums)))
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_scan_one, f) for f in forums]
+        for fut in as_completed(futs):
+            try:
+                for it in fut.result():
+                    ckey = _post_cache_key(it["url"])
+                    if ckey not in seen_keys:
+                        seen_keys.add(ckey)
+                        merged.append(it)
+            except Exception as e:
+                errors += 1
+                last_err = e
+                logger.warning(f"Site catchup forum scan failed: {e}")
+
+    if not merged and errors == len(forums) and last_err is not None:
+        raise last_err
+
+    min_dt = datetime.min.replace(tzinfo=timezone.utc)
+    merged.sort(key=lambda p: p.get("dt_ist") or min_dt, reverse=True)
+    return {
+        "posts": merged,
+        "forums_scanned": len(forums),
+        "errors": errors,
+    }
 
 
 def _post_cache_key(post_url: str) -> str:

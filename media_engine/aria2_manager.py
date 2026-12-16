@@ -231,7 +231,7 @@ class Aria2Manager:
                     aria2_control_file.unlink(missing_ok=True)
                     return False
 
-                await asyncio.sleep(0.8)
+                await asyncio.sleep(0.25)
 
         except asyncio.CancelledError:
             if gid and self.client:

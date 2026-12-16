@@ -39,7 +39,9 @@ from scraper import download_image_bytes
 logger = logging.getLogger(__name__)
 
 _PROGRESS_MIN_INTERVAL = 4.5
-_LINK_CONCURRENCY = 3
+_LINK_CONCURRENCY = 4
+_EXTRACT_CONCURRENCY = 8
+_PIPELINE_LOOKAHEAD = 2
 _ALBUM_HEARTBEAT_INTERVAL = 6.0
 
 
@@ -343,9 +345,10 @@ async def _resolve_link_slice(
     indexed_links: list[tuple[int, str]],
     *,
     cancel_event: asyncio.Event,
+    concurrency: int = _EXTRACT_CONCURRENCY,
 ) -> tuple[dict[int, dict | Exception], bool]:
-    """Resolve media URLs concurrently without downloading bytes yet."""
-    sem = asyncio.Semaphore(_LINK_CONCURRENCY)
+    """Resolve media URLs & dlticket timers concurrently without downloading bytes yet."""
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
 
     async def _res_one(v_idx: int, link_url: str):
         async with sem:
@@ -420,10 +423,26 @@ async def _prepare_link_chunk(
             + (
                 "⏳ <i>Resolving media stream on server...</i></blockquote>"
                 if len(indexed_links) == 1
-                else "⚡ <i>Extracting & downloading concurrently (3x)...</i></blockquote>"
+                else f"⚡ <i>Resolving tickets &amp; downloading ({_LINK_CONCURRENCY}x)...</i></blockquote>"
             ),
             force=True,
         )
+
+    if pre_extracted is None and len(indexed_links) > 1:
+        pre_extracted, pre_cancelled = await _resolve_link_slice(
+            indexed_links,
+            cancel_event=cancel_event,
+            concurrency=_EXTRACT_CONCURRENCY,
+        )
+        if pre_cancelled or cancel_event.is_set():
+            return {
+                "cancelled": True,
+                "items": [],
+                "sources": [],
+                "thumbs": [],
+                "pending_skips": [],
+                "last_error": "",
+            }
 
     async def _prep_one(v_idx: int, link_url: str) -> dict:
         dl_path: Path | None = None
@@ -831,8 +850,28 @@ async def run_direct_job(
     videos_skipped = 0
     succeeded_urls: list[str] = []
     permanently_failed_urls: list[str] = []
-    next_prep_task: asyncio.Task | None = None
-    next_ui_flag: list[bool] = [False]
+    lookahead_tasks: dict[int, tuple[asyncio.Task, list[bool]]] = {}
+
+    def _schedule_lookahead(from_idx: int) -> None:
+        if (cancel_check and cancel_check()) or cancel_event.is_set():
+            return
+        for ahead in range(1, _PIPELINE_LOOKAHEAD + 1):
+            target_i = from_idx + ahead
+            if target_i >= total_posts or target_i in lookahead_tasks:
+                continue
+            la_flag = [False]
+            la_task = asyncio.create_task(
+                _prepare_first_post_chunk(
+                    card,
+                    posts[target_i],
+                    job_dir / f"p_{target_i}",
+                    post_num=target_i + 1,
+                    total_posts=total_posts,
+                    cancel_event=cancel_event,
+                    ui_enabled=la_flag,
+                )
+            )
+            lookahead_tasks[target_i] = (la_task, la_flag)
 
     try:
         await card.set_text(
@@ -853,11 +892,10 @@ async def run_direct_job(
             title_esc = html.escape(title[:70])
             post_dir = job_dir / f"p_{p_idx}"
 
-            if next_prep_task is not None:
-                # Promote background Post N+1 prep into active foreground ProgressCard
-                next_ui_flag[0] = True
-                prep_task = next_prep_task
-                next_prep_task = None
+            if p_idx in lookahead_tasks:
+                # Promote background Post N+k prep into active foreground ProgressCard
+                prep_task, la_flag = lookahead_tasks.pop(p_idx)
+                la_flag[0] = True
                 prep = await prep_task
             else:
                 ui_flag = [True]
@@ -905,25 +943,9 @@ async def run_direct_job(
                 post_thumb = prep["post_thumb"]
                 first_chunk = prep["first_chunk"]
 
-                # Overlap: start Post N+1 download when Post N enters upload phase
-                if (
-                    prep["next_offset"] >= len(links)
-                    and (p_idx + 1) < total_posts
-                    and not (cancel_check and cancel_check())
-                    and not cancel_event.is_set()
-                ):
-                    next_ui_flag = [False]
-                    next_prep_task = asyncio.create_task(
-                        _prepare_first_post_chunk(
-                            card,
-                            posts[p_idx + 1],
-                            job_dir / f"p_{p_idx + 1}",
-                            post_num=p_idx + 2,
-                            total_posts=total_posts,
-                            cancel_event=cancel_event,
-                            ui_enabled=next_ui_flag,
-                        )
-                    )
+                # 2-stage pipeline overlap: keep up to 2 future posts preparing while current uploads
+                if prep["next_offset"] >= len(links):
+                    _schedule_lookahead(p_idx)
 
                 async def _deliver_chunk(
                     c_items: list[dict],
@@ -1005,24 +1027,8 @@ async def run_direct_job(
                         break
                     more_slice = list(enumerate(links[offset : offset + 10], offset + 1))
                     offset += len(more_slice)
-                    if (
-                        offset >= len(links)
-                        and (p_idx + 1) < total_posts
-                        and next_prep_task is None
-                        and not cancel_event.is_set()
-                    ):
-                        next_ui_flag = [False]
-                        next_prep_task = asyncio.create_task(
-                            _prepare_first_post_chunk(
-                                card,
-                                posts[p_idx + 1],
-                                job_dir / f"p_{p_idx + 1}",
-                                post_num=p_idx + 2,
-                                total_posts=total_posts,
-                                cancel_event=cancel_event,
-                                ui_enabled=next_ui_flag,
-                            )
-                        )
+                    if offset >= len(links):
+                        _schedule_lookahead(p_idx)
                     more_res = await _prepare_link_chunk(
                         card,
                         post,
@@ -1149,13 +1155,15 @@ async def run_direct_job(
             "permanently_failed_urls": permanently_failed_urls,
         }
     finally:
-        if next_prep_task is not None and not next_prep_task.done():
-            next_prep_task.cancel()
-        if next_prep_task is not None:
+        for la_task, _ in list(lookahead_tasks.values()):
+            if not la_task.done():
+                la_task.cancel()
+        for la_task, _ in list(lookahead_tasks.values()):
             try:
-                await next_prep_task
+                await la_task
             except BaseException:
                 pass
+        lookahead_tasks.clear()
         if watcher is not None:
             watcher.cancel()
             try:
