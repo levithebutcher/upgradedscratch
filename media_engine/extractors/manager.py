@@ -1,5 +1,6 @@
 import logging
 from urllib.parse import urlparse
+from media_engine.config_bridge import FILELOCKER_DOMAINS
 from media_engine.extractors.video_hosts import (
     clear_visited_video_hosts,
     extract_from_video_hosts,
@@ -25,6 +26,13 @@ DIRECT_EXTENSIONS = {
     ".mp4", ".mkv", ".webm", ".mov", ".m3u8",
     ".zip", ".rar", ".7z", ".tar", ".gz"
 }
+
+
+def _is_filelocker_host(netloc: str) -> bool:
+    host = (netloc or "").lower().lstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return bool(host) and any(host == dom or host.endswith("." + dom) for dom in FILELOCKER_DOMAINS)
 
 
 async def extract_media_link(url: str, _depth: int = 0) -> dict:
@@ -53,6 +61,9 @@ async def extract_media_link(url: str, _depth: int = 0) -> dict:
 
 
 async def _extract_media_link_inner(url: str, parsed, netloc: str, clean_path: str, _depth: int = 0) -> dict:
+    if _is_filelocker_host(netloc):
+        logger.info(f"Ignoring paid filelocker host ({netloc}): {url}")
+        return None
 
     # 0. URL Shortener Bypass (prevents loop via _depth <= 2)
     if _depth < 2 and is_shortener_host(netloc):

@@ -152,9 +152,10 @@ async def extract_from_general_website(url: str) -> dict:
                         logger.info(f"[General Extractor] Redirected to specialized video host: {final_url}")
                         return host_res
 
-                # 3. Direct streaming response via Content-Type or Content-Disposition
+                # 3. Direct streaming response via Content-Type or Content-Disposition (never treat HTML pages as streams)
                 clean_final_path = urlparse(final_url).path.lower()
-                is_direct_stream = (
+                is_html_resp = any(ht in c_type for ht in ("text/html", "application/xhtml+xml"))
+                is_direct_stream = (not is_html_resp) and (
                     "video/" in c_type
                     or "application/x-mpegurl" in c_type
                     or "application/vnd.apple.mpegurl" in c_type

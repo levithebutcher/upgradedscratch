@@ -118,7 +118,8 @@ async def _prefetch_single_post(
             )
             if cancel_check():
                 return {"cancelled": True, "url": post["url"]}
-            image_bytes = await prefetch_post_thumbnail(details, cancel_check=cancel_check)
+            has_links = bool(details.get("streaming_links") or details.get("all_grouped"))
+            image_bytes = await prefetch_post_thumbnail(details, cancel_check=cancel_check) if has_links else None
             return {
                 "cancelled": False,
                 "url": post["url"],
@@ -679,6 +680,7 @@ async def execute_filtered_scrape(
 
         if mode == "direct":
             from media_engine.direct_runner import run_direct_job
+            from media_engine.staging import partition_direct_posts
             from polling import _DIRECT_PREFETCH_CONCURRENCY
 
             total_posts = len(posts)
@@ -728,6 +730,7 @@ async def execute_filtered_scrape(
             v_skip = 0
             p_ok = 0
             p_skip_posts = 0
+            p_ignored = 0
             was_cancelled = False
             next_gather_task: asyncio.Task | None = None
             next_show_flag: list[bool] = [False]
@@ -746,10 +749,15 @@ async def execute_filtered_scrape(
                 mark_manual_job_post_done(chat_id, u, succeeded=False)
                 update_manual_status(chat_id, skipped=p_skip_posts)
 
+            def _mark_ignore_cb(u: str) -> None:
+                nonlocal p_ignored
+                p_ignored += 1
+                mark_manual_job_post_done(chat_id, u, succeeded=False)
+
             try:
                 b_idx = 0
                 rem_details: list[dict] | None = None
-                rem_offset = 0
+                dispatched_offset = 0
 
                 while b_idx < num_batches and not cancel_fn():
                     if is_direct_busy() or is_polling_pending():
@@ -777,11 +785,9 @@ async def execute_filtered_scrape(
 
                             if rem_details is not None:
                                 details_list = rem_details
-                                cur_offset = rem_offset
                                 rem_details = None
                             else:
                                 batch_posts = batches[b_idx]
-                                cur_offset = b_idx * _MODE2_STREAM_BATCH
                                 update_manual_status(chat_id, stage="Gathering links", yielded=False)
                                 if next_gather_task is not None:
                                     next_show_flag[0] = True
@@ -817,11 +823,17 @@ async def execute_filtered_scrape(
                                 if num_batches > 1
                                 else filter_spec.label
                             )
-                            if details_list:
+                            actionable_details, ignored_details = partition_direct_posts(details_list, priority)
+                            for ig_det in ignored_details:
+                                ig_url = ig_det.get("post_url") or ""
+                                _mark_ignore_cb(ig_url)
+                                logger.info(f"Manual scrape: ignoring post without supported links ({ig_url})")
+                            if actionable_details:
+                                batch_overall = max(dispatched_offset + len(actionable_details), total_posts - p_ignored)
                                 run_res = await run_direct_job(
                                     bot,
                                     chat_id,
-                                    details_list,
+                                    actionable_details,
                                     priority,
                                     label=batch_label,
                                     status_msg=status_msg,
@@ -829,24 +841,26 @@ async def execute_filtered_scrape(
                                     cancel_check=cancel_fn,
                                     on_post_done=_mark_done_cb,
                                     on_post_skip=_mark_skip_cb,
+                                    on_post_ignore=_mark_ignore_cb,
                                     on_status_update=on_direct_stage,
                                     should_yield_fn=is_polling_pending,
-                                    post_offset=cur_offset,
-                                    overall_total=total_posts,
+                                    post_offset=dispatched_offset,
+                                    overall_total=batch_overall,
                                 )
                                 v_skip += run_res["videos_skipped"]
                                 if run_res.get("cancelled") or cancel_fn():
                                     was_cancelled = True
                                     break
                                 if run_res.get("yielded"):
-                                    nxt = int(run_res.get("next_index") or len(details_list))
-                                    if nxt < len(details_list):
-                                        rem_details = details_list[nxt:]
-                                        rem_offset = cur_offset + nxt
+                                    nxt = int(run_res.get("next_index") or len(actionable_details))
+                                    dispatched_offset += nxt
+                                    if nxt < len(actionable_details):
+                                        rem_details = actionable_details[nxt:]
                                     else:
                                         b_idx += 1
                                     yielded_for_poll = True
                                     break
+                                dispatched_offset += len(actionable_details)
 
                             b_idx += 1
                             if b_idx < num_batches and is_polling_pending() and not cancel_fn():
@@ -896,16 +910,17 @@ async def execute_filtered_scrape(
             if context is not None:
                 clear_ephemeral_tracking(context, chat_id)
 
+            eff_total_d = max(p_ok, total_posts - p_ignored)
             job_outcome.update({
                 "outcome": "stopped" if (cancel_fn() or was_cancelled) else "done",
                 "done_ok": p_ok,
                 "skipped": p_skip_posts,
                 "videos_uploaded": v_up,
-                "total": total_posts,
+                "total": eff_total_d,
             })
 
             if cancel_fn() or was_cancelled:
-                summary = f"<blockquote>🛑 <b>Stopped</b> • {v_up} video(s) uploaded ({p_ok}/{len(posts)} posts)</blockquote>"
+                summary = f"<blockquote>🛑 <b>Stopped</b> • {v_up} video(s) uploaded ({p_ok}/{eff_total_d} posts)</blockquote>"
             else:
                 clear_manual_job(chat_id)
                 skip_part = f" • Skipped: {v_skip}" if v_skip else ""
@@ -915,7 +930,7 @@ async def execute_filtered_scrape(
                     else ""
                 )
                 summary = (
-                    f"<blockquote>✅ <b>Done</b> • {v_up} video(s) ({p_ok}/{len(posts)} posts){skip_part} • <i>{label_esc}</i>"
+                    f"<blockquote>✅ <b>Done</b> • {v_up} video(s) ({p_ok}/{eff_total_d} posts){skip_part} • <i>{label_esc}</i>"
                     f"{cap_note}</blockquote>"
                 )
 
@@ -939,6 +954,7 @@ async def execute_filtered_scrape(
 
         sent_count = 0
         poster_skipped = 0
+        poster_ignored = 0
         sem = asyncio.Semaphore(_PREFETCH_CONCURRENCY)
         forum_title_raw = forum.get("title")
         total_posts = len(posts)
@@ -978,10 +994,16 @@ async def execute_filtered_scrape(
                     try:
                         if bundle.get("error") is not None:
                             raise bundle["error"]
+                        det = bundle["details"]
+                        if not (det.get("streaming_links") or det.get("all_grouped")):
+                            poster_ignored += 1
+                            mark_manual_job_post_done(chat_id, bundle["url"], succeeded=False)
+                            logger.info(f"Manual scrape: ignoring post without supported links ({bundle['url']})")
+                            continue
                         await send_formatted_post(
                             bot,
                             chat_id,
-                            bundle["details"],
+                            det,
                             mode=mode,
                             reply_to_message_id=reply_to_message_id,
                             cancel_check=cancel_fn,
@@ -1012,24 +1034,25 @@ async def execute_filtered_scrape(
         if context is not None:
             clear_ephemeral_tracking(context, chat_id)
 
+        eff_total_m1 = max(sent_count, len(posts) - poster_ignored)
         job_outcome.update({
             "outcome": "stopped" if cancel_fn() else "done",
             "done_ok": sent_count,
             "skipped": poster_skipped,
-            "total": total_posts,
+            "total": eff_total_m1,
         })
 
         if cancel_fn():
-            summary = f"<blockquote>🛑 <b>Stopped</b> • {sent_count}/{len(posts)} delivered</blockquote>"
+            summary = f"<blockquote>🛑 <b>Stopped</b> • {sent_count}/{eff_total_m1} delivered</blockquote>"
         elif result.get("truncated"):
             clear_manual_job(chat_id)
             summary = (
-                f"<blockquote>✅ <b>Done</b> • {sent_count}/{len(posts)} • <i>{label_esc}</i>\n"
+                f"<blockquote>✅ <b>Done</b> • {sent_count}/{eff_total_m1} • <i>{label_esc}</i>\n"
                 f"ℹ️ Cap ({MAX_SCRAPE_RESULTS}) reached — narrow range for more.</blockquote>"
             )
         else:
             clear_manual_job(chat_id)
-            summary = f"<blockquote>✅ <b>Done</b> • {sent_count}/{len(posts)} • <i>{label_esc}</i></blockquote>"
+            summary = f"<blockquote>✅ <b>Done</b> • {sent_count}/{eff_total_m1} • <i>{label_esc}</i></blockquote>"
 
         bottom_msg = await _call_with_retry_after(
             lambda: bot.send_message(

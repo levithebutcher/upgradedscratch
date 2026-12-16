@@ -217,7 +217,48 @@ STREAMING_PROVIDERS = {
     ],
 }
 
-# Ad / tracker domains jo ignore kiye jayenge
+# Paid filelockers (CAPTCHA / premium paywall / timers) — completely ignored
+FILELOCKER_DOMAINS = (
+    "rapidgator.net",
+    "rapidgator.asia",
+    "rapidgator.com",
+    "rg.to",
+    "k2s.cc",
+    "keep2share.cc",
+    "k2s.club",
+    "tezfiles.com",
+    "publish2.me",
+    "fboom.me",
+    "fileboom.me",
+    "depfile.com",
+    "filejoker.net",
+    "nitroflare.com",
+    "nitro.download",
+    "turbobit.net",
+    "turbobit.pw",
+    "turb.pw",
+    "hitfile.net",
+    "katfile.com",
+    "katfile.cloud",
+    "ddownload.com",
+    "ddl.to",
+    "uploadgig.com",
+    "uploaded.net",
+    "ul.to",
+    "mexa.sh",
+    "alfafile.net",
+    "upstore.net",
+    "fikper.com",
+    "rosefile.net",
+    "daofile.com",
+    "filerice.com",
+    "drop.download",
+    "dropapk.to",
+    "hexupload.net",
+    "icerbox.com",
+)
+
+# Ad / tracker / filelocker domains jo ignore kiye jayenge
 EXCLUDED_STREAMING_DOMAINS = (
     "frdl.io",
     "a-ads.com",
@@ -225,6 +266,7 @@ EXCLUDED_STREAMING_DOMAINS = (
     "doubleclick.net",
     "exoclick.com",
     "juicyads.com",
+    *FILELOCKER_DOMAINS,
 )
 
 # Default priority order (user /priority se badal sakta hai)

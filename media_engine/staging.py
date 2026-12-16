@@ -49,6 +49,18 @@ def order_priority_groups(all_grouped: dict, priority: list[str] | None) -> list
     return groups
 
 
+def partition_direct_posts(details_list: list[dict], priority: list[str] | None) -> tuple[list[dict], list[dict]]:
+    """Split prefetched posts into (actionable_with_priority_links, ignored_without_links)."""
+    actionable: list[dict] = []
+    ignored: list[dict] = []
+    for det in details_list or []:
+        if order_priority_groups(det.get("all_grouped") or {}, priority):
+            actionable.append(det)
+        else:
+            ignored.append(det)
+    return actionable, ignored
+
+
 def _serialize_post_entry(idx: int, details: dict, priority: list[str]) -> dict:
     dt_ist = details.get("dt_ist")
     date_str = details.get("date_str") or (dt_ist.strftime("%d %b %Y") if dt_ist else None)

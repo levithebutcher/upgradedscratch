@@ -835,6 +835,7 @@ async def run_direct_job(
     cancel_check: Callable[[], bool] | None = None,
     on_post_done: Callable[[str, int, int], None] | None = None,
     on_post_skip: Callable[[str], None] | None = None,
+    on_post_ignore: Callable[[str], None] | None = None,
     on_status_update: Callable[[str, str, int, int], None] | None = None,
     should_yield_fn: Callable[[], bool] | None = None,
     post_offset: int = 0,
@@ -871,6 +872,7 @@ async def run_direct_job(
 
     posts_succeeded = 0
     posts_failed = 0
+    posts_ignored = 0
     videos_uploaded = 0
     videos_skipped = 0
     yielded = False
@@ -948,20 +950,19 @@ async def run_direct_job(
                 )
 
             if not prep.get("has_groups"):
-                update_staging_post(job, p_idx, "failed")
-                posts_failed += 1
+                update_staging_post(job, p_idx, "ignored")
+                posts_ignored += 1
                 p_url = post.get("post_url", "")
-                permanently_failed_urls.append(p_url)
-                if on_post_skip:
+                logger.info(f"Silently ignoring post without supported links: {p_url}")
+                if on_post_ignore:
+                    res_ign = on_post_ignore(p_url)
+                    if asyncio.iscoroutine(res_ign):
+                        await res_ign
+                elif on_post_skip:
                     res_skip = on_post_skip(p_url)
                     if asyncio.iscoroutine(res_skip):
                         await res_skip
                 remove_path(post_dir)
-                await _send_notice(
-                    bot,
-                    chat_id,
-                    build_skipped_card(post, reason="No priority provider links found"),
-                )
                 if _should_yield_now(p_idx):
                     yielded = True
                     yield_next_idx = p_idx + 1
@@ -1204,6 +1205,7 @@ async def run_direct_job(
             "posts_total": total_posts,
             "posts_succeeded": posts_succeeded,
             "posts_failed": posts_failed,
+            "posts_ignored": posts_ignored,
             "videos_uploaded": videos_uploaded,
             "videos_skipped": videos_skipped,
             "cancelled": cancel_event.is_set(),

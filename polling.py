@@ -258,7 +258,8 @@ async def _prefetch_poll_item(
                 priority=priority,
                 dt_ist=post.get("dt_ist"),
             )
-            image_bytes = await prefetch_post_thumbnail(details)
+            has_links = bool(details.get("streaming_links") or details.get("all_grouped"))
+            image_bytes = await prefetch_post_thumbnail(details) if has_links else None
             return {
                 "url": post_url,
                 "title": post.get("title", "Untitled"),
@@ -280,7 +281,7 @@ async def _deliver_poll_batch(
     bot: Bot,
     target_chat_id: int | str,
     posts: list[dict],
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     """New/catch-up posts ko fast prefetch aur adaptive delay ke saath bhejein."""
     settings = _resolve_poll_settings(target_chat_id)
     mode = settings.get("mode", "poster")
@@ -294,6 +295,7 @@ async def _deliver_poll_batch(
 
     sent_count = 0
     failed_count = 0
+    ignored_count = 0
     delay_s = _adaptive_post_delay(len(posts))
 
     try:
@@ -311,11 +313,18 @@ async def _deliver_poll_batch(
                     mark_post_sent(post_url)
                 continue
 
+            det = bundle["details"]
+            if not (det.get("streaming_links") or det.get("all_grouped")):
+                ignored_count += 1
+                mark_post_sent(post_url)
+                logger.info(f"Polling: ignoring post with no supported links '{title}' ({post_url})")
+                continue
+
             try:
                 await send_formatted_post(
                     bot,
                     target_chat_id,
-                    bundle["details"],
+                    det,
                     mode=mode,
                     prefetched_image=bundle["image_bytes"],
                 )
@@ -338,7 +347,7 @@ async def _deliver_poll_batch(
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
-    return sent_count, failed_count
+    return sent_count, failed_count, ignored_count
 
 
 async def prefetch_post_details_batch(
@@ -527,6 +536,7 @@ async def poll_new_posts(context) -> None:
 
         if poll_mode == "direct":
             from media_engine.direct_runner import run_direct_job
+            from media_engine.staging import partition_direct_posts
 
             cancel_ev = asyncio.Event()
             register_poll_cancel(cancel_ev, target_chat_id)
@@ -555,6 +565,8 @@ async def poll_new_posts(context) -> None:
 
             sent_count = 0
             failed_count = 0
+            ignored_count = 0
+            dispatched_offset = 0
             direct_videos = 0
             direct_skipped = 0
             was_cancelled = False
@@ -590,30 +602,43 @@ async def poll_new_posts(context) -> None:
                         if cancel_ev.is_set():
                             was_cancelled = True
                             break
-                        if not details_list:
+
+                        actionable_details, ignored_details = partition_direct_posts(details_list, poll_priority)
+                        for ig_det in ignored_details:
+                            ig_url = ig_det.get("post_url") or ""
+                            ignored_count += 1
+                            if ig_url:
+                                mark_post_sent(ig_url)
+                            logger.info(f"Polling: ignoring post without supported links ({ig_url})")
+
+                        if not actionable_details:
                             continue
 
                         b_tag = f" ({b_idx + 1}/{len(batches)})" if len(batches) > 1 else ""
                         update_poll_runtime(stage="Processing direct transfers")
                         on_poll_stage = make_direct_stage_callback(target_chat_id, kind="polling")
+                        batch_overall = max(dispatched_offset + len(actionable_details), len(new_posts) - ignored_count)
 
                         run_res = await run_direct_job(
                             bot,
                             target_chat_id,
-                            details_list,
+                            actionable_details,
                             poll_priority,
                             label=f"Polling{b_tag}",
                             status_msg=progress_msg,
                             reply_markup=build_stop_keyboard(),
                             cancel_check=lambda: cancel_ev.is_set(),
                             on_post_done=lambda u, up, fail: mark_post_sent(u),
+                            on_post_ignore=lambda u: mark_post_sent(u),
                             on_status_update=on_poll_stage,
-                            post_offset=b_idx * _POLL_DIRECT_CHUNK,
-                            overall_total=len(new_posts),
-                            inter_video_delay=_adaptive_post_delay(len(new_posts)),
+                            post_offset=dispatched_offset,
+                            overall_total=batch_overall,
+                            inter_video_delay=_adaptive_post_delay(batch_overall),
                         )
+                        dispatched_offset += len(actionable_details)
                         sent_count += int(run_res.get("posts_succeeded", 0))
                         failed_count += int(run_res.get("posts_failed", 0))
+                        ignored_count += int(run_res.get("posts_ignored", 0))
                         direct_videos += int(run_res.get("videos_uploaded", 0))
                         direct_skipped += int(run_res.get("videos_skipped", 0))
                         if run_res.get("cancelled") or cancel_ev.is_set():
@@ -630,6 +655,7 @@ async def poll_new_posts(context) -> None:
                         pass
 
             duration_s = time.monotonic() - t0
+            actionable_total = max(sent_count, len(new_posts) - ignored_count)
             if was_cancelled:
                 record_poll_result(
                     status="error",
@@ -641,7 +667,7 @@ async def poll_new_posts(context) -> None:
                     await _call_with_retry_after(
                         lambda: bot.send_message(
                             chat_id=target_chat_id,
-                            text=f"<blockquote>🛑 <b>Polling Stopped</b> • {direct_videos} video(s) uploaded ({sent_count}/{len(new_posts)} posts)</blockquote>",
+                            text=f"<blockquote>🛑 <b>Polling Stopped</b> • {direct_videos} video(s) uploaded ({sent_count}/{actionable_total} posts)</blockquote>",
                             parse_mode=ParseMode.HTML,
                         )
                     )
@@ -669,18 +695,21 @@ async def poll_new_posts(context) -> None:
                     bot,
                     target_chat_id,
                     sent_count=sent_count,
-                    total_found=len(new_posts),
+                    total_found=actionable_total,
                     is_catchup=is_catchup,
                     last_poll_dt=last_poll_dt,
                     run_start=run_start,
                     direct_videos=direct_videos,
                     direct_skipped=direct_skipped,
                 )
+            elif ignored_count:
+                logger.info(f"Polling: silently ignored {ignored_count} post(s) with no supported links.")
             return
 
         update_poll_runtime(stage="Delivering Mode-1 posts", total_posts=len(new_posts))
-        sent_count, failed_count = await _deliver_poll_batch(bot, target_chat_id, new_posts)
+        sent_count, failed_count, ignored_count = await _deliver_poll_batch(bot, target_chat_id, new_posts)
         duration_s = time.monotonic() - t0
+        actionable_total = max(sent_count, len(new_posts) - ignored_count)
 
         if sent_count == 0 and failed_count > 0:
             record_poll_result(
@@ -702,11 +731,13 @@ async def poll_new_posts(context) -> None:
                 bot,
                 target_chat_id,
                 sent_count=sent_count,
-                total_found=len(new_posts),
+                total_found=actionable_total,
                 is_catchup=is_catchup,
                 last_poll_dt=last_poll_dt,
                 run_start=run_start,
             )
+        elif ignored_count:
+            logger.info(f"Polling: silently ignored {ignored_count} post(s) with no supported links.")
 
     except Exception as e:
         duration_s = time.monotonic() - t0

@@ -527,7 +527,7 @@ def _get_provider_key(url: str) -> str | None:
     if domain.startswith("www."):
         domain = domain[4:]
 
-    if any(_is_domain_match(domain, excl) or excl in domain for excl in EXCLUDED_STREAMING_DOMAINS):
+    if any(_is_domain_match(domain, excl) for excl in EXCLUDED_STREAMING_DOMAINS):
         return None
 
     for provider, rules in STREAMING_PROVIDERS.items():

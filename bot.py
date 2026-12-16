@@ -354,23 +354,27 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         m1_outcome = {"outcome": "done", "done_ok": 0, "skipped": 0, "error": ""}
         try:
             details = await asyncio.to_thread(get_post_details, url, priority=priority)
-            update_manual_status(
-                chat_id,
-                source=details.get("title") or url,
-                post_title=details.get("title") or "",
-                stage="Sending poster",
-                current_post=1,
-            )
-            await send_formatted_post(
-                context.bot,
-                chat_id,
-                details,
-                mode=mode,
-                reply_to_message_id=reply_to,
-            )
-            m1_outcome["done_ok"] = 1
-            # Ephemeral progress cleanup: delete status message after post card delivery
-            await delete_message_safe(status_msg)
+            if not (details.get("streaming_links") or details.get("all_grouped")):
+                logger.info(f"Ignoring single post without supported links: {url}")
+                await delete_message_safe(status_msg)
+            else:
+                update_manual_status(
+                    chat_id,
+                    source=details.get("title") or url,
+                    post_title=details.get("title") or "",
+                    stage="Sending poster",
+                    current_post=1,
+                )
+                await send_formatted_post(
+                    context.bot,
+                    chat_id,
+                    details,
+                    mode=mode,
+                    reply_to_message_id=reply_to,
+                )
+                m1_outcome["done_ok"] = 1
+                # Ephemeral progress cleanup: delete status message after post card delivery
+                await delete_message_safe(status_msg)
         except Exception as e:
             m1_outcome["outcome"] = "error"
             m1_outcome["error"] = str(e)[:180]
