@@ -46,9 +46,13 @@ from storage import (
 )
 from transfer_coordinator import (
     acquire_direct_slot,
+    finish_poll_runtime,
     is_direct_busy,
     register_poll_cancel,
+    start_poll_runtime,
     unregister_poll_cancel,
+    update_active_direct_info,
+    update_poll_runtime,
 )
 from time_filters import make_catchup_filter, now_ist, parse_iso_to_ist
 from formatter import (
@@ -472,6 +476,7 @@ async def poll_new_posts(context) -> None:
 
     logger.info("Polling started: checking for new posts...")
     poll_scope = str(state.get("scope") or POLL_SCOPE or "site").lower()
+    start_poll_runtime("Checking posts", target_chat_id=target_chat_id)
 
     try:
         if last_poll_dt is not None:
@@ -525,9 +530,13 @@ async def poll_new_posts(context) -> None:
 
             cancel_ev = asyncio.Event()
             register_poll_cancel(cancel_ev, target_chat_id)
+            update_poll_runtime(
+                stage="Waiting for current post" if is_direct_busy() else "Gathering links",
+                total_posts=len(new_posts),
+            )
             queued_txt = (
                 f"<blockquote>⏳ <b>Poll • Direct Mode</b>\n"
-                f"📦 Found <code>{len(new_posts)}</code> post(s) — waiting for active manual job...</blockquote>"
+                f"📦 Found <code>{len(new_posts)}</code> post(s) — auto-pausing manual job after current post...</blockquote>"
                 if is_direct_busy()
                 else f"<blockquote>📦 <b>Poll • Direct Mode</b>\n⏳ Preparing {len(new_posts)} post(s)...</blockquote>"
             )
@@ -585,6 +594,22 @@ async def poll_new_posts(context) -> None:
                             continue
 
                         b_tag = f" ({b_idx + 1}/{len(batches)})" if len(batches) > 1 else ""
+                        update_poll_runtime(stage="Processing direct transfers")
+
+                        def _on_poll_stage(st: str, p_title: str, cur_p: int, tot_p: int) -> None:
+                            update_active_direct_info(
+                                stage=st,
+                                post_title=p_title,
+                                current_post=cur_p,
+                                total_posts=tot_p,
+                            )
+                            update_poll_runtime(
+                                stage=st,
+                                post_title=p_title,
+                                current_post=cur_p,
+                                total_posts=tot_p,
+                            )
+
                         run_res = await run_direct_job(
                             bot,
                             target_chat_id,
@@ -595,6 +620,9 @@ async def poll_new_posts(context) -> None:
                             reply_markup=build_stop_keyboard(),
                             cancel_check=lambda: cancel_ev.is_set(),
                             on_post_done=lambda u, up, fail: mark_post_sent(u),
+                            on_status_update=_on_poll_stage,
+                            post_offset=b_idx * _POLL_DIRECT_CHUNK,
+                            overall_total=len(new_posts),
                             inter_video_delay=_adaptive_post_delay(len(new_posts)),
                         )
                         sent_count += int(run_res.get("posts_succeeded", 0))
@@ -663,6 +691,7 @@ async def poll_new_posts(context) -> None:
                 )
             return
 
+        update_poll_runtime(stage="Delivering Mode-1 posts", total_posts=len(new_posts))
         sent_count, failed_count = await _deliver_poll_batch(bot, target_chat_id, new_posts)
         duration_s = time.monotonic() - t0
 
@@ -713,6 +742,7 @@ async def poll_new_posts(context) -> None:
         except TelegramError:
             pass
     finally:
+        finish_poll_runtime()
         _poll_running = False
 
 

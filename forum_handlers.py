@@ -62,8 +62,14 @@ from time_filters import (
 )
 from transfer_coordinator import (
     acquire_manual_direct_slot,
+    finish_manual_status,
     is_direct_busy,
+    is_polling_pending,
     request_stop_polling_jobs,
+    start_manual_status,
+    update_active_direct_info,
+    update_manual_status,
+    wait_for_polling_idle,
 )
 
 logger = logging.getLogger(__name__)
@@ -584,6 +590,10 @@ async def execute_filtered_scrape(
         async def _edit():
             if scan_done or is_scrape_cancelled(chat_id):
                 return
+            update_manual_status(
+                chat_id,
+                stage=f"Scanning page {page}/{max_pages} ({found} found)",
+            )
             await _edit_message_safe(
                 status_msg,
                 f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n"
@@ -597,6 +607,23 @@ async def execute_filtered_scrape(
     mode = settings["mode"]
     priority = settings["priority"]
     cancel_fn = lambda cid=chat_id: is_scrape_cancelled(cid)
+    raw_forum_title = str(forum.get("title") or "Forum")
+    start_manual_status(
+        chat_id,
+        source=raw_forum_title,
+        filter_label=filter_spec.label,
+        mode=mode,
+        total_posts=len(resume_posts) if resume_posts is not None else 0,
+        stage="Resuming posts" if resume_posts is not None else "Scanning pages",
+    )
+    job_outcome = {
+        "outcome": "done",
+        "done_ok": 0,
+        "skipped": 0,
+        "videos_uploaded": 0,
+        "total": len(resume_posts) if resume_posts is not None else 0,
+        "error": "",
+    }
 
     try:
         if resume_posts is not None:
@@ -617,6 +644,7 @@ async def execute_filtered_scrape(
         scan_done = True
 
         if result.get("cancelled") or cancel_fn():
+            job_outcome["outcome"] = "stopped"
             text_out = _completion_with_filter_menu(
                 "<blockquote>🛑 <b>Scraping stopped.</b></blockquote>", forum
             )
@@ -627,6 +655,7 @@ async def execute_filtered_scrape(
         posts = result.get("posts") or []
         if not posts:
             clear_manual_job(chat_id)
+            job_outcome["outcome"] = "empty"
             text_out = _completion_with_filter_menu(
                 f"<blockquote>ℹ️ <b>No posts found</b> • <code>{label_esc}</code></blockquote>",
                 forum,
@@ -634,6 +663,9 @@ async def execute_filtered_scrape(
             await _edit_message_safe(status_msg, text_out, reply_markup=menu_markup)
             _activate_resurfaced_menu(context, chat_id, forum, getattr(status_msg, "message_id", None))
             return
+
+        job_outcome["total"] = len(posts)
+        update_manual_status(chat_id, total_posts=len(posts))
 
         if resume_posts is None:
             save_manual_job_checkpoint(
@@ -695,77 +727,174 @@ async def execute_filtered_scrape(
             v_up = 0
             v_skip = 0
             p_ok = 0
+            p_skip_posts = 0
             was_cancelled = False
             next_gather_task: asyncio.Task | None = None
             next_show_flag: list[bool] = [False]
 
+            def _on_direct_stage(st: str, p_title: str, cur_p: int, tot_p: int) -> None:
+                update_manual_status(
+                    chat_id,
+                    stage=st,
+                    post_title=p_title,
+                    current_post=cur_p,
+                    total_posts=tot_p,
+                    yielded=False,
+                )
+                update_active_direct_info(
+                    stage=st,
+                    post_title=p_title,
+                    current_post=cur_p,
+                    total_posts=tot_p,
+                )
+
+            def _mark_done_cb(u: str, up: int, fail: int) -> None:
+                nonlocal p_ok, v_up
+                p_ok += 1
+                v_up += int(up or 0)
+                mark_manual_job_post_done(chat_id, u, succeeded=True)
+                update_manual_status(chat_id, done_ok=p_ok, videos_uploaded=v_up)
+
+            def _mark_skip_cb(u: str) -> None:
+                nonlocal p_skip_posts
+                p_skip_posts += 1
+                mark_manual_job_post_done(chat_id, u, succeeded=False)
+                update_manual_status(chat_id, skipped=p_skip_posts)
+
             try:
-                if is_direct_busy():
-                    await _edit_message_safe(
-                        status_msg,
-                        f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n"
-                        "⌛ Waiting for active polling upload to finish...</blockquote>",
-                        reply_markup=build_stop_keyboard(),
-                    )
-                async with acquire_manual_direct_slot(
-                    chat_id, label=forum.get("title") or "Forum", is_cancelled_fn=cancel_fn
-                ):
-                    for b_idx, batch_posts in enumerate(batches):
-                        if cancel_fn():
-                            was_cancelled = True
-                            break
+                b_idx = 0
+                rem_details: list[dict] | None = None
+                rem_offset = 0
 
-                        if next_gather_task is not None:
-                            next_show_flag[0] = True
-                            cur_task = next_gather_task
-                            next_gather_task = None
-                            details_list, detail_errs = await cur_task
-                        else:
-                            details_list, detail_errs = await _gather_direct_batch(batch_posts, b_idx, [True])
-
-                        for err_url, err in detail_errs:
-                            logger.error(f"Failed to scrape {err_url}: {err}")
-                            if not cancel_fn():
-                                await _send_post_error(bot, chat_id, err_url)
-
-                        if cancel_fn():
-                            was_cancelled = True
-                            break
-
-                        # Gather next 10-post batch in background while current batch downloads & uploads
-                        if (b_idx + 1) < num_batches and not cancel_fn():
-                            next_show_flag = [False]
-                            next_gather_task = asyncio.create_task(
-                                _gather_direct_batch(batches[b_idx + 1], b_idx + 1, next_show_flag)
-                            )
-
-                        batch_label = (
-                            f"{filter_spec.label} ({b_idx + 1}/{num_batches})"
-                            if num_batches > 1
-                            else filter_spec.label
+                while b_idx < num_batches and not cancel_fn():
+                    if is_direct_busy() or is_polling_pending():
+                        wait_lbl = (
+                            "Waiting for polling to finish..."
+                            if is_polling_pending()
+                            else "Waiting for active transfer to finish..."
                         )
-                        if details_list:
-                            run_res = await run_direct_job(
-                                bot,
-                                chat_id,
-                                details_list,
-                                priority,
-                                label=batch_label,
-                                status_msg=status_msg,
-                                reply_markup=build_stop_keyboard(),
-                                cancel_check=cancel_fn,
-                                on_post_done=lambda u, up, fail: mark_manual_job_post_done(chat_id, u, succeeded=True),
-                                on_post_skip=lambda u: mark_manual_job_post_done(chat_id, u, succeeded=False),
-                            )
-                            v_up += run_res["videos_uploaded"]
-                            v_skip += run_res["videos_skipped"]
-                            p_ok += run_res["posts_succeeded"]
-                            if run_res.get("cancelled") or cancel_fn():
+                        update_manual_status(chat_id, stage=f"Queued ({wait_lbl[:-3]})", yielded=is_polling_pending())
+                        await _edit_message_safe(
+                            status_msg,
+                            f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n"
+                            f"⌛ {html.escape(wait_lbl)}</blockquote>",
+                            reply_markup=build_stop_keyboard(),
+                        )
+
+                    yielded_for_poll = False
+                    async with acquire_manual_direct_slot(
+                        chat_id, label=forum.get("title") or "Forum", is_cancelled_fn=cancel_fn
+                    ):
+                        while b_idx < num_batches:
+                            if cancel_fn():
                                 was_cancelled = True
                                 break
-                        for err_url, _ in detail_errs:
-                            if not cancel_fn():
-                                mark_manual_job_post_done(chat_id, err_url, succeeded=False)
+
+                            if rem_details is not None:
+                                details_list = rem_details
+                                cur_offset = rem_offset
+                                rem_details = None
+                            else:
+                                batch_posts = batches[b_idx]
+                                cur_offset = b_idx * _MODE2_STREAM_BATCH
+                                update_manual_status(chat_id, stage="Gathering links", yielded=False)
+                                if next_gather_task is not None:
+                                    next_show_flag[0] = True
+                                    cur_task = next_gather_task
+                                    next_gather_task = None
+                                    details_list, detail_errs = await cur_task
+                                else:
+                                    details_list, detail_errs = await _gather_direct_batch(
+                                        batch_posts, b_idx, [True]
+                                    )
+
+                                for err_url, err in detail_errs:
+                                    logger.error(f"Failed to scrape {err_url}: {err}")
+                                    if not cancel_fn():
+                                        p_skip_posts += 1
+                                        await _send_post_error(bot, chat_id, err_url)
+                                        mark_manual_job_post_done(chat_id, err_url, succeeded=False)
+                                        update_manual_status(chat_id, skipped=p_skip_posts)
+
+                                if cancel_fn():
+                                    was_cancelled = True
+                                    break
+
+                                # Gather next 10-post batch in background unless polling needs the slot next
+                                if (b_idx + 1) < num_batches and not cancel_fn() and not is_polling_pending():
+                                    next_show_flag = [False]
+                                    next_gather_task = asyncio.create_task(
+                                        _gather_direct_batch(batches[b_idx + 1], b_idx + 1, next_show_flag)
+                                    )
+
+                            batch_label = (
+                                f"{filter_spec.label} ({b_idx + 1}/{num_batches})"
+                                if num_batches > 1
+                                else filter_spec.label
+                            )
+                            if details_list:
+                                run_res = await run_direct_job(
+                                    bot,
+                                    chat_id,
+                                    details_list,
+                                    priority,
+                                    label=batch_label,
+                                    status_msg=status_msg,
+                                    reply_markup=build_stop_keyboard(),
+                                    cancel_check=cancel_fn,
+                                    on_post_done=_mark_done_cb,
+                                    on_post_skip=_mark_skip_cb,
+                                    on_status_update=_on_direct_stage,
+                                    should_yield_fn=is_polling_pending,
+                                    post_offset=cur_offset,
+                                    overall_total=total_posts,
+                                )
+                                v_skip += run_res["videos_skipped"]
+                                if run_res.get("cancelled") or cancel_fn():
+                                    was_cancelled = True
+                                    break
+                                if run_res.get("yielded"):
+                                    nxt = int(run_res.get("next_index") or len(details_list))
+                                    if nxt < len(details_list):
+                                        rem_details = details_list[nxt:]
+                                        rem_offset = cur_offset + nxt
+                                    else:
+                                        b_idx += 1
+                                    yielded_for_poll = True
+                                    break
+
+                            b_idx += 1
+                            if b_idx < num_batches and is_polling_pending() and not cancel_fn():
+                                yielded_for_poll = True
+                                break
+
+                    if was_cancelled or cancel_fn():
+                        break
+                    if yielded_for_poll and is_polling_pending():
+                        done_so_far = p_ok + p_skip_posts
+                        update_manual_status(
+                            chat_id,
+                            stage="Paused for polling (auto-resume)",
+                            yielded=True,
+                        )
+                        await _edit_message_safe(
+                            status_msg,
+                            f"<blockquote>⏸️ <b>Auto-paused for Polling</b>\n"
+                            f"📂 <b>{forum_title}</b> • <code>{done_so_far}/{total_posts}</code> done\n"
+                            "<i>Polling will finish first, then this job resumes automatically...</i></blockquote>",
+                            reply_markup=build_stop_keyboard(),
+                        )
+                        if not await wait_for_polling_idle(cancel_fn):
+                            was_cancelled = True
+                            break
+                        if b_idx < num_batches and not cancel_fn():
+                            update_manual_status(chat_id, stage="Resuming after polling", yielded=False)
+                            await _edit_message_safe(
+                                status_msg,
+                                f"<blockquote>♻️ <b>{forum_title}</b> • <code>{label_esc}</code>\n"
+                                "<i>Polling finished — resuming manual scrape...</i></blockquote>",
+                                reply_markup=build_stop_keyboard(),
+                            )
             except asyncio.CancelledError:
                 was_cancelled = True
             finally:
@@ -781,6 +910,14 @@ async def execute_filtered_scrape(
             await delete_message_safe(status_msg)
             if context is not None:
                 clear_ephemeral_tracking(context, chat_id)
+
+            job_outcome.update({
+                "outcome": "stopped" if (cancel_fn() or was_cancelled) else "done",
+                "done_ok": p_ok,
+                "skipped": p_skip_posts,
+                "videos_uploaded": v_up,
+                "total": total_posts,
+            })
 
             if cancel_fn() or was_cancelled:
                 summary = f"<blockquote>🛑 <b>Stopped</b> • {v_up} video(s) uploaded ({p_ok}/{len(posts)} posts)</blockquote>"
@@ -816,10 +953,12 @@ async def execute_filtered_scrape(
         )
 
         sent_count = 0
+        poster_skipped = 0
         sem = asyncio.Semaphore(_PREFETCH_CONCURRENCY)
         forum_title_raw = forum.get("title")
         total_posts = len(posts)
         post_delay = _adaptive_post_delay(total_posts)
+        update_manual_status(chat_id, stage="Sending posters", total_posts=total_posts)
 
         for batch_start in range(0, total_posts, _MODE1_STREAM_BATCH):
             if cancel_fn():
@@ -841,6 +980,13 @@ async def execute_filtered_scrape(
                 for offset_idx, task in enumerate(fetch_tasks):
                     if cancel_fn():
                         break
+                    global_idx = batch_start + offset_idx
+                    update_manual_status(
+                        chat_id,
+                        stage="Sending posters",
+                        current_post=global_idx + 1,
+                        post_title=str(batch_posts[offset_idx].get("title") or ""),
+                    )
                     bundle = await task
                     if cancel_fn() or bundle.get("cancelled"):
                         break
@@ -858,12 +1004,14 @@ async def execute_filtered_scrape(
                         )
                         sent_count += 1
                         mark_manual_job_post_done(chat_id, bundle["url"], succeeded=True)
+                        update_manual_status(chat_id, done_ok=sent_count)
                     except Exception as e:
                         logger.error(f"Failed to process {bundle['url']}: {e}")
                         if not cancel_fn():
+                            poster_skipped += 1
                             mark_manual_job_post_done(chat_id, bundle["url"], succeeded=False)
+                            update_manual_status(chat_id, skipped=poster_skipped)
                             await _send_post_error(bot, chat_id, bundle["url"])
-                    global_idx = batch_start + offset_idx
                     if global_idx < total_posts - 1 and not cancel_fn():
                         await asyncio.sleep(post_delay)
             finally:
@@ -878,6 +1026,13 @@ async def execute_filtered_scrape(
         await delete_message_safe(status_msg)
         if context is not None:
             clear_ephemeral_tracking(context, chat_id)
+
+        job_outcome.update({
+            "outcome": "stopped" if cancel_fn() else "done",
+            "done_ok": sent_count,
+            "skipped": poster_skipped,
+            "total": total_posts,
+        })
 
         if cancel_fn():
             summary = f"<blockquote>🛑 <b>Stopped</b> • {sent_count}/{len(posts)} delivered</blockquote>"
@@ -903,6 +1058,8 @@ async def execute_filtered_scrape(
 
     except Exception as e:
         scan_done = True
+        job_outcome["outcome"] = "error"
+        job_outcome["error"] = str(e)[:180]
         if context is not None:
             clear_ephemeral_tracking(context, chat_id)
         logger.exception(f"Filtered scrape failed: {e}")
@@ -914,6 +1071,15 @@ async def execute_filtered_scrape(
         except TelegramError:
             pass
     finally:
+        finish_manual_status(
+            chat_id,
+            outcome=job_outcome["outcome"],
+            done_ok=job_outcome["done_ok"],
+            skipped=job_outcome["skipped"],
+            videos_uploaded=job_outcome["videos_uploaded"],
+            total_posts=job_outcome["total"],
+            error=job_outcome["error"],
+        )
         end_scrape(chat_id)
 
 

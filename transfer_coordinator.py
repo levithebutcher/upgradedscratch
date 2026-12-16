@@ -19,6 +19,15 @@ _active_direct_job: dict | None = None
 _poll_cancel_events: set[asyncio.Event] = set()
 _poll_target_by_event: dict[asyncio.Event, str] = {}
 
+_polling_pending: int = 0
+_polling_idle_event: asyncio.Event | None = None
+_polling_idle_loop = None
+
+_poll_runtime: dict | None = None
+_manual_jobs: dict[str, dict] = {}
+_last_manual_by_chat: dict[str, dict] = {}
+_last_manual_global: dict | None = None
+
 
 def _get_direct_lock() -> asyncio.Lock:
     global _direct_lock, _direct_lock_loop
@@ -29,6 +38,37 @@ def _get_direct_lock() -> asyncio.Lock:
     return _direct_lock
 
 
+def _get_polling_idle_event() -> asyncio.Event:
+    global _polling_idle_event, _polling_idle_loop
+    loop = asyncio.get_running_loop()
+    if _polling_idle_event is None or _polling_idle_loop is not loop:
+        _polling_idle_event = asyncio.Event()
+        _polling_idle_loop = loop
+        if _polling_pending <= 0:
+            _polling_idle_event.set()
+    return _polling_idle_event
+
+
+def is_polling_pending() -> bool:
+    """Return True while background polling is queued or holding the transfer slot."""
+    return _polling_pending > 0
+
+
+async def wait_for_polling_idle(is_cancelled_fn=None) -> bool:
+    """Wait until queued/active polling transfers finish; return False if cancelled."""
+    while is_polling_pending():
+        if is_cancelled_fn and is_cancelled_fn():
+            return False
+        ev = _get_polling_idle_event()
+        if not is_polling_pending():
+            break
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=0.4)
+        except asyncio.TimeoutError:
+            pass
+    return not (is_cancelled_fn and is_cancelled_fn())
+
+
 def is_direct_busy() -> bool:
     """Return True if either a manual or polling direct job currently holds the transfer lock."""
     return _active_direct_job is not None
@@ -37,6 +77,125 @@ def is_direct_busy() -> bool:
 def get_active_direct_info() -> dict | None:
     """Return snapshot of the active direct transfer job, or None."""
     return dict(_active_direct_job) if _active_direct_job else None
+
+
+def update_active_direct_info(**fields) -> None:
+    """Update live telemetry fields on the active direct transfer job."""
+    if _active_direct_job is not None:
+        _active_direct_job.update(fields)
+
+
+def start_poll_runtime(stage: str = "Checking posts", *, target_chat_id: int | str = "") -> None:
+    global _poll_runtime
+    _poll_runtime = {
+        "stage": str(stage),
+        "target_chat_id": str(target_chat_id),
+        "started_mono": time.monotonic(),
+        "total_posts": 0,
+        "current_post": 0,
+        "post_title": "",
+    }
+
+
+def update_poll_runtime(**fields) -> None:
+    if _poll_runtime is not None:
+        _poll_runtime.update(fields)
+
+
+def finish_poll_runtime() -> None:
+    global _poll_runtime
+    _poll_runtime = None
+
+
+def get_poll_runtime() -> dict | None:
+    return dict(_poll_runtime) if _poll_runtime else None
+
+
+def start_manual_status(
+    chat_id: int | str,
+    *,
+    source: str,
+    filter_label: str = "",
+    mode: str = "poster",
+    total_posts: int = 0,
+    stage: str = "Starting",
+) -> None:
+    now_mono = time.monotonic()
+    _manual_jobs[str(chat_id)] = {
+        "chat_id": str(chat_id),
+        "source": str(source or "Scrape"),
+        "filter_label": str(filter_label or ""),
+        "mode": str(mode or "poster"),
+        "stage": str(stage),
+        "total_posts": int(total_posts or 0),
+        "current_post": 0,
+        "post_title": "",
+        "done_ok": 0,
+        "skipped": 0,
+        "videos_uploaded": 0,
+        "yielded": False,
+        "started_mono": now_mono,
+        "updated_mono": now_mono,
+    }
+
+
+def update_manual_status(chat_id: int | str, **fields) -> None:
+    job = _manual_jobs.get(str(chat_id))
+    if job is not None:
+        job.update(fields)
+        job["updated_mono"] = time.monotonic()
+
+
+def finish_manual_status(
+    chat_id: int | str,
+    *,
+    outcome: str = "done",
+    done_ok: int | None = None,
+    skipped: int | None = None,
+    videos_uploaded: int | None = None,
+    total_posts: int | None = None,
+    error: str = "",
+) -> None:
+    global _last_manual_global
+    ckey = str(chat_id)
+    job = _manual_jobs.pop(ckey, None)
+    if job is None:
+        return
+    now_mono = time.monotonic()
+    if done_ok is not None:
+        job["done_ok"] = int(done_ok)
+    if skipped is not None:
+        job["skipped"] = int(skipped)
+    if videos_uploaded is not None:
+        job["videos_uploaded"] = int(videos_uploaded)
+    if total_posts is not None:
+        job["total_posts"] = int(total_posts)
+    snap = dict(job)
+    snap["outcome"] = str(outcome)
+    snap["error"] = str(error or "")
+    snap["duration_s"] = max(0.0, now_mono - float(job.get("started_mono") or now_mono))
+    snap["finished_at"] = time.time()
+    snap["finished_mono"] = now_mono
+    _last_manual_by_chat[ckey] = snap
+    _last_manual_global = snap
+
+
+def get_manual_status(chat_id: int | str) -> dict | None:
+    job = _manual_jobs.get(str(chat_id))
+    return dict(job) if job else None
+
+
+def list_active_manual_statuses() -> list[dict]:
+    return [dict(v) for v in _manual_jobs.values()]
+
+
+def get_last_manual_status(chat_id: int | str | None = None) -> dict | None:
+    if chat_id is not None:
+        snap = _last_manual_by_chat.get(str(chat_id))
+        if snap:
+            return dict(snap)
+        return None
+    return dict(_last_manual_global) if _last_manual_global else None
 
 
 def register_poll_cancel(cancel_event: asyncio.Event, target_chat_id: int | str) -> None:
@@ -70,11 +229,16 @@ async def acquire_direct_slot(
     label: str = "",
     cancel_event: asyncio.Event | None = None,
 ):
-    """Acquire exclusive FIFO transfer slot with instant cancellation while queued."""
-    global _active_direct_job
+    """Acquire exclusive FIFO transfer slot with instant cancellation and polling priority."""
+    global _active_direct_job, _polling_pending
     lock = _get_direct_lock()
     if cancel_event is not None and cancel_event.is_set():
         raise asyncio.CancelledError("Cancelled before acquiring transfer slot")
+
+    is_poll = kind == "polling"
+    if is_poll:
+        _polling_pending += 1
+        _get_polling_idle_event().clear()
 
     acquired = False
     try:
@@ -108,6 +272,10 @@ async def acquire_direct_slot(
             "kind": kind,
             "chat_id": str(chat_id),
             "label": label,
+            "stage": "Active",
+            "current_post": 0,
+            "total_posts": 0,
+            "post_title": "",
             "started_at": time.monotonic(),
         }
         yield
@@ -116,6 +284,10 @@ async def acquire_direct_slot(
             _active_direct_job = None
         if acquired and lock.locked():
             lock.release()
+        if is_poll:
+            _polling_pending = max(0, _polling_pending - 1)
+            if _polling_pending == 0:
+                _get_polling_idle_event().set()
 
 
 @asynccontextmanager
@@ -125,7 +297,11 @@ async def acquire_manual_direct_slot(
     label: str = "",
     is_cancelled_fn=None,
 ):
-    """Acquire FIFO transfer slot for manual scrapes with /stop cancellation while queued."""
+    """Acquire FIFO transfer slot for manual scrapes, yielding to pending polling first."""
+    ok_idle = await wait_for_polling_idle(is_cancelled_fn)
+    if not ok_idle:
+        raise asyncio.CancelledError("Cancelled while waiting for polling")
+
     cancel_ev = asyncio.Event()
 
     async def _watch():

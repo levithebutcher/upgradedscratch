@@ -84,7 +84,15 @@ from forum_handlers import (
 from keyboards import build_stop_keyboard
 from media_engine.mtproto_uploader import close_mtproto_client
 from media_engine.staging import clean_stale_direct_jobs
-from transfer_coordinator import acquire_manual_direct_slot, is_direct_busy
+from transfer_coordinator import (
+    acquire_manual_direct_slot,
+    finish_manual_status,
+    is_direct_busy,
+    is_polling_pending,
+    start_manual_status,
+    update_active_direct_info,
+    update_manual_status,
+)
 
 # ===============================================================
 # LOGGING SETUP (Console + Rotating bot.log)
@@ -246,9 +254,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await cleanup_ephemeral_msg(context, chat_id)
             start_scrape(chat_id)
+            start_manual_status(
+                chat_id,
+                source=url,
+                filter_label="Single Post",
+                mode="direct",
+                total_posts=1,
+                stage="Queued (polling finishing)" if (is_direct_busy() or is_polling_pending()) else "Extracting links",
+            )
             init_txt = (
                 "<blockquote>⌛ Active polling upload finishing first — queued next...</blockquote>"
-                if is_direct_busy()
+                if (is_direct_busy() or is_polling_pending())
                 else "<blockquote>⏳ Extracting priority links on server...</blockquote>"
             )
             status_msg = await message.reply_text(
@@ -257,34 +273,63 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=build_stop_keyboard(),
             )
             cancel_fn = lambda cid=chat_id: is_scrape_cancelled(cid)
+            topic_outcome = {"outcome": "done", "done_ok": 0, "skipped": 0, "videos_uploaded": 0, "error": ""}
+
+            def _on_topic_stage(st: str, p_title: str, cur_p: int, tot_p: int) -> None:
+                update_manual_status(
+                    chat_id,
+                    stage=st,
+                    post_title=p_title,
+                    current_post=cur_p,
+                    total_posts=tot_p,
+                )
+                update_active_direct_info(
+                    stage=st,
+                    post_title=p_title,
+                    current_post=cur_p,
+                    total_posts=tot_p,
+                )
+
             try:
                 details = await asyncio.to_thread(get_post_details, url, priority=priority)
+                topic_title = details.get("title") or url
+                update_manual_status(chat_id, source=topic_title, post_title=topic_title)
+                if is_direct_busy() or is_polling_pending():
+                    update_manual_status(chat_id, stage="Queued (polling finishing)")
                 async with acquire_manual_direct_slot(
-                    chat_id, label=details.get("title", ""), is_cancelled_fn=cancel_fn
+                    chat_id, label=topic_title, is_cancelled_fn=cancel_fn
                 ):
                     run_res = await run_direct_job(
                         context.bot,
                         chat_id,
                         [details],
                         priority,
-                        label=details.get("title", ""),
+                        label=topic_title,
                         status_msg=status_msg,
                         reply_markup=build_stop_keyboard(),
                         cancel_check=cancel_fn,
+                        on_status_update=_on_topic_stage,
                     )
+                topic_outcome["done_ok"] = int(run_res.get("posts_succeeded", 0))
+                topic_outcome["skipped"] = int(run_res.get("posts_failed", 0))
+                topic_outcome["videos_uploaded"] = int(run_res.get("videos_uploaded", 0))
                 await delete_message_safe(status_msg)
                 if run_res.get("cancelled") or cancel_fn():
+                    topic_outcome["outcome"] = "stopped"
                     await message.reply_text(
                         f"<blockquote>🛑 <b>Stopped</b> • {run_res['videos_uploaded']} video(s) uploaded.</blockquote>",
                         parse_mode=ParseMode.HTML,
                     )
             except asyncio.CancelledError:
+                topic_outcome["outcome"] = "stopped"
                 await delete_message_safe(status_msg)
                 await message.reply_text(
                     "<blockquote>🛑 <b>Stopped</b> • Cancelled while queued.</blockquote>",
                     parse_mode=ParseMode.HTML,
                 )
             except Exception as e:
+                topic_outcome["outcome"] = "error"
+                topic_outcome["error"] = str(e)[:180]
                 logger.exception(f"Direct post upload failed: {e}")
                 try:
                     await status_msg.edit_text(
@@ -294,17 +339,42 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except Exception:
                     pass
             finally:
+                finish_manual_status(
+                    chat_id,
+                    outcome=topic_outcome["outcome"],
+                    done_ok=topic_outcome["done_ok"],
+                    skipped=topic_outcome["skipped"],
+                    videos_uploaded=topic_outcome["videos_uploaded"],
+                    total_posts=1,
+                    error=topic_outcome["error"],
+                )
                 end_scrape(chat_id)
             return
 
         if not is_chat_busy(chat_id):
             await cleanup_ephemeral_msg(context, chat_id)
+        start_manual_status(
+            chat_id,
+            source=url,
+            filter_label="Single Post",
+            mode=mode,
+            total_posts=1,
+            stage="Extracting links",
+        )
         status_msg = await message.reply_text(
             "<blockquote>⏳ Extracting links...</blockquote>",
             parse_mode=ParseMode.HTML,
         )
+        m1_outcome = {"outcome": "done", "done_ok": 0, "skipped": 0, "error": ""}
         try:
             details = await asyncio.to_thread(get_post_details, url, priority=priority)
+            update_manual_status(
+                chat_id,
+                source=details.get("title") or url,
+                post_title=details.get("title") or "",
+                stage="Sending poster",
+                current_post=1,
+            )
             await send_formatted_post(
                 context.bot,
                 chat_id,
@@ -312,9 +382,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 mode=mode,
                 reply_to_message_id=reply_to,
             )
+            m1_outcome["done_ok"] = 1
             # Ephemeral progress cleanup: delete status message after post card delivery
             await delete_message_safe(status_msg)
         except Exception as e:
+            m1_outcome["outcome"] = "error"
+            m1_outcome["error"] = str(e)[:180]
             logger.exception(f"Post scrape failed: {e}")
             try:
                 await status_msg.edit_text(
@@ -323,6 +396,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             except Exception:
                 pass
+        finally:
+            finish_manual_status(
+                chat_id,
+                outcome=m1_outcome["outcome"],
+                done_ok=m1_outcome["done_ok"],
+                skipped=m1_outcome["skipped"],
+                total_posts=1,
+                error=m1_outcome["error"],
+            )
 
     # ============ Case 2: Forum page link (/forum/) ============
     elif is_forum_url(url):

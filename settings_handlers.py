@@ -8,6 +8,7 @@ from datetime import timezone
 import html
 import logging
 import re
+import time
 
 from telegram import Update
 from telegram.constants import ParseMode
@@ -34,6 +35,13 @@ from storage import (
     set_user_priority,
 )
 from time_filters import IST, now_ist, parse_iso_to_ist
+from transfer_coordinator import (
+    get_active_direct_info,
+    get_last_manual_status,
+    get_manual_status,
+    get_poll_runtime,
+    list_active_manual_statuses,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +198,118 @@ def _fmt_dt_short(dt_ist) -> str:
     return dt_ist.strftime("%d %b, %I:%M %p").replace(", 0", ", ") + " IST"
 
 
+def _fmt_stage_desc(stage: str, current: int, total: int, title: str = "") -> str:
+    """Format a compact live stage + post progress description."""
+    desc = f"{stage} {current}/{total}" if (total > 0 and current > 0) else stage
+    if title:
+        desc += f" • {title[:30]}"
+    return desc
+
+
+def _append_active_poll_line(lines: list[str], chat_id: int | str, user_id: int, target: str | int | None) -> None:
+    """Append live polling transfer/check status when caller may view polling state."""
+    if not (is_admin(user_id) or (target is not None and str(chat_id) == str(target))):
+        return
+    poll_rt = get_poll_runtime()
+    active_tx = get_active_direct_info()
+    is_tx_poll = bool(active_tx and active_tx.get("kind") == "polling")
+    if poll_rt is None and not is_tx_poll:
+        return
+
+    src = active_tx if is_tx_poll else poll_rt
+    started = float((active_tx.get("started_at") if is_tx_poll else poll_rt.get("started_mono")) or time.monotonic())
+    elapsed = _fmt_duration_short(max(0.0, time.monotonic() - started))
+    desc = _fmt_stage_desc(
+        str(src.get("stage") or "Running"),
+        int(src.get("current_post") or 0),
+        int(src.get("total_posts") or 0),
+        str(src.get("post_title") or ""),
+    )
+    lines.append(f"• Active Poll: <code>🔄 {html.escape(desc)} ({elapsed})</code>")
+
+
+def _append_manual_status_lines(lines: list[str], chat_id: int | str, user_id: int):
+    """Append active, interrupted, or last completed manual scrape status; return optional markup."""
+    active_manual = get_manual_status(chat_id)
+    diff_chat = False
+    if active_manual is None and is_admin(user_id):
+        all_manual = list_active_manual_statuses()
+        if all_manual:
+            active_manual = all_manual[0]
+            diff_chat = str(active_manual.get("chat_id")) != str(chat_id)
+
+    if active_manual is not None:
+        elapsed_str = _fmt_duration_short(
+            max(0.0, time.monotonic() - float(active_manual.get("started_mono") or time.monotonic()))
+        )
+        run_state = "⏸️ Paused for Polling" if active_manual.get("yielded") else "Running"
+        m_mode = str(active_manual.get("mode") or "poster")
+        src = str(active_manual.get("source") or "Scrape")[:42]
+        flbl = str(active_manual.get("filter_label") or "")
+        src_line = f"{html.escape(src)}" + (f" • <code>{html.escape(flbl)}</code>" if flbl else "")
+
+        lines.append("───────────────")
+        lines.append(f"⚙️ <b>Manual Job:</b> <code>{run_state} ({html.escape(m_mode)})</code>")
+        lines.append(f"• Source: {src_line}")
+        if diff_chat:
+            lines.append(f"• Chat: <code>{html.escape(str(active_manual.get('chat_id')))}</code>")
+
+        cur_p = int(active_manual.get("current_post") or 0)
+        tot_p = int(active_manual.get("total_posts") or 0)
+        stg_desc = _fmt_stage_desc(
+            str(active_manual.get("stage") or "Working"),
+            cur_p,
+            tot_p,
+            str(active_manual.get("post_title") or ""),
+        )
+        lines.append(f"• Stage: <code>{html.escape(stg_desc)} ({elapsed_str})</code>")
+
+        done_ok = int(active_manual.get("done_ok") or 0)
+        skipped = int(active_manual.get("skipped") or 0)
+        v_up = int(active_manual.get("videos_uploaded") or 0)
+        if tot_p > 0 or done_ok or skipped or v_up:
+            prog_parts = [f"{done_ok} ok"]
+            if skipped:
+                prog_parts.append(f"{skipped} skipped")
+            if v_up:
+                prog_parts.append(f"{v_up} vid(s)")
+            if tot_p > 0:
+                prog_parts.append(f"{max(0, tot_p - (done_ok + skipped))} left")
+            lines.append(f"• Progress: <code>{' • '.join(prog_parts)}</code>")
+        return None
+
+    pending_job = get_manual_job(chat_id)
+    if pending_job and pending_job.get("pending"):
+        rem_n = len(pending_job["pending"])
+        tot_n = int(pending_job.get("total") or rem_n)
+        f_lbl = (pending_job.get("filter_spec") or {}).get("label") or "Manual Scrape"
+        f_name = (pending_job.get("forum") or {}).get("title") or "Forum"
+        lines.append(
+            f"• Paused Job: <code>{rem_n}/{tot_n} left</code> • <i>{html.escape(str(f_name))}</i> "
+            f"(<code>{html.escape(str(f_lbl))}</code>)"
+        )
+        return build_resume_job_keyboard(chat_id)
+
+    last_manual = get_last_manual_status(chat_id)
+    if last_manual is None and is_admin(user_id):
+        last_manual = get_last_manual_status(None)
+    if last_manual is not None:
+        icon_map = {"done": "✅", "stopped": "🛑", "error": "❌", "empty": "ℹ️"}
+        icon = icon_map.get(str(last_manual.get("outcome")), "ℹ️")
+        ago_s = max(0.0, time.monotonic() - float(last_manual.get("finished_mono") or time.monotonic()))
+        src_short = str(last_manual.get("source") or "Scrape")[:30]
+        d_ok = int(last_manual.get("done_ok") or 0)
+        d_sk = int(last_manual.get("skipped") or 0)
+        tot_m = int(last_manual.get("total_posts") or 0)
+        cnt_txt = f"{d_ok}/{tot_m}" if tot_m > 0 else f"{d_ok} ok"
+        if d_sk:
+            cnt_txt += f", {d_sk} skipped"
+        lines.append(
+            f"• Last Manual: <code>{icon} {html.escape(src_short)} ({cnt_txt} • {_fmt_duration_short(ago_s)} ago)</code>"
+        )
+    return None
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
@@ -207,6 +327,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     ]
     if is_admin(user.id):
         lines.append(f"• Target: <code>{html.escape(str(target or 'Not set'))}</code>")
+
+    _append_active_poll_line(lines, message.chat_id, user.id, target)
 
     last_success_dt = parse_iso_to_ist(state.get("last_success_at"))
     checkpoint_dt = parse_iso_to_ist(state.get("last_poll_at"))
@@ -252,18 +374,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     today_sent, total_tracked = get_sent_stats()
     lines.append(f"• Tracked: <code>{today_sent} today • {total_tracked} total</code>")
 
-    pending_job = get_manual_job(message.chat_id)
-    markup = None
-    if pending_job and pending_job.get("pending"):
-        rem_n = len(pending_job["pending"])
-        tot_n = int(pending_job.get("total") or rem_n)
-        f_lbl = (pending_job.get("filter_spec") or {}).get("label") or "Manual Scrape"
-        f_name = (pending_job.get("forum") or {}).get("title") or "Forum"
-        lines.append(
-            f"• Paused Job: <code>{rem_n}/{tot_n} left</code> • <i>{html.escape(str(f_name))}</i> "
-            f"(<code>{html.escape(str(f_lbl))}</code>)"
-        )
-        markup = build_resume_job_keyboard(message.chat_id)
+    markup = _append_manual_status_lines(lines, message.chat_id, user.id)
 
     await message.reply_text(
         "<blockquote>" + "\n".join(lines) + "</blockquote>",

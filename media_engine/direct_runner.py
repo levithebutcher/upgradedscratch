@@ -84,16 +84,25 @@ class ProgressCard:
         status_msg=None,
         reply_markup=None,
         interval: float = _PROGRESS_MIN_INTERVAL,
+        on_stage: Callable[[str, str, int, int], None] | None = None,
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
         self.status_msg = status_msg
         self.reply_markup = reply_markup
         self.interval = interval
+        self.on_stage = on_stage
         self._last_edit_ts = 0.0
         self._last_text = ""
         self._stage_start_ts = time.monotonic()
         self._lock = asyncio.Lock()
+
+    def emit_stage(self, stage_label: str, title: str, post_idx: int, total_posts: int) -> None:
+        if self.on_stage is not None:
+            try:
+                self.on_stage(stage_label, title or "", int(post_idx or 0), int(total_posts or 0))
+            except Exception:
+                pass
 
     def reset_stage_clock(self) -> None:
         self._stage_start_ts = time.monotonic()
@@ -140,6 +149,7 @@ class ProgressCard:
         current: int,
         total: int,
     ) -> None:
+        self.emit_stage(stage_label, title, post_idx, total_posts)
         now = time.monotonic()
         if (now - self._last_edit_ts) < self.interval:
             return
@@ -281,6 +291,7 @@ async def _flush_video_batch(
 
     try:
         card.reset_stage_clock()
+        card.emit_stage("Uploading" if count == 1 else "Uploading Group", title, post_num, total_posts)
         if count == 1:
             await card.set_text(
                 f"<blockquote>📤 <b>ButcherScraper • Uploading</b>\n"
@@ -472,6 +483,7 @@ async def _prepare_link_chunk(
                     dl_clock_started[0] = True
                     if ui_enabled[0]:
                         card.reset_stage_clock()
+                        card.emit_stage("Downloading", title, post_num, total_posts)
 
                 async def _dl_prog(cur: int, tot: int):
                     chunk_prog[v_idx] = (int(cur or 0), int(tot or 0))
@@ -824,18 +836,29 @@ async def run_direct_job(
     cancel_check: Callable[[], bool] | None = None,
     on_post_done: Callable[[str, int, int], None] | None = None,
     on_post_skip: Callable[[str], None] | None = None,
+    on_status_update: Callable[[str, str, int, int], None] | None = None,
+    should_yield_fn: Callable[[], bool] | None = None,
+    post_offset: int = 0,
+    overall_total: int | None = None,
     inter_video_delay: float = 0.5,
 ) -> dict:
     """
     Execute Mode 2 server-side pipeline using local temp staging (zero link cards in chat).
-    Features Semaphore(3) multi-link concurrency, 6s album heartbeats, and 1-ahead download pipelining.
+    Features multi-link concurrency, 6s album heartbeats, lookahead pipelining, and polling yield.
     """
     job = create_staging_job(chat_id, post_details_list, priority, label=label)
     posts = job["posts"]
     job_dir = Path(job["job_dir"])
     total_posts = len(posts)
+    disp_total = int(overall_total) if overall_total is not None else total_posts
 
-    card = ProgressCard(bot, chat_id, status_msg=status_msg, reply_markup=reply_markup)
+    card = ProgressCard(
+        bot,
+        chat_id,
+        status_msg=status_msg,
+        reply_markup=reply_markup,
+        on_stage=on_status_update,
+    )
     cancel_event = asyncio.Event()
 
     async def _poll_cancel_watch():
@@ -851,12 +874,24 @@ async def run_direct_job(
     posts_failed = 0
     videos_uploaded = 0
     videos_skipped = 0
+    yielded = False
+    yield_next_idx = total_posts
     succeeded_urls: list[str] = []
     permanently_failed_urls: list[str] = []
     lookahead_tasks: dict[int, tuple[asyncio.Task, list[bool]]] = {}
 
+    def _should_yield_now(cur_idx: int) -> bool:
+        return bool(
+            (cur_idx + 1) < total_posts
+            and should_yield_fn
+            and should_yield_fn()
+            and not (cancel_check and cancel_check())
+        )
+
     def _schedule_lookahead(from_idx: int) -> None:
         if (cancel_check and cancel_check()) or cancel_event.is_set():
+            return
+        if should_yield_fn and should_yield_fn():
             return
         for ahead in range(1, _PIPELINE_LOOKAHEAD + 1):
             target_i = from_idx + ahead
@@ -868,8 +903,8 @@ async def run_direct_job(
                     card,
                     posts[target_i],
                     job_dir / f"p_{target_i}",
-                    post_num=target_i + 1,
-                    total_posts=total_posts,
+                    post_num=post_offset + target_i + 1,
+                    total_posts=disp_total,
                     cancel_event=cancel_event,
                     ui_enabled=la_flag,
                 )
@@ -877,23 +912,25 @@ async def run_direct_job(
             lookahead_tasks[target_i] = (la_task, la_flag)
 
     try:
-        await card.set_text(
-            f"<blockquote>📦 <b>ButcherScraper • Server Queue</b>\n"
-            f"🔗 Queued: <code>{total_posts}</code> post(s) • "
-            f"<code>{job['total_links']}</code> priority link(s)\n"
-            "⏳ <i>Starting server extraction...</i></blockquote>",
-            force=True,
-        )
+        if post_offset == 0:
+            await card.set_text(
+                f"<blockquote>📦 <b>ButcherScraper • Server Queue</b>\n"
+                f"🔗 Queued: <code>{disp_total}</code> post(s) • "
+                f"<code>{job['total_links']}</code> priority link(s)\n"
+                "⏳ <i>Starting server extraction...</i></blockquote>",
+                force=True,
+            )
 
         for p_idx, post in enumerate(posts):
             if cancel_check and cancel_check():
                 cancel_event.set()
                 break
 
-            post_num = p_idx + 1
+            post_num = post_offset + p_idx + 1
             title = post.get("title") or "Untitled"
             title_esc = html.escape(title[:70])
             post_dir = job_dir / f"p_{p_idx}"
+            card.emit_stage("Extracting", title, post_num, disp_total)
 
             if p_idx in lookahead_tasks:
                 # Promote background Post N+k prep into active foreground ProgressCard
@@ -907,7 +944,7 @@ async def run_direct_job(
                     post,
                     post_dir,
                     post_num=post_num,
-                    total_posts=total_posts,
+                    total_posts=disp_total,
                     cancel_event=cancel_event,
                     ui_enabled=ui_flag,
                 )
@@ -915,13 +952,22 @@ async def run_direct_job(
             if not prep.get("has_groups"):
                 update_staging_post(job, p_idx, "failed")
                 posts_failed += 1
-                permanently_failed_urls.append(post.get("post_url", ""))
+                p_url = post.get("post_url", "")
+                permanently_failed_urls.append(p_url)
+                if on_post_skip:
+                    res_skip = on_post_skip(p_url)
+                    if asyncio.iscoroutine(res_skip):
+                        await res_skip
                 remove_path(post_dir)
                 await _send_notice(
                     bot,
                     chat_id,
                     build_skipped_card(post, reason="No priority provider links found"),
                 )
+                if _should_yield_now(p_idx):
+                    yielded = True
+                    yield_next_idx = p_idx + 1
+                    break
                 continue
 
             if prep.get("cancelled") or cancel_event.is_set():
@@ -980,7 +1026,7 @@ async def run_direct_job(
                                 c_sources if is_final_sub else [],
                                 c_thumbs if is_final_sub else [],
                                 post_num=post_num,
-                                total_posts=total_posts,
+                                total_posts=disp_total,
                                 provider=provider,
                                 album_num=cur_album,
                                 total_links=total_vids,
@@ -1031,7 +1077,7 @@ async def run_direct_job(
                         post_dir,
                         post_thumb,
                         post_num=post_num,
-                        total_posts=total_posts,
+                        total_posts=disp_total,
                         provider=provider,
                         fb_tag=fb_tag,
                         indexed_links=more_slice,
@@ -1096,7 +1142,7 @@ async def run_direct_job(
                             post_dir,
                             post_thumb,
                             post_num=post_num,
-                            total_posts=total_posts,
+                            total_posts=disp_total,
                             provider=provider,
                             fb_tag=" (fallback)",
                             indexed_links=list(enumerate(links2[:10], 1)),
@@ -1133,8 +1179,6 @@ async def run_direct_job(
                     res_cb = on_post_done(post.get("post_url", ""), post_uploaded_count, 0)
                     if asyncio.iscoroutine(res_cb):
                         await res_cb
-                if inter_video_delay > 0 and post_num < total_posts and not (cancel_check and cancel_check()):
-                    await asyncio.sleep(inter_video_delay)
             else:
                 update_staging_post(job, p_idx, "failed")
                 posts_failed += 1
@@ -1151,6 +1195,13 @@ async def run_direct_job(
                         build_skipped_card(post, reason=last_group_error),
                     )
 
+            if _should_yield_now(p_idx):
+                yielded = True
+                yield_next_idx = p_idx + 1
+                break
+            if post_uploaded_count > 0 and inter_video_delay > 0 and (p_idx + 1) < total_posts and not (cancel_check and cancel_check()):
+                await asyncio.sleep(inter_video_delay)
+
         return {
             "posts_total": total_posts,
             "posts_succeeded": posts_succeeded,
@@ -1158,6 +1209,8 @@ async def run_direct_job(
             "videos_uploaded": videos_uploaded,
             "videos_skipped": videos_skipped,
             "cancelled": cancel_event.is_set(),
+            "yielded": yielded,
+            "next_index": yield_next_idx,
             "succeeded_post_urls": succeeded_urls,
             "permanently_failed_urls": permanently_failed_urls,
         }
