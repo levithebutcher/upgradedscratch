@@ -19,7 +19,6 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from media_engine.cleaner import remove_path
-from media_engine.config_bridge import DOWNLOAD_DIR
 from media_engine.extractors.manager import extract_media_link
 from media_engine.media_prep import (
     build_direct_caption,
@@ -928,7 +927,6 @@ async def run_direct_job(
 
             post_num = post_offset + p_idx + 1
             title = post.get("title") or "Untitled"
-            title_esc = html.escape(title[:70])
             post_dir = job_dir / f"p_{p_idx}"
             card.emit_stage("Extracting", title, post_num, disp_total)
 

@@ -184,7 +184,7 @@ def _fmt_duration_short(seconds: float) -> str:
     secs = max(0, int(round(seconds)))
     if secs < 60:
         return f"{secs}s"
-    mins, s = divmod(secs, 60)
+    mins, _ = divmod(secs, 60)
     if mins < 60:
         return f"{mins}m"
     hrs, m = divmod(mins, 60)

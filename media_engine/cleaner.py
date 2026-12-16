@@ -1,9 +1,8 @@
-import os
 import shutil
 import asyncio
 import logging
 from pathlib import Path
-from media_engine.config_bridge import DOWNLOAD_DIR, TEMP_DIR, EXTRACT_DIR, MIN_FREE_DISK_GB
+from media_engine.config_bridge import DOWNLOAD_DIR, MIN_FREE_DISK_GB
 
 try:
     import aioshutil
@@ -11,21 +10,6 @@ except ImportError:
     aioshutil = None
 
 logger = logging.getLogger(__name__)
-
-
-def clean_temp_directories():
-    """Wipes any leftover temporary files from previous runs on bot startup."""
-    for folder in [TEMP_DIR, EXTRACT_DIR]:
-        if folder.exists():
-            for item in folder.iterdir():
-                try:
-                    if item.is_file() or item.is_symlink():
-                        item.unlink(missing_ok=True)
-                    elif item.is_dir():
-                        shutil.rmtree(item, ignore_errors=True)
-                except Exception as e:
-                    logger.warning(f"Failed to delete {item}: {e}")
-    logger.info("Startup temporary directory cleanup complete.")
 
 
 def get_free_disk_gb() -> float:

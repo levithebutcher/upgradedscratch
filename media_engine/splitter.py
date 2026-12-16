@@ -1,4 +1,3 @@
-import os
 import math
 import asyncio
 import logging
@@ -44,7 +43,7 @@ async def get_video_duration(file_path: Path) -> float:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await proc.communicate()
+        _, _ = await proc.communicate()
         import re
         m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr.decode("utf-8", errors="ignore"))
         if m:
@@ -108,7 +107,7 @@ async def split_video_file(file_path: Path, target_part_size: int = SAFE_SPLIT_L
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        _, stderr = await proc.communicate()
+        _, _ = await proc.communicate()
 
         # Collect generated parts matching the pattern
         generated = natsorted(parent_dir.glob(f"{stem}.part[0-9][0-9][0-9]{ext}"), key=lambda p: p.name)

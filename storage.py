@@ -25,7 +25,6 @@ from config import (
     BOT_STATE_FILE,
     DEFAULT_MODE,
     DEFAULT_PRIORITY,
-    OWNER_ID,
     POLL_SCOPE,
 )
 
@@ -34,6 +33,46 @@ logger = logging.getLogger(__name__)
 # Thread safety ke liye lock (JobQueue aur message handler ek saath access kar sakte hain)
 _lock = Lock()
 _TOPIC_ID_RE = re.compile(r"/topic/(\d+)(?:-|/|$)", re.I)
+_sent_cache: dict | None = None
+
+
+def _sent_file_sig(path: str) -> tuple[int, int] | None:
+    """Return (mtime_ns, size) for cache validation, or None if missing."""
+    try:
+        st = os.stat(path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _build_sent_keys(sent: dict) -> set[str]:
+    keys: set[str] = set()
+    for existing in sent:
+        keys.add(existing)
+        keys.add(_canonical_post_key(existing))
+    return keys
+
+
+def _load_sent_cached() -> tuple[dict, set[str]]:
+    """Load sent_posts.json using mtime+size validation to avoid repeated Drive JSON reads."""
+    global _sent_cache
+    path = _file_path(SENT_POSTS_FILE)
+    sig = _sent_file_sig(path)
+    if (
+        sig is not None
+        and _sent_cache is not None
+        and _sent_cache["path"] == path
+        and _sent_cache["sig"] == sig
+    ):
+        return _sent_cache["data"], _sent_cache["keys"]
+    data = _load_json(SENT_POSTS_FILE, {})
+    keys = _build_sent_keys(data)
+    sig_after = _sent_file_sig(path)
+    if sig_after is not None:
+        _sent_cache = {"path": path, "sig": sig_after, "data": data, "keys": keys}
+    else:
+        _sent_cache = None
+    return data, keys
 
 
 # ===============================================================
@@ -110,34 +149,39 @@ def has_sent_posts_file() -> bool:
     return os.path.isfile(_file_path(SENT_POSTS_FILE))
 
 
-def load_sent_posts() -> dict:
-    """sent_posts.json load karein."""
-    with _lock:
-        return _load_json(SENT_POSTS_FILE, {})
-
-
 def is_post_sent(post_url: str) -> bool:
     """Check karein ki yeh post (kisi bhi mirror par) pehle bhej diya gaya hai ya nahi."""
     canonical = _canonical_post_key(post_url)
     with _lock:
-        sent = _load_json(SENT_POSTS_FILE, {})
-        if post_url in sent or canonical in sent:
-            return True
-        return any(_canonical_post_key(existing) == canonical for existing in sent)
+        sent, keys = _load_sent_cached()
+        return post_url in sent or canonical in keys
 
 
 def mark_post_sent(post_url: str, timestamp: str = None) -> None:
     """Post ko 'sent' mark karein (canonical key ke saath)."""
+    global _sent_cache
     if timestamp is None:
         ist = timezone(timedelta(hours=5, minutes=30))
         timestamp = datetime.now(ist).isoformat()
 
     canonical = _canonical_post_key(post_url)
     with _lock:
-        sent = _load_json(SENT_POSTS_FILE, {})
+        sent_cur, _ = _load_sent_cached()
+        sent = dict(sent_cur)
         sent[canonical] = timestamp
         _cleanup_old_entries(sent)
         _save_json(SENT_POSTS_FILE, sent)
+        path = _file_path(SENT_POSTS_FILE)
+        sig_after = _sent_file_sig(path)
+        if sig_after is not None:
+            _sent_cache = {
+                "path": path,
+                "sig": sig_after,
+                "data": sent,
+                "keys": _build_sent_keys(sent),
+            }
+        else:
+            _sent_cache = None
 
 
 def get_sent_stats() -> tuple[int, int]:
@@ -145,7 +189,7 @@ def get_sent_stats() -> tuple[int, int]:
     ist = timezone(timedelta(hours=5, minutes=30))
     today_d = datetime.now(ist).date()
     with _lock:
-        sent = _load_json(SENT_POSTS_FILE, {})
+        sent, _ = _load_sent_cached()
         total = len(sent)
         today_count = 0
         for ts in sent.values():
@@ -319,22 +363,6 @@ def set_polling_scope(scope: str) -> str:
         state["polling"] = polling
         _save_json(BOT_STATE_FILE, state)
     return norm
-
-
-def resolve_effective_poll_settings(target_chat_id: int | str) -> dict:
-    """
-    Group/Channel polling (negative -100... chat_id) always follows OWNER_ID's live
-    /settings (Direct/Poster mode & Priority) since channels/groups do not set per-user mode.
-    """
-    key = str(target_chat_id)
-    if OWNER_ID is not None and key != str(OWNER_ID):
-        if key.startswith("-"):
-            return get_user_settings(OWNER_ID)
-        with _lock:
-            raw_all = _load_user_settings()
-        if key not in raw_all:
-            return get_user_settings(OWNER_ID)
-    return get_user_settings(target_chat_id)
 
 
 def get_polling_state() -> dict:

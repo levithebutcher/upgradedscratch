@@ -5,7 +5,7 @@ import time
 import asyncio
 import logging
 from pathlib import Path
-from urllib.parse import urlparse, unquote
+from urllib.parse import urlparse
 import aiohttp
 import aiofiles
 from media_engine.config_bridge import DEFAULT_USER_AGENT, ARIA2_CONNECTIONS, COOKIES_FILE
@@ -28,23 +28,6 @@ def sanitize_filename(name: str, default: str = "downloaded_media.mp4") -> str:
     if not clean:
         return default
     return clean
-
-
-def derive_filename(url: str, response_headers: dict = None) -> str:
-    """Extracts or derives a clean filename from headers or URL path."""
-    if response_headers:
-        cd = response_headers.get("Content-Disposition", "")
-        if "filename=" in cd:
-            filename = cd.split("filename=")[-1].strip('"\'; ')
-            if filename:
-                return sanitize_filename(filename)
-
-    parsed = urlparse(url)
-    clean_path = unquote(parsed.path)
-    base = Path(clean_path).name
-    if base and "." in base:
-        return sanitize_filename(base)
-    return "downloaded_media.mp4"
 
 
 def parse_aria2_size(s: str) -> int:
@@ -1068,25 +1051,6 @@ async def download_m3u8_stream(
             stderr_out = stderr_bytes.decode("utf-8", errors="ignore")
             logger.warning(f"FFmpeg m3u8 download exited with code {proc.returncode}: {stderr_out[-400:]}")
 
-            # 1. Primary Fallback: yt-dlp native HLS downloader with Chrome TLS impersonation
-            logger.info("Attempting yt-dlp HLS fallback with Chrome TLS impersonation...")
-            fallback_success = await _download_m3u8_via_ytdlp(
-                m3u8_url, target_path, clean_headers, progress_callback, cancel_event
-            )
-            if fallback_success and target_path.exists() and target_path.stat().st_size > 0:
-                logger.info(f"HLS stream successfully downloaded via yt-dlp fallback: {target_path.name}")
-                return target_path
-
-            # 2. Secondary Fallback: curl_cffi with Chrome TLS impersonation
-            logger.info("Attempting curl_cffi HLS fallback with Chrome TLS impersonation...")
-            curl_success = await _download_m3u8_via_curl_cffi(
-                m3u8_url, target_path, clean_headers, progress_callback, cancel_event
-            )
-            if curl_success and target_path.exists() and target_path.stat().st_size > 0:
-                logger.info(f"HLS stream successfully downloaded via curl_cffi fallback: {target_path.name}")
-                return target_path
-
-            # If all fallbacks failed, report root cause error
             if "522" in stderr_out or "5XX Server Error" in stderr_out:
                 raise RuntimeError("Host server connection timed out / server down (HTTP 522). Try again later.")
             if "404" in stderr_out or "not found" in stderr_out.lower():
@@ -1198,81 +1162,3 @@ async def download_ytdlp_media(
             return candidate
 
     raise RuntimeError("yt-dlp finished without producing a valid output media file.")
-
-
-async def download_gallery_dl(
-    url: str,
-    target_dir: Path,
-    progress_callback=None,
-    cancel_event: asyncio.Event = None,
-) -> dict:
-    """
-    Downloads multi-image/video galleries using gallery-dl (Imgur, Reddit galleries, Pixiv, X, etc.).
-    Returns dict with keys: success, videos, images, others, directory.
-    """
-    if not check_free_disk_space():
-        raise RuntimeError("Insufficient disk space on host machine.")
-
-    target_dir.mkdir(parents=True, exist_ok=True)
-    loop = asyncio.get_running_loop()
-
-    VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts"}
-    IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
-
-    def _sync_gdl():
-        import gallery_dl.config as gdl_config
-        from gallery_dl.job import DownloadJob
-
-        gdl_config.clear()
-        gdl_config.set(("extractor",), "base-directory", str(target_dir))
-        gdl_config.set(("extractor",), "directory", [""])
-        gdl_config.set(("extractor",), "filename", "{num:>03}_{filename}.{extension}")
-        if COOKIES_FILE:
-            gdl_config.set(("extractor",), "cookies", COOKIES_FILE)
-
-        job = DownloadJob(url)
-        job.run()
-
-    async def _poll_progress():
-        while True:
-            if cancel_event and cancel_event.is_set():
-                return
-            await asyncio.sleep(2.0)
-            if progress_callback:
-                total_sz = sum(p.stat().st_size for p in target_dir.rglob("*") if p.is_file())
-                if total_sz > 0:
-                    try:
-                        await progress_callback(total_sz, 0)
-                    except Exception:
-                        pass
-
-    poller = asyncio.create_task(_poll_progress())
-    try:
-        await asyncio.to_thread(_sync_gdl)
-    finally:
-        poller.cancel()
-        try:
-            await poller
-        except asyncio.CancelledError:
-            pass
-
-    if cancel_event and cancel_event.is_set():
-        raise asyncio.CancelledError("Gallery download cancelled by user.")
-
-    videos, images, others = [], [], []
-    for p in natsorted((f for f in target_dir.rglob("*") if f.is_file() and f.stat().st_size > 0), key=lambda x: x.name):
-        ext = p.suffix.lower()
-        if ext in VIDEO_EXTS:
-            videos.append(p)
-        elif ext in IMAGE_EXTS:
-            images.append(p)
-        else:
-            others.append(p)
-
-    return {
-        "success": bool(videos or images or others),
-        "videos": videos,
-        "images": images,
-        "others": others,
-        "directory": target_dir,
-    }

@@ -65,9 +65,9 @@ from transfer_coordinator import (
     finish_manual_status,
     is_direct_busy,
     is_polling_pending,
+    make_direct_stage_callback,
     request_stop_polling_jobs,
     start_manual_status,
-    update_active_direct_info,
     update_manual_status,
     wait_for_polling_idle,
 )
@@ -731,22 +731,7 @@ async def execute_filtered_scrape(
             was_cancelled = False
             next_gather_task: asyncio.Task | None = None
             next_show_flag: list[bool] = [False]
-
-            def _on_direct_stage(st: str, p_title: str, cur_p: int, tot_p: int) -> None:
-                update_manual_status(
-                    chat_id,
-                    stage=st,
-                    post_title=p_title,
-                    current_post=cur_p,
-                    total_posts=tot_p,
-                    yielded=False,
-                )
-                update_active_direct_info(
-                    stage=st,
-                    post_title=p_title,
-                    current_post=cur_p,
-                    total_posts=tot_p,
-                )
+            on_direct_stage = make_direct_stage_callback(chat_id, kind="manual")
 
             def _mark_done_cb(u: str, up: int, fail: int) -> None:
                 nonlocal p_ok, v_up
@@ -844,7 +829,7 @@ async def execute_filtered_scrape(
                                     cancel_check=cancel_fn,
                                     on_post_done=_mark_done_cb,
                                     on_post_skip=_mark_skip_cb,
-                                    on_status_update=_on_direct_stage,
+                                    on_status_update=on_direct_stage,
                                     should_yield_fn=is_polling_pending,
                                     post_offset=cur_offset,
                                     overall_total=total_posts,

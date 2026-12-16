@@ -146,6 +146,35 @@ def update_manual_status(chat_id: int | str, **fields) -> None:
         job["updated_mono"] = time.monotonic()
 
 
+def make_direct_stage_callback(chat_id: int | str, *, kind: str):
+    """Build a shared stage callback updating live transfer info and job status."""
+    def _on_stage(stage: str, post_title: str, cur_post: int, total_posts: int) -> None:
+        update_active_direct_info(
+            stage=stage,
+            post_title=post_title,
+            current_post=cur_post,
+            total_posts=total_posts,
+        )
+        if kind == "polling":
+            update_poll_runtime(
+                stage=stage,
+                post_title=post_title,
+                current_post=cur_post,
+                total_posts=total_posts,
+            )
+        else:
+            update_manual_status(
+                chat_id,
+                stage=stage,
+                post_title=post_title,
+                current_post=cur_post,
+                total_posts=total_posts,
+                yielded=False,
+            )
+
+    return _on_stage
+
+
 def finish_manual_status(
     chat_id: int | str,
     *,

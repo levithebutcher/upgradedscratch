@@ -48,10 +48,10 @@ from transfer_coordinator import (
     acquire_direct_slot,
     finish_poll_runtime,
     is_direct_busy,
+    make_direct_stage_callback,
     register_poll_cancel,
     start_poll_runtime,
     unregister_poll_cancel,
-    update_active_direct_info,
     update_poll_runtime,
 )
 from time_filters import make_catchup_filter, now_ist, parse_iso_to_ist
@@ -595,20 +595,7 @@ async def poll_new_posts(context) -> None:
 
                         b_tag = f" ({b_idx + 1}/{len(batches)})" if len(batches) > 1 else ""
                         update_poll_runtime(stage="Processing direct transfers")
-
-                        def _on_poll_stage(st: str, p_title: str, cur_p: int, tot_p: int) -> None:
-                            update_active_direct_info(
-                                stage=st,
-                                post_title=p_title,
-                                current_post=cur_p,
-                                total_posts=tot_p,
-                            )
-                            update_poll_runtime(
-                                stage=st,
-                                post_title=p_title,
-                                current_post=cur_p,
-                                total_posts=tot_p,
-                            )
+                        on_poll_stage = make_direct_stage_callback(target_chat_id, kind="polling")
 
                         run_res = await run_direct_job(
                             bot,
@@ -620,7 +607,7 @@ async def poll_new_posts(context) -> None:
                             reply_markup=build_stop_keyboard(),
                             cancel_check=lambda: cancel_ev.is_set(),
                             on_post_done=lambda u, up, fail: mark_post_sent(u),
-                            on_status_update=_on_poll_stage,
+                            on_status_update=on_poll_stage,
                             post_offset=b_idx * _POLL_DIRECT_CHUNK,
                             overall_total=len(new_posts),
                             inter_video_delay=_adaptive_post_delay(len(new_posts)),

@@ -517,22 +517,6 @@ def _clean_topic_url(url: str) -> str:
     return urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
 
 
-def get_post_key(url: str) -> str:
-    """
-    Post ka mirror-independent canonical key banayein (duplicate rokne ke liye).
-    Example: https://dropmms.wtf/topic/411450-title/ -> "topic:411450"
-    """
-    path = urlparse(url).path
-    match = _TOPIC_ID_RE.search(path)
-    if match:
-        return f"topic:{match.group(1)}"
-    return path.rstrip("/") or url
-
-
-# ===============================================================
-# STREAMING LINK DETECTION (priority/fallback + ad exclusion)
-# ===============================================================
-
 def _get_provider_key(url: str) -> str | None:
     """URL ka provider key return karein (streamtape, doodstream, direct_mp4, etc.) ya None."""
     if not url or not isinstance(url, str):
@@ -556,11 +540,6 @@ def _get_provider_key(url: str) -> str | None:
         return "direct_mp4"
 
     return None
-
-
-def _is_streaming_link(url: str) -> bool:
-    """Check karein ki URL streaming provider ka hai ya nahi."""
-    return _get_provider_key(url) is not None
 
 
 def _add_grouped_link(grouped: dict, candidate_url: str, post_url: str) -> None:
@@ -809,12 +788,6 @@ def _extract_thumbnail_candidates(soup: BeautifulSoup, post_url: str) -> list[st
             add_candidate(meta["content"])
 
     return candidates
-
-
-def _extract_thumbnail(soup: BeautifulSoup, post_url: str) -> str | None:
-    """Post ka pehla valid thumbnail candidate return karein."""
-    candidates = _extract_thumbnail_candidates(soup, post_url)
-    return candidates[0] if candidates else None
 
 
 def is_valid_image_bytes(data: bytes) -> bool:
@@ -1634,19 +1607,6 @@ def _post_cache_key(post_url: str) -> str:
     if m:
         return f"topic:{m.group(1)}"
     return path or post_url
-
-
-def clear_caches() -> None:
-    """Scraper runtime caches clear karein (forums, post details, failed thumb hosts)."""
-    global _forums_cache_data, _forums_cache_ts
-    with _forums_cache_lock:
-        _forums_cache_data = []
-        _forums_cache_ts = 0.0
-    with _post_cache_lock:
-        _post_details_cache.clear()
-    with _thumb_cache_lock:
-        _failed_thumb_hosts.clear()
-        _failed_thumb_roots.clear()
 
 
 def _copy_grouped_links(grouped: dict) -> dict:

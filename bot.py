@@ -79,9 +79,9 @@ from forum_handlers import (
     is_scrape_cancelled,
     request_stop,
     start_scrape,
-    track_ephemeral_msg,
 )
 from keyboards import build_stop_keyboard
+from media_engine.aria2_manager import aria2_manager
 from media_engine.mtproto_uploader import close_mtproto_client
 from media_engine.staging import clean_stale_direct_jobs
 from transfer_coordinator import (
@@ -89,8 +89,8 @@ from transfer_coordinator import (
     finish_manual_status,
     is_direct_busy,
     is_polling_pending,
+    make_direct_stage_callback,
     start_manual_status,
-    update_active_direct_info,
     update_manual_status,
 )
 
@@ -274,21 +274,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             cancel_fn = lambda cid=chat_id: is_scrape_cancelled(cid)
             topic_outcome = {"outcome": "done", "done_ok": 0, "skipped": 0, "videos_uploaded": 0, "error": ""}
-
-            def _on_topic_stage(st: str, p_title: str, cur_p: int, tot_p: int) -> None:
-                update_manual_status(
-                    chat_id,
-                    stage=st,
-                    post_title=p_title,
-                    current_post=cur_p,
-                    total_posts=tot_p,
-                )
-                update_active_direct_info(
-                    stage=st,
-                    post_title=p_title,
-                    current_post=cur_p,
-                    total_posts=tot_p,
-                )
+            on_topic_stage = make_direct_stage_callback(chat_id, kind="manual")
 
             try:
                 details = await asyncio.to_thread(get_post_details, url, priority=priority)
@@ -308,7 +294,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         status_msg=status_msg,
                         reply_markup=build_stop_keyboard(),
                         cancel_check=cancel_fn,
-                        on_status_update=_on_topic_stage,
+                        on_status_update=on_topic_stage,
                     )
                 topic_outcome["done_ok"] = int(run_res.get("posts_succeeded", 0))
                 topic_outcome["skipped"] = int(run_res.get("posts_failed", 0))
@@ -541,7 +527,8 @@ async def post_init(app: Application) -> None:
 
 
 async def post_shutdown(app: Application) -> None:
-    """Cleanly stop optional MTProto uploader client on shutdown."""
+    """Cleanly stop aria2c daemon and optional MTProto uploader client on shutdown."""
+    await aria2_manager.close()
     await close_mtproto_client()
 
 
