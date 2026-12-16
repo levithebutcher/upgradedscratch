@@ -132,12 +132,14 @@ def format_short_caption(details: dict) -> str:
 def format_poster(details: dict) -> str:
     """
     Premium & minimal post card banayein.
+    Multi-section topic hone par har video sub-title aur uske links alag section mein dikhte hain.
     Single link: direct monospace code block.
     Multiple links: saare links native <blockquote expandable> mein.
     """
     post_url = details.get("post_url") or ""
     provider = details.get("provider")
     links = list(details.get("streaming_links") or [])
+    video_sections = list(details.get("video_sections") or [])
     if MAX_LINKS_PER_POST and MAX_LINKS_PER_POST > 0:
         links = links[:MAX_LINKS_PER_POST]
 
@@ -147,7 +149,29 @@ def format_poster(details: dict) -> str:
         lines.append(f'🔗 <a href="{html.escape(post_url)}">Original Post</a>')
         lines.append("")
 
-    if links:
+    if len(video_sections) >= 2:
+        for idx, sec in enumerate(video_sections, 1):
+            sec_title = html.escape((sec.get("title") or f"Video {idx}")[:140])
+            sec_prov_key = sec.get("provider")
+            sec_prov = _provider_display_name(sec_prov_key) if sec_prov_key else "🎥 Streaming"
+            sec_links = list(sec.get("links") or [])
+            if MAX_LINKS_PER_POST and MAX_LINKS_PER_POST > 0:
+                sec_links = sec_links[:MAX_LINKS_PER_POST]
+            if not sec_links:
+                continue
+            if len(sec_links) == 1:
+                lines.append(f"<b>{idx}. {sec_title}</b>  •  {sec_prov}")
+                lines.append(f"<code>{html.escape(sec_links[0][:3500])}</code>")
+            else:
+                lines.append(f"<b>{idx}. {sec_title}</b>  •  {sec_prov} ({len(sec_links)} Links)")
+                link_rows = [
+                    f"{j}. <code>{html.escape(link[:3500])}</code>"
+                    for j, link in enumerate(sec_links, 1)
+                ]
+                lines.append("<blockquote expandable>" + "\n".join(link_rows) + "</blockquote>")
+            if idx < len(video_sections):
+                lines.append("")
+    elif links:
         provider_display = _provider_display_name(provider) if provider else "🎥 Streaming Links"
         if len(links) == 1:
             lines.append(f"<b>{provider_display}</b>")

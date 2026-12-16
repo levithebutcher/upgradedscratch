@@ -49,6 +49,30 @@ def order_priority_groups(all_grouped: dict, priority: list[str] | None) -> list
     return groups
 
 
+def build_video_slots(details: dict, priority: list[str] | None) -> list[dict]:
+    """
+    Build per-video mirror candidate lists for multi-section posts.
+    Returns [] for standard (non-sectioned) posts.
+    """
+    sections = details.get("video_sections") or []
+    if len(sections) < 2 or not priority:
+        return []
+    slots: list[dict] = []
+    for sec in sections:
+        sec_groups = order_priority_groups(sec.get("grouped") or {}, priority)
+        if not sec_groups:
+            continue
+        sec_title = sec.get("title") or ""
+        primary_links = sec_groups[0]["links"]
+        for i, prim_url in enumerate(primary_links):
+            cands: list[tuple[str, str]] = [(sec_groups[0]["provider"], prim_url)]
+            for fb_grp in sec_groups[1:]:
+                if len(fb_grp["links"]) == len(primary_links):
+                    cands.append((fb_grp["provider"], fb_grp["links"][i]))
+            slots.append({"title": sec_title, "candidates": cands})
+    return slots
+
+
 def partition_direct_posts(details_list: list[dict], priority: list[str] | None) -> tuple[list[dict], list[dict]]:
     """Split prefetched posts into (actionable_with_priority_links, ignored_without_links)."""
     actionable: list[dict] = []
@@ -75,6 +99,7 @@ def _serialize_post_entry(idx: int, details: dict, priority: list[str]) -> dict:
         "thumbnail": details.get("thumbnail"),
         "thumbnail_candidates": list(details.get("thumbnail_candidates") or []),
         "priority_groups": order_priority_groups(details.get("all_grouped") or {}, priority),
+        "video_slots": build_video_slots(details, priority),
         "status": "pending",
     }
 
@@ -102,7 +127,9 @@ def create_staging_job(
 
     posts = [_serialize_post_entry(i, d, priority) for i, d in enumerate(post_details_list)]
     total_links = sum(
-        len(p["priority_groups"][0]["links"]) if p["priority_groups"] else 0
+        len(p["video_slots"])
+        if p.get("video_slots")
+        else (len(p["priority_groups"][0]["links"]) if p["priority_groups"] else 0)
         for p in posts
     )
     payload = {

@@ -542,53 +542,205 @@ def _get_provider_key(url: str) -> str | None:
     return None
 
 
-def _add_grouped_link(grouped: dict, candidate_url: str, post_url: str) -> None:
+_BLOCK_CONTAINER_TAGS = {"div", "section", "article", "main", "ul", "ol", "table", "tbody"}
+_BLOCK_LEAF_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "pre"}
+_SECTION_BOILERPLATE_RE = re.compile(
+    r"^(?:"
+    r"watch(?:\s+(?:now|online|here|hd|video|links?))?"
+    r"|play(?:\s+(?:now|online|here|video))?"
+    r"|stream(?:ing)?(?:\s+links?)?"
+    r"|download(?:\s*\(?zip\)?|\s+(?:links?|now|here|file|full))?"
+    r"|(?:mirror|server|link|option|source|player|host|backup|part|quality)s?\s*(?:#?\d+)?"
+    r"|(?:screenshots?|screens?|thumbs?|thumbnails?|preview|info|password|pass)"
+    r"|(?:\d{3,4}p|hd|sd|full\s*hd|4k|uhd|fhd|mp4|mkv|zip)"
+    r")$",
+    re.I,
+)
+
+
+def _is_known_host_label(text: str) -> bool:
+    """Return True when text is just a streaming provider or filelocker label (not a video title)."""
+    low = re.sub(r"[\s:|\-\(\)#\d]+", "", (text or "").lower())
+    if not low:
+        return True
+    for prov, rules in STREAMING_PROVIDERS.items():
+        if low == prov or low.rstrip("s") == prov:
+            return True
+        for r in rules:
+            r_clean = re.sub(r"[^a-z0-9]", "", r.split(".")[0].lower())
+            if r_clean and (low == r_clean or low.rstrip("s") == r_clean):
+                return True
+    for dom in EXCLUDED_STREAMING_DOMAINS:
+        d_clean = re.sub(r"[^a-z0-9]", "", dom.split(".")[0].lower())
+        if d_clean and len(d_clean) >= 3 and low == d_clean:
+            return True
+    return low in {"lulu", "luluvideo", "luluvid", "lulustream", "filelocker", "directmp4"}
+
+
+def _clean_section_heading(raw_text: str) -> str:
+    """Normalize candidate sub-title text; return empty string for boilerplate/URLs/host labels."""
+    clean = " ".join((raw_text or "").split()).strip(" :-•|»")
+    if not clean or len(clean) < 3 or len(clean) > 180:
+        return ""
+    if "http://" in clean.lower() or "https://" in clean.lower():
+        return ""
+    if not re.search(r"[a-zA-Z]{2}", clean):
+        return ""
+    if _SECTION_BOILERPLATE_RE.match(clean):
+        return ""
+    if _is_known_host_label(clean):
+        return ""
+    return clean
+
+
+def _add_grouped_link(grouped: dict, candidate_url: str, post_url: str) -> tuple[str | None, str | None]:
     full_url = urljoin(post_url, candidate_url.strip())
     provider = _get_provider_key(full_url)
     if not provider:
-        return
+        return None, None
     grouped.setdefault(provider, [])
     if full_url not in grouped[provider]:
         grouped[provider].append(full_url)
+    return provider, full_url
 
 
-def _extract_links_from_scope(scope, post_url: str) -> dict:
-    """Given BeautifulSoup tag/document se streaming links extract karein."""
+def _iter_inline_events(node, post_url: str):
+    """Yield ordered ('link', url) and ('heading', text) events from a BeautifulSoup scope."""
+    buf: list[str] = []
+
+    def _flush_buf():
+        nonlocal buf
+        joined = " ".join("".join(buf).split())
+        buf = []
+        if joined:
+            return ("heading", joined)
+        return None
+
+    for child in node.children:
+        name = getattr(child, "name", None)
+        if name is None:
+            txt = str(child)
+            if txt:
+                buf.append(txt)
+            continue
+
+        tag = name.lower()
+        if tag == "br":
+            ev = _flush_buf()
+            if ev:
+                yield ev
+        elif tag == "a":
+            ev = _flush_buf()
+            if ev:
+                yield ev
+            for attr in ("href", "data-href"):
+                val = child.get(attr)
+                if val:
+                    yield ("link", val)
+        elif tag in ("iframe", "embed", "source", "video"):
+            ev = _flush_buf()
+            if ev:
+                yield ev
+            for attr in ("src", "data-src", "data-lazy-src"):
+                val = child.get(attr)
+                if val:
+                    yield ("link", val)
+        elif tag == "img":
+            continue
+        elif tag in _BLOCK_CONTAINER_TAGS or tag in _BLOCK_LEAF_TAGS:
+            has_nested_blocks = tag in _BLOCK_CONTAINER_TAGS and bool(
+                child.find(_BLOCK_CONTAINER_TAGS | _BLOCK_LEAF_TAGS)
+            )
+            ev = _flush_buf()
+            if ev:
+                yield ev
+            if has_nested_blocks:
+                yield from _iter_inline_events(child, post_url)
+            else:
+                yield from _iter_inline_events(child, post_url)
+                ev2 = _flush_buf()
+                if ev2:
+                    yield ev2
+        else:
+            yield from _iter_inline_events(child, post_url)
+
+    ev_end = _flush_buf()
+    if ev_end:
+        yield ev_end
+
+
+def _extract_links_from_scope(scope, post_url: str) -> tuple[dict, list[dict]]:
+    """
+    BeautifulSoup tag/document se streaming links aur section-wise video groups nikaalein.
+    Returns: (all_grouped, video_sections)
+    """
     grouped: dict[str, list[str]] = {}
+    sections: list[dict] = []
+    cur_sec: dict | None = None
+    pending_title = ""
 
-    for a in scope.find_all("a"):
-        for attr in ("href", "data-href"):
-            val = a.get(attr)
-            if val:
-                _add_grouped_link(grouped, val, post_url)
+    for ev_kind, ev_val in _iter_inline_events(scope, post_url):
+        if ev_kind == "heading":
+            heading = _clean_section_heading(ev_val)
+            if heading:
+                pending_title = heading
+        elif ev_kind == "link":
+            prov, full_url = _add_grouped_link(grouped, ev_val, post_url)
+            if prov and full_url:
+                if cur_sec is None or (pending_title and pending_title != cur_sec["title"] and cur_sec["grouped"]):
+                    cur_sec = {"title": pending_title, "grouped": {}}
+                    sections.append(cur_sec)
+                elif pending_title and not cur_sec["title"]:
+                    cur_sec["title"] = pending_title
+                cur_sec["grouped"].setdefault(prov, [])
+                if full_url not in cur_sec["grouped"][prov]:
+                    cur_sec["grouped"][prov].append(full_url)
 
-    for tag in scope.find_all(["iframe", "embed", "source", "video"]):
-        for attr in ("src", "data-src", "data-lazy-src"):
-            val = tag.get(attr)
-            if val:
-                _add_grouped_link(grouped, val, post_url)
-
+    # Catch any plain-text raw URLs missed by inline anchors
     raw_text = scope.get_text(" ")
     for match in _URL_TEXT_RE.findall(raw_text):
         cleaned = match.rstrip(".,;:!?)]}")
-        _add_grouped_link(grouped, cleaned, post_url)
+        prov, full_url = _add_grouped_link(grouped, cleaned, post_url)
+        if prov and full_url and cur_sec is not None:
+            # Only append if not already present anywhere in sections
+            already_seen = any(full_url in (s["grouped"].get(prov) or []) for s in sections)
+            if not already_seen:
+                cur_sec["grouped"].setdefault(prov, []).append(full_url)
 
-    return grouped
+    titled_sections = [s for s in sections if s.get("title") and s.get("grouped")]
+    video_sections = titled_sections if len(titled_sections) >= 2 else []
+    return grouped, video_sections
 
 
-def _extract_streaming_links(soup: BeautifulSoup, post_url: str) -> dict:
+def _extract_streaming_links(soup: BeautifulSoup, post_url: str) -> tuple[dict, list[dict]]:
     """
-    Post page se saare streaming links nikaalein, provider ke hisaab se group karke.
+    Post page se saare streaming links + multi-section groups nikaalein.
     Pehle main post (commentContent[0]) check karta hai, warna fallback main scope par.
     """
     comments = soup.find_all("div", attrs={"data-role": "commentContent"})
     if comments:
-        grouped = _extract_links_from_scope(comments[0], post_url)
+        grouped, sections = _extract_links_from_scope(comments[0], post_url)
         if grouped:
-            return grouped
+            return grouped, sections
 
     main_scope = soup.find("main") or soup.find("div", id="ipsLayout_mainArea") or soup
     return _extract_links_from_scope(main_scope, post_url)
+
+
+def _select_sections_by_priority(sections: list[dict], priority: list) -> list[dict]:
+    """Har video section ke liye caller ke priority order ke hisaab se best provider links select karein."""
+    selected: list[dict] = []
+    for sec in sections or []:
+        sec_grouped = _copy_grouped_links(sec.get("grouped") or {})
+        prov, links = _select_links_by_priority(sec_grouped, priority)
+        if links:
+            selected.append({
+                "title": sec.get("title") or "",
+                "provider": prov,
+                "links": links,
+                "grouped": sec_grouped,
+            })
+    return selected
 
 
 def _select_links_by_priority(grouped: dict, priority: list) -> tuple[str | None, list]:
@@ -1614,6 +1766,17 @@ def _copy_grouped_links(grouped: dict) -> dict:
     return {k: list(v) for k, v in grouped.items()}
 
 
+def _copy_sections(sections: list[dict]) -> list[dict]:
+    """Deep-copy extracted section list so callers cannot mutate cached payloads."""
+    return [
+        {
+            "title": s.get("title") or "",
+            "grouped": _copy_grouped_links(s.get("grouped") or {}),
+        }
+        for s in (sections or [])
+    ]
+
+
 def _build_post_details_payload(
     base: dict,
     priority: list,
@@ -1626,6 +1789,8 @@ def _build_post_details_payload(
     date_str = final_dt.strftime("%d %b %Y") if final_dt else None
     time_str = (final_dt.strftime("%I:%M %p").lstrip("0") + " IST") if final_dt else None
     grouped = _copy_grouped_links(base["all_grouped"])
+    sections_raw = _copy_sections(base.get("video_sections") or [])
+    video_sections = _select_sections_by_priority(sections_raw, priority)
     provider, selected_links = _select_links_by_priority(grouped, priority)
     return {
         "title": base["title"],
@@ -1639,6 +1804,7 @@ def _build_post_details_payload(
         "provider": provider,
         "streaming_links": selected_links,
         "all_grouped": grouped,
+        "video_sections": video_sections,
     }
 
 
@@ -1687,7 +1853,7 @@ def get_post_details(
     final_dt = _extract_post_datetime_ist(soup)
     thumbnail_candidates = _extract_thumbnail_candidates(soup, resolved_url)
     thumbnail = thumbnail_candidates[0] if thumbnail_candidates else None
-    grouped = _extract_streaming_links(soup, resolved_url)
+    grouped, video_sections = _extract_streaming_links(soup, resolved_url)
 
     base_payload = {
         "title": title,
@@ -1697,6 +1863,7 @@ def get_post_details(
         "thumbnail_candidates": list(thumbnail_candidates),
         "post_url": resolved_url,
         "all_grouped": _copy_grouped_links(grouped),
+        "video_sections": _copy_sections(video_sections),
     }
     now = time.monotonic()
     with _post_cache_lock:

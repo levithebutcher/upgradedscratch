@@ -102,6 +102,7 @@ LULUSTREAM_DOMAINS = {
     "luluvido.net", "luluvido.org", "luluvdo.net", "luluvdo.org",
     # LuluStream & mirrors
     "lulustream.com", "lulustream.net", "lulustream.org", "lulustream.to",
+    "lulust.com", "lulust.net", "lulust.org", "lulust.to",
     "lulu.to", "lulu.st", "lulusp.com", "pondr.org", "lulupdo.com",
     "streamhihi.com", "cdn1.site",
     # Lplaygo mirrors
@@ -287,7 +288,7 @@ def is_luluvid_host(netloc: str) -> bool:
     netloc = netloc.lower().split(":")[0]
     if is_matching_host(netloc, LULUSTREAM_DOMAINS):
         return True
-    if any(k in netloc for k in ("luluvdo", "luluvideo", "lulustream", "luluvid", "luluvd", "lulupdo", "luluvido", "luluvise", "lplaygo", "luplaylu", "iplaygo")):
+    if any(k in netloc for k in ("luluvdo", "luluvideo", "lulustream", "lulust", "luluvid", "luluvd", "lulupdo", "luluvido", "luluvise", "lplaygo", "luplaylu", "iplaygo")):
         return True
     return False
 
@@ -919,9 +920,11 @@ async def resolve_luluvid(url: str) -> dict:
                 if page_title:
                     title = page_title
                 if stream_url:
+                    t_parsed = urlparse(target_url)
+                    t_origin = f"{t_parsed.scheme}://{t_parsed.netloc}/" if t_parsed.netloc else f"{base_origin}/"
                     stream_headers = {
                         "User-Agent": DEFAULT_USER_AGENT,
-                        "Referer": f"{base_origin}/"
+                        "Referer": t_origin,
                     }
                     logger.info(f"LuluStream/LuluVideo stream resolved via curl_cffi: {title}")
                     return {

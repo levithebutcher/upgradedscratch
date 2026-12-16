@@ -394,6 +394,40 @@ async def _resolve_link_slice(
     return resolved_map, (cancelled or cancel_event.is_set())
 
 
+def _build_equal_count_slot_fallbacks(
+    groups: list[dict],
+    best_g_idx: int,
+    start_pos: int,
+    count: int,
+    probed_maps: dict[int, dict[int, dict | Exception]] | None = None,
+) -> tuple[dict[int, list[tuple[str, str]]], dict[int, dict[str, dict | Exception]]]:
+    """
+    Build per-index fallback mirror tuples from equal-count providers (preserving merged-link safety).
+    Also returns any already-resolved dicts from probed_maps keyed by v_idx -> {provider: extracted_dict}.
+    """
+    if not groups or best_g_idx < 0 or best_g_idx >= len(groups):
+        return {}, {}
+    best_len = len(groups[best_g_idx]["links"])
+    if best_len <= 1:
+        return {}, {}
+    slot_fallbacks: dict[int, list[tuple[str, str]]] = {}
+    pre_fb_extracted: dict[int, dict[str, dict | Exception]] = {}
+    for g_idx, grp in enumerate(groups):
+        if g_idx == best_g_idx or len(grp["links"]) != best_len:
+            continue
+        prov = grp["provider"]
+        pmap = (probed_maps or {}).get(g_idx)
+        for offset in range(count):
+            pos = start_pos + offset
+            v_idx = pos + 1
+            if pos >= len(grp["links"]):
+                continue
+            slot_fallbacks.setdefault(v_idx, []).append((prov, grp["links"][pos]))
+            if pmap and v_idx in pmap:
+                pre_fb_extracted.setdefault(v_idx, {})[prov] = pmap[v_idx]
+    return slot_fallbacks, pre_fb_extracted
+
+
 async def _prepare_link_chunk(
     card: ProgressCard,
     post: dict,
@@ -409,6 +443,9 @@ async def _prepare_link_chunk(
     cancel_event: asyncio.Event,
     ui_enabled: list[bool],
     pre_extracted: dict[int, dict | Exception] | None = None,
+    slot_fallbacks: dict[int, list[tuple[str, str]]] | None = None,
+    slot_providers: dict[int, str] | None = None,
+    pre_fb_extracted: dict[int, dict[str, dict | Exception]] | None = None,
 ) -> dict:
     """Resolve (or reuse pre-resolved), download, split, and FFmpeg-prepare up to 10 links."""
     title = post.get("title") or "Untitled"
@@ -418,6 +455,11 @@ async def _prepare_link_chunk(
     dl_clock_started = [False]
     fb_thumb_lock = asyncio.Lock()
     fb_thumb_state: dict = {"done": post_thumb is not None, "path": post_thumb}
+    resolved_prov_by_idx: dict[int, str] = {
+        v_idx: (slot_providers or {}).get(v_idx, provider) for v_idx, _ in indexed_links
+    }
+    resolved_url_by_idx: dict[int, str] = {v_idx: u for v_idx, u in indexed_links}
+    work_pre: dict[int, dict | Exception] | None = dict(pre_extracted) if pre_extracted is not None else None
 
     async def _get_fallback_thumb() -> Path | None:
         async with fb_thumb_lock:
@@ -426,7 +468,7 @@ async def _prepare_link_chunk(
                 fb_thumb_state["path"] = await _fetch_post_thumb_file(post, post_dir)
             return fb_thumb_state["path"]
 
-    if ui_enabled[0] and pre_extracted is None:
+    if ui_enabled[0] and work_pre is None:
         await card.set_text(
             f"<blockquote>🔎 <b>ButcherScraper • Resolving</b>\n"
             f"🎬 {title_esc}\n"
@@ -441,8 +483,8 @@ async def _prepare_link_chunk(
             force=True,
         )
 
-    if pre_extracted is None and len(indexed_links) > 1:
-        pre_extracted, pre_cancelled = await _resolve_link_slice(
+    if work_pre is None and (len(indexed_links) > 1 or slot_fallbacks):
+        work_pre, pre_cancelled = await _resolve_link_slice(
             indexed_links,
             cancel_event=cancel_event,
             concurrency=_EXTRACT_CONCURRENCY,
@@ -457,131 +499,195 @@ async def _prepare_link_chunk(
                 "last_error": "",
             }
 
-    async def _prep_one(v_idx: int, link_url: str) -> dict:
-        dl_path: Path | None = None
-        split_parts: list[Path] = []
-        local_sources: list[Path] = []
-        local_thumbs: list[Path] = []
-        local_items: list[dict] = []
+    # Resolve any failed slot indices using per-slot fallback mirrors concurrently before downloads start
+    if work_pre is not None and slot_fallbacks:
+        max_depth = max((len(v) for v in slot_fallbacks.values()), default=0)
+        for depth in range(max_depth):
+            retry_wave: list[tuple[int, str]] = []
+            prov_wave: dict[int, str] = {}
+            for v_idx, _ in indexed_links:
+                if isinstance(work_pre.get(v_idx), dict):
+                    continue
+                cands = slot_fallbacks.get(v_idx) or []
+                if depth >= len(cands):
+                    continue
+                alt_prov, alt_url = cands[depth]
+                cached_fb = ((pre_fb_extracted or {}).get(v_idx) or {}).get(alt_prov)
+                if isinstance(cached_fb, dict):
+                    work_pre[v_idx] = cached_fb
+                    resolved_prov_by_idx[v_idx] = alt_prov
+                    resolved_url_by_idx[v_idx] = alt_url
+                    logger.info(f"Per-slot mirror switched for v#{v_idx}: -> {alt_prov}")
+                elif cached_fb is None:
+                    retry_wave.append((v_idx, alt_url))
+                    prov_wave[v_idx] = alt_prov
 
+            if retry_wave:
+                fb_map, fb_canc = await _resolve_link_slice(
+                    retry_wave,
+                    cancel_event=cancel_event,
+                    concurrency=_EXTRACT_CONCURRENCY,
+                )
+                if fb_canc or cancel_event.is_set():
+                    return {
+                        "cancelled": True,
+                        "items": [],
+                        "sources": [],
+                        "thumbs": [],
+                        "pending_skips": [],
+                        "last_error": "",
+                    }
+                url_by_wave = dict(retry_wave)
+                for v_idx, val in fb_map.items():
+                    if isinstance(val, dict):
+                        work_pre[v_idx] = val
+                        resolved_prov_by_idx[v_idx] = prov_wave[v_idx]
+                        resolved_url_by_idx[v_idx] = url_by_wave[v_idx]
+                        logger.info(f"Per-slot mirror switched for v#{v_idx}: -> {prov_wave[v_idx]}")
+
+    async def _prep_one(v_idx: int, link_url: str) -> dict:
         async with sem:
             if cancel_event.is_set():
                 raise asyncio.CancelledError("Cancelled by user")
-            try:
-                if pre_extracted is not None and v_idx in pre_extracted:
-                    cached_val = pre_extracted[v_idx]
-                    if isinstance(cached_val, Exception):
-                        raise cached_val
-                    extracted = cached_val
-                else:
-                    extracted = await extract_media_link(link_url)
-                if not extracted or not extracted.get("url"):
-                    raise RuntimeError("Could not extract direct video URL")
 
-                if not dl_clock_started[0]:
-                    dl_clock_started[0] = True
-                    if ui_enabled[0]:
-                        card.reset_stage_clock()
-                        card.emit_stage("Downloading", title, post_num, total_posts)
+            active_prov = resolved_prov_by_idx.get(v_idx, provider)
+            active_url = resolved_url_by_idx.get(v_idx, link_url)
+            attempts: list[tuple[str, str, dict | Exception | None]] = []
+            if work_pre is not None and v_idx in work_pre:
+                attempts.append((active_prov, active_url, work_pre[v_idx]))
+            else:
+                attempts.append((active_prov, active_url, None))
 
-                async def _dl_prog(cur: int, tot: int):
-                    chunk_prog[v_idx] = (int(cur or 0), int(tot or 0))
-                    if not ui_enabled[0]:
-                        return
+            # Append remaining untried per-slot mirrors in case runtime download itself fails
+            for alt_prov, alt_url in (slot_fallbacks or {}).get(v_idx, []):
+                if any(au == alt_url for _, au, _ in attempts):
+                    continue
+                cached_fb = ((pre_fb_extracted or {}).get(v_idx) or {}).get(alt_prov)
+                if isinstance(cached_fb, Exception):
+                    continue
+                attempts.append((alt_prov, alt_url, cached_fb))
+
+            last_exc: Exception | None = None
+            for att_prov, att_url, cached_val in attempts:
+                dl_path: Path | None = None
+                split_parts: list[Path] = []
+                local_sources: list[Path] = []
+                local_thumbs: list[Path] = []
+                local_items: list[dict] = []
+                try:
+                    if cached_val is not None:
+                        if isinstance(cached_val, Exception):
+                            raise cached_val
+                        extracted = cached_val
+                    else:
+                        extracted = await extract_media_link(att_url)
+                    if not extracted or not extracted.get("url"):
+                        raise RuntimeError("Could not extract direct video URL")
+
                     if not dl_clock_started[0]:
                         dl_clock_started[0] = True
-                        card.reset_stage_clock()
-                    if len(indexed_links) == 1:
-                        await card.update_transfer(
-                            stage_icon="📥",
-                            stage_label="Downloading",
-                            title=title,
-                            post_idx=post_num,
-                            total_posts=total_posts,
-                            vid_idx=v_idx,
-                            total_vids=total_vids,
-                            provider=provider,
-                            current=cur,
-                            total=tot,
-                        )
-                    else:
-                        sum_cur = sum(c for c, _ in chunk_prog.values())
-                        sum_tot = sum(t for _, t in chunk_prog.values())
-                        active_n = len(chunk_prog)
-                        await card.update_transfer(
-                            stage_icon="📥",
-                            stage_label=f"Downloading ({active_n}x)",
-                            title=title,
-                            post_idx=post_num,
-                            total_posts=total_posts,
-                            vid_idx=min(active_n, total_vids),
-                            total_vids=total_vids,
-                            provider=provider,
-                            current=sum_cur,
-                            total=sum_tot,
-                        )
+                        if ui_enabled[0]:
+                            card.reset_stage_clock()
+                            card.emit_stage("Downloading", title, post_num, total_posts)
 
-                dl_path = await download_extracted_media(
-                    extracted,
-                    post_dir,
-                    f"p{post_num}_v{v_idx}",
-                    progress_callback=_dl_prog,
-                    cancel_event=cancel_event,
-                )
-                local_sources.append(dl_path)
+                    async def _dl_prog(cur: int, tot: int, cur_prov=att_prov):
+                        chunk_prog[v_idx] = (int(cur or 0), int(tot or 0))
+                        if not ui_enabled[0]:
+                            return
+                        if not dl_clock_started[0]:
+                            dl_clock_started[0] = True
+                            card.reset_stage_clock()
+                        if len(indexed_links) == 1:
+                            await card.update_transfer(
+                                stage_icon="📥",
+                                stage_label="Downloading",
+                                title=title,
+                                post_idx=post_num,
+                                total_posts=total_posts,
+                                vid_idx=v_idx,
+                                total_vids=total_vids,
+                                provider=cur_prov,
+                                current=cur,
+                                total=tot,
+                            )
+                        else:
+                            sum_cur = sum(c for c, _ in chunk_prog.values())
+                            sum_tot = sum(t for _, t in chunk_prog.values())
+                            active_n = len(chunk_prog)
+                            await card.update_transfer(
+                                stage_icon="📥",
+                                stage_label=f"Downloading ({active_n}x)",
+                                title=title,
+                                post_idx=post_num,
+                                total_posts=total_posts,
+                                vid_idx=min(active_n, total_vids),
+                                total_vids=total_vids,
+                                provider=provider,
+                                current=sum_cur,
+                                total=sum_tot,
+                            )
 
-                split_parts = await split_video_file(dl_path, SAFE_SPLIT_LIMIT_BYTES)
-                for sp in split_parts:
-                    if sp != dl_path:
-                        local_sources.append(sp)
-
-                for part_path in split_parts:
-                    if cancel_event.is_set():
-                        raise asyncio.CancelledError("Cancelled by user")
-                    # Option 2: Always extract each video's own real smart frame;
-                    # fall back to normalized forum poster only if FFmpeg extraction fails.
-                    prep_path, dur, w, h, prep_thumb = await prepare_video_for_upload(
-                        part_path, custom_thumb_path=None
+                    dl_path = await download_extracted_media(
+                        extracted,
+                        post_dir,
+                        f"p{post_num}_v{v_idx}",
+                        progress_callback=_dl_prog,
+                        cancel_event=cancel_event,
                     )
-                    if prep_thumb is None:
-                        prep_thumb = await _get_fallback_thumb()
-                    elif prep_thumb != post_thumb:
-                        local_thumbs.append(prep_thumb)
-                    local_items.append({
-                        "path": prep_path,
-                        "duration": dur,
-                        "width": w,
-                        "height": h,
-                        "thumb": prep_thumb,
-                    })
+                    local_sources.append(dl_path)
 
-                return {
-                    "v_idx": v_idx,
-                    "ok": True,
-                    "items": local_items,
-                    "sources": local_sources,
-                    "thumbs": local_thumbs,
-                }
-            except asyncio.CancelledError:
-                _cleanup_batch_files(local_items, local_sources, local_thumbs)
-                if dl_path is not None:
-                    remove_path(dl_path)
-                for sp in split_parts:
-                    remove_path(sp)
-                raise
-            except Exception as e:
-                reason_txt = _short_reason(e)
-                logger.warning(f"Mode 2 link failed ({link_url}): {e}")
-                _cleanup_batch_files(local_items, local_sources, local_thumbs)
-                if dl_path is not None:
-                    remove_path(dl_path)
-                for sp in split_parts:
-                    remove_path(sp)
-                return {
-                    "v_idx": v_idx,
-                    "ok": False,
-                    "error": reason_txt,
-                }
+                    split_parts = await split_video_file(dl_path, SAFE_SPLIT_LIMIT_BYTES)
+                    for sp in split_parts:
+                        if sp != dl_path:
+                            local_sources.append(sp)
+
+                    for part_path in split_parts:
+                        if cancel_event.is_set():
+                            raise asyncio.CancelledError("Cancelled by user")
+                        prep_path, dur, w, h, prep_thumb = await prepare_video_for_upload(
+                            part_path, custom_thumb_path=None
+                        )
+                        if prep_thumb is None:
+                            prep_thumb = await _get_fallback_thumb()
+                        elif prep_thumb != post_thumb:
+                            local_thumbs.append(prep_thumb)
+                        local_items.append({
+                            "path": prep_path,
+                            "duration": dur,
+                            "width": w,
+                            "height": h,
+                            "thumb": prep_thumb,
+                        })
+
+                    return {
+                        "v_idx": v_idx,
+                        "ok": True,
+                        "items": local_items,
+                        "sources": local_sources,
+                        "thumbs": local_thumbs,
+                    }
+                except asyncio.CancelledError:
+                    _cleanup_batch_files(local_items, local_sources, local_thumbs)
+                    if dl_path is not None:
+                        remove_path(dl_path)
+                    for sp in split_parts:
+                        remove_path(sp)
+                    raise
+                except Exception as e:
+                    last_exc = e
+                    logger.warning(f"Mode 2 link failed ({att_prov}: {att_url}): {e}")
+                    _cleanup_batch_files(local_items, local_sources, local_thumbs)
+                    if dl_path is not None:
+                        remove_path(dl_path)
+                    for sp in split_parts:
+                        remove_path(sp)
+
+            reason_txt = _short_reason(last_exc or RuntimeError("Extraction failed"))
+            return {
+                "v_idx": v_idx,
+                "ok": False,
+                "error": reason_txt,
+            }
 
     results = await asyncio.gather(
         *[_prep_one(v_idx, url) for v_idx, url in indexed_links],
@@ -635,6 +741,30 @@ async def _prepare_link_chunk(
     }
 
 
+def _build_slot_chunk_args(
+    slots_slice: list[dict],
+    start_v_idx: int,
+) -> tuple[list[tuple[int, str]], dict[int, list[tuple[str, str]]], dict[int, str], str]:
+    indexed_links: list[tuple[int, str]] = []
+    slot_fallbacks: dict[int, list[tuple[str, str]]] = {}
+    slot_providers: dict[int, str] = {}
+    prov_names: list[str] = []
+    for off, slot in enumerate(slots_slice):
+        cands = slot.get("candidates") or []
+        if not cands:
+            continue
+        v_idx = start_v_idx + off
+        prim_prov, prim_url = cands[0]
+        indexed_links.append((v_idx, prim_url))
+        slot_providers[v_idx] = prim_prov
+        if prim_prov not in prov_names:
+            prov_names.append(prim_prov)
+        if len(cands) > 1:
+            slot_fallbacks[v_idx] = list(cands[1:])
+    prov_lbl = " / ".join(prov_names) if prov_names else "multi-host"
+    return indexed_links, slot_fallbacks, slot_providers, prov_lbl
+
+
 async def _prepare_first_post_chunk(
     card: ProgressCard,
     post: dict,
@@ -646,15 +776,14 @@ async def _prepare_first_post_chunk(
     ui_enabled: list[bool],
 ) -> dict:
     """
-    Resolve & download first uploadable chunk across priority groups.
-    Minimum Expired + Merged Link Support:
-    If Priority #1 has >= 1 expired/failed links, probe all fallback providers (including
-    1-link merged uploads!) and select the provider with the fewest expired links
-    (0 expired / 100% intact wins immediately).
+    Resolve & download first uploadable chunk across priority groups or multi-section video_slots.
+    Multi-Section Posts: each titled video slot independently resolves & falls back across priority.
+    Standard Posts: Minimum Expired + Merged Link Support + equal-count index repair fallback.
     """
     post_dir.mkdir(parents=True, exist_ok=True)
+    video_slots = post.get("video_slots") or []
     groups = post.get("priority_groups") or []
-    if not groups:
+    if not video_slots and not groups:
         return {"has_groups": False, "cancelled": False}
 
     title = post.get("title") or "Untitled"
@@ -662,6 +791,59 @@ async def _prepare_first_post_chunk(
     # Option 2 extracts per-video real frames lazily during prep; avoid blocking upfront poster HTTP fetch
     post_thumb: Path | None = None
     last_group_error = "Extraction failed"
+
+    if video_slots:
+        first_slots = video_slots[:10]
+        indexed_links, slot_fallbacks, slot_providers, prov_lbl = _build_slot_chunk_args(first_slots, 1)
+        if not indexed_links:
+            return {"has_groups": False, "cancelled": False}
+        chunk_res = await _prepare_link_chunk(
+            card,
+            post,
+            post_dir,
+            post_thumb,
+            post_num=post_num,
+            total_posts=total_posts,
+            provider=prov_lbl,
+            fb_tag="",
+            indexed_links=indexed_links,
+            total_vids=len(video_slots),
+            cancel_event=cancel_event,
+            ui_enabled=ui_enabled,
+            slot_fallbacks=slot_fallbacks,
+            slot_providers=slot_providers,
+        )
+        if chunk_res["cancelled"]:
+            return {"has_groups": True, "cancelled": True, "post_thumb": post_thumb}
+        if chunk_res["last_error"]:
+            last_group_error = chunk_res["last_error"]
+        if chunk_res["items"]:
+            return {
+                "has_groups": True,
+                "cancelled": False,
+                "ready": True,
+                "is_slots": True,
+                "g_idx": 0,
+                "provider": prov_lbl,
+                "links": [],
+                "video_slots": video_slots,
+                "total_vids": len(video_slots),
+                "has_fallback": False,
+                "fb_tag": "",
+                "next_offset": len(first_slots),
+                "post_thumb": post_thumb,
+                "first_chunk": chunk_res,
+                "last_group_error": last_group_error,
+            }
+        return {
+            "has_groups": True,
+            "cancelled": False,
+            "ready": False,
+            "is_slots": True,
+            "post_thumb": post_thumb,
+            "failed_skips": len(chunk_res["pending_skips"]),
+            "last_group_error": last_group_error,
+        }
 
     g0 = groups[0]
     g0_slice = list(enumerate(g0["links"][:10], 1))
@@ -694,6 +876,7 @@ async def _prepare_first_post_chunk(
         ratio = (ok_cnt / total_cnt) if total_cnt > 0 else 0.0
         return (0 if ok_cnt > 0 else 1, exp_cnt, -ratio, -ok_cnt, idx)
 
+    probed_maps: dict[int, dict[int, dict | Exception]] = {0: g0_map}
     tested_indices: set[int] = {0}
     best_g_idx = 0
     best_slice = g0_slice
@@ -728,6 +911,7 @@ async def _prepare_first_post_chunk(
             cand_map, was_canc = await _resolve_link_slice(cand_slice, cancel_event=cancel_event)
             if was_canc:
                 return {"has_groups": True, "cancelled": True, "post_thumb": post_thumb}
+            probed_maps[g_idx] = cand_map
 
             cand_ok = _ok_count(cand_map)
             cand_rank = _provider_rank(cand_ok, len(cand_slice), g_idx)
@@ -769,6 +953,10 @@ async def _prepare_first_post_chunk(
         has_fallback = idx_pos < (len(candidate_order) - 1)
         fb_tag = " (fallback)" if g_idx > 0 else ""
 
+        eq_fallbacks, eq_pre_fb = _build_equal_count_slot_fallbacks(
+            groups, g_idx, 0, len(target_slice), probed_maps=probed_maps
+        )
+
         chunk_res = await _prepare_link_chunk(
             card,
             post,
@@ -783,6 +971,8 @@ async def _prepare_first_post_chunk(
             cancel_event=cancel_event,
             ui_enabled=ui_enabled,
             pre_extracted=pre_map,
+            slot_fallbacks=eq_fallbacks or None,
+            pre_fb_extracted=eq_pre_fb or None,
         )
         if chunk_res["cancelled"]:
             return {"has_groups": True, "cancelled": True, "post_thumb": post_thumb}
@@ -795,6 +985,9 @@ async def _prepare_first_post_chunk(
                 "has_groups": True,
                 "cancelled": False,
                 "ready": True,
+                "is_slots": False,
+                "groups": groups,
+                "probed_maps": probed_maps,
                 "g_idx": g_idx,
                 "provider": provider,
                 "links": links,
@@ -991,7 +1184,10 @@ async def run_direct_job(
                 first_chunk = prep["first_chunk"]
 
                 # 2-stage pipeline overlap: keep up to 2 future posts preparing while current uploads
-                if prep["next_offset"] >= len(links):
+                is_slots_mode = bool(prep.get("is_slots"))
+                slots_list = prep.get("video_slots") or []
+                more_total = len(slots_list) if is_slots_mode else len(links)
+                if prep["next_offset"] >= more_total:
                     _schedule_lookahead(p_idx)
 
                 async def _deliver_chunk(
@@ -1061,29 +1257,60 @@ async def run_direct_job(
                     last_group_error = chunk_err
 
                 offset = prep["next_offset"]
-                while grp_uploaded > 0 and offset < len(links) and not post_cancelled:
+                while grp_uploaded > 0 and offset < more_total and not post_cancelled:
                     if cancel_check and cancel_check():
                         cancel_event.set()
                         post_cancelled = True
                         break
-                    more_slice = list(enumerate(links[offset : offset + 10], offset + 1))
-                    offset += len(more_slice)
-                    if offset >= len(links):
-                        _schedule_lookahead(p_idx)
-                    more_res = await _prepare_link_chunk(
-                        card,
-                        post,
-                        post_dir,
-                        post_thumb,
-                        post_num=post_num,
-                        total_posts=disp_total,
-                        provider=provider,
-                        fb_tag=fb_tag,
-                        indexed_links=more_slice,
-                        total_vids=total_vids,
-                        cancel_event=cancel_event,
-                        ui_enabled=[True],
-                    )
+                    if is_slots_mode:
+                        next_slots = slots_list[offset : offset + 10]
+                        more_slice, more_fb, more_sprov, more_prov_lbl = _build_slot_chunk_args(next_slots, offset + 1)
+                        offset += len(next_slots)
+                        if offset >= more_total:
+                            _schedule_lookahead(p_idx)
+                        more_res = await _prepare_link_chunk(
+                            card,
+                            post,
+                            post_dir,
+                            post_thumb,
+                            post_num=post_num,
+                            total_posts=disp_total,
+                            provider=more_prov_lbl,
+                            fb_tag="",
+                            indexed_links=more_slice,
+                            total_vids=total_vids,
+                            cancel_event=cancel_event,
+                            ui_enabled=[True],
+                            slot_fallbacks=more_fb or None,
+                            slot_providers=more_sprov,
+                        )
+                    else:
+                        start_off = offset
+                        more_slice = list(enumerate(links[start_off : start_off + 10], start_off + 1))
+                        offset += len(more_slice)
+                        if offset >= more_total:
+                            _schedule_lookahead(p_idx)
+                        more_eq_fb, _ = _build_equal_count_slot_fallbacks(
+                            prep.get("groups") or post.get("priority_groups") or [],
+                            prep["g_idx"],
+                            start_off,
+                            len(more_slice),
+                        )
+                        more_res = await _prepare_link_chunk(
+                            card,
+                            post,
+                            post_dir,
+                            post_thumb,
+                            post_num=post_num,
+                            total_posts=disp_total,
+                            provider=provider,
+                            fb_tag=fb_tag,
+                            indexed_links=more_slice,
+                            total_vids=total_vids,
+                            cancel_event=cancel_event,
+                            ui_enabled=[True],
+                            slot_fallbacks=more_eq_fb or None,
+                        )
                     if more_res["cancelled"]:
                         post_cancelled = True
                         break
