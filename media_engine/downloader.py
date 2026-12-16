@@ -598,7 +598,12 @@ def _ffmpeg_supports_allowed_extensions() -> bool:
 
 
 _CURL_HLS_CONCURRENCY = 12
+_CF_CDN_MARKERS = (
+    "tnmr.org", "streambucket", "mystor", "lplaygo",
+    "lulustream", "cdn1.site", "pondr.org", "luluvdo", "luluvideo",
+)
 _NRE_MISSING_WARNED = False
+_NRE_DISABLED = False
 
 
 async def _download_m3u8_via_curl_cffi(
@@ -855,12 +860,15 @@ async def _download_m3u8_via_n_m3u8dl_re(
     cancel_event: asyncio.Event = None,
 ) -> bool:
     """Blazing-fast C#/.NET HLS downloader via N_m3u8DL-RE CLI when installed on system PATH."""
-    global _NRE_MISSING_WARNED
+    global _NRE_MISSING_WARNED, _NRE_DISABLED
+    if _NRE_DISABLED:
+        return False
+
     exe = shutil.which("N_m3u8DL-RE")
     if not exe:
         if not _NRE_MISSING_WARNED:
             _NRE_MISSING_WARNED = True
-            logger.warning("N_m3u8DL-RE binary not found on PATH; using yt-dlp native HLS engine.")
+            logger.info("N_m3u8DL-RE binary not found on PATH; using yt-dlp native HLS engine.")
         return False
 
     work_dir = target_path.parent / f".nre_{target_path.stem}_{int(time.time() * 1000) % 10000}"
@@ -874,7 +882,7 @@ async def _download_m3u8_via_n_m3u8dl_re(
         "--tmp-dir", str(work_dir),
         "--save-name", save_name,
         "--thread-count", "16",
-        "--download-retry-count", "4",
+        "--download-retry-count", "2",
         "--auto-select",
         "--no-log",
         "-M", "format=mp4",
@@ -913,11 +921,18 @@ async def _download_m3u8_via_n_m3u8dl_re(
         if proc.returncode != 0:
             err_b = await proc.stderr.read() if proc.stderr else b""
             err_txt = err_b.decode("utf-8", errors="ignore")[-250:].strip()
-            logger.warning(
-                f"N_m3u8DL-RE exited {proc.returncode} ({target_path.name})"
-                + (f": {err_txt}" if err_txt else "")
-                + "; falling back to yt-dlp."
-            )
+            if proc.returncode < 0 or proc.returncode >= 126:
+                _NRE_DISABLED = True
+                logger.warning(
+                    f"N_m3u8DL-RE crashed fatally (exit {proc.returncode}) on {target_path.name}; "
+                    "disabling N_m3u8DL-RE for this session and using yt-dlp native HLS."
+                )
+            else:
+                logger.warning(
+                    f"N_m3u8DL-RE exited {proc.returncode} ({target_path.name})"
+                    + (f": {err_txt}" if err_txt else "")
+                    + "; falling back to yt-dlp."
+                )
             return False
 
         candidates = sorted(
@@ -935,6 +950,10 @@ async def _download_m3u8_via_n_m3u8dl_re(
             proc.kill()
         target_path.unlink(missing_ok=True)
         raise
+    except OSError as e:
+        _NRE_DISABLED = True
+        logger.warning(f"N_m3u8DL-RE binary failed to launch ({e}); disabling for this session.")
+        return False
     except Exception as e:
         logger.warning(f"N_m3u8DL-RE failed ({target_path.name}): {e}; falling back to yt-dlp.")
         return False
@@ -969,13 +988,16 @@ async def download_m3u8_stream(
             header_lines.append(f"{k}: {v}")
     header_str = "\r\n".join(header_lines) + "\r\n"
 
-    # 0. Blazing-Fast N_m3u8DL-RE HLS Engine (when installed)
-    nre_success = await _download_m3u8_via_n_m3u8dl_re(
-        m3u8_url, target_path, clean_headers, progress_callback, cancel_event
-    )
-    if nre_success and target_path.exists() and target_path.stat().st_size > 0:
-        logger.info(f"HLS stream downloaded via N_m3u8DL-RE (16 threads): {target_path.name}")
-        return target_path
+    is_cf_cdn = any(cdn in m3u8_url.lower() for cdn in _CF_CDN_MARKERS)
+
+    # 0. Blazing-Fast N_m3u8DL-RE HLS Engine (skip TLS-strict Cloudflare WAF CDNs; go straight to Chrome TLS yt-dlp)
+    if not is_cf_cdn:
+        nre_success = await _download_m3u8_via_n_m3u8dl_re(
+            m3u8_url, target_path, clean_headers, progress_callback, cancel_event
+        )
+        if nre_success and target_path.exists() and target_path.stat().st_size > 0:
+            logger.info(f"HLS stream downloaded via N_m3u8DL-RE (16 threads): {target_path.name}")
+            return target_path
 
     # 1. Primary HLS Strategy (fast concurrent Chrome TLS impersonation + native AES-128 + disguised segment support)
     yt_success = await _download_m3u8_via_ytdlp(
@@ -993,7 +1015,6 @@ async def download_m3u8_stream(
         logger.info(f"HLS stream downloaded via curl_cffi: {target_path.name}")
         return target_path
 
-    is_cf_cdn = any(cdn in m3u8_url for cdn in ("tnmr.org", "streambucket", "mystor", "lplaygo", "lulustream", "cdn1.site", "pondr.org", "luluvdo", "luluvideo"))
     if is_cf_cdn:
         raise RuntimeError("Access forbidden by host CDN (Cloudflare WAF). Stream server blocked download attempts.")
 
