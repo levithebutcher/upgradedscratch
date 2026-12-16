@@ -49,6 +49,44 @@ def build_direct_caption(
     return "\n".join(lines)
 
 
+def build_skipped_card(
+    post: dict,
+    *,
+    reason: str,
+    host: str = "",
+    vid_idx: int = 0,
+    total_vids: int = 0,
+) -> str:
+    """Build minimal Mode-1-style quoted postcard for a skipped post or video link (no dead stream links)."""
+    header = _format_header_quote(post, max_total_len=850)
+    lines = [header, ""]
+
+    post_url = post.get("post_url") or ""
+    if post_url:
+        lines.append(f'🔗 <a href="{html.escape(post_url)}">Original Post</a>')
+        lines.append("")
+
+    clean_reason = (reason or "Failed").strip()
+    clean_host = (host or "").strip()
+    if not clean_host and ":" in clean_reason:
+        prefix, _, rest = clean_reason.partition(":")
+        if prefix.strip() and " " not in prefix.strip() and len(prefix.strip()) <= 24:
+            clean_host = prefix.strip()
+            clean_reason = rest.strip()
+    elif clean_host and clean_reason.lower().startswith(f"{clean_host.lower()}:"):
+        clean_reason = clean_reason[len(clean_host) + 1 :].strip()
+
+    if vid_idx > 0 and total_vids > 0:
+        badge = f"⚠️ <b>Skipped Video {vid_idx}/{total_vids}</b>"
+    else:
+        badge = "⚠️ <b>Skipped Post</b>"
+    if clean_host:
+        badge += f" • <code>{html.escape(clean_host)}</code>"
+
+    lines.append(f"<blockquote>{badge}\n• <code>{html.escape(clean_reason[:240])}</code></blockquote>")
+    return "\n".join(lines)
+
+
 async def download_extracted_media(
     extracted: dict,
     dest_dir: Path,

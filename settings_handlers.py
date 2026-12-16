@@ -7,6 +7,7 @@
 from datetime import timezone
 import html
 import logging
+import re
 
 from telegram import Update
 from telegram.constants import ParseMode
@@ -559,7 +560,7 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
 
 
 def _extract_poll_target_candidate(message) -> int | str | None:
-    """Resolve forwarded channel/group origin or typed chat ID / @username."""
+    """Resolve forwarded channel/group origin, numeric/-100 ID, Telegram Web #hash, or @username."""
     origin = getattr(message, "forward_origin", None)
     if origin is not None:
         chat_obj = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
@@ -574,6 +575,12 @@ def _extract_poll_target_candidate(message) -> int | str | None:
         return None
     if raw.lstrip("-").isdigit():
         return int(raw)
+    m_hash_id = re.search(r"(?:^|[#/=\s])(-100\d{6,})(?:$|\D)", raw)
+    if m_hash_id:
+        return int(m_hash_id.group(1))
+    m_plain_neg = re.fullmatch(r"[#/]*(-\d{5,})", raw)
+    if m_plain_neg:
+        return int(m_plain_neg.group(1))
     if raw.startswith("@") and len(raw) > 2:
         return raw.split()[0]
     for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
@@ -600,8 +607,14 @@ async def try_handle_poll_target_input(update: Update, context: ContextTypes.DEF
 
     cand = _extract_poll_target_candidate(message)
     if cand is None:
+        raw_txt = (getattr(message, "text", None) or "").strip().lower()
+        invite_note = (
+            "<i>Invite links (<code>t.me/+...</code>) cannot be resolved directly by bots.</i>\n"
+            if "t.me/+" in raw_txt
+            else ""
+        )
         await message.reply_text(
-            "<blockquote>❌ Could not detect a Channel/Group.\n"
+            f"<blockquote>❌ Could not detect a Channel/Group.\n{invite_note}"
             "Forward a post from your Channel/Group, or send <code>-100...</code> / <code>@username</code>.</blockquote>",
             parse_mode=ParseMode.HTML,
             reply_markup=build_poll_target_prompt_keyboard(),

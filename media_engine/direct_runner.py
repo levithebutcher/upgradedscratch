@@ -23,6 +23,7 @@ from media_engine.config_bridge import DOWNLOAD_DIR
 from media_engine.extractors.manager import extract_media_link
 from media_engine.media_prep import (
     build_direct_caption,
+    build_skipped_card,
     download_extracted_media,
     normalize_video_thumbnail,
     prepare_video_for_upload,
@@ -917,8 +918,7 @@ async def run_direct_job(
                 await _send_notice(
                     bot,
                     chat_id,
-                    f"<blockquote>❌ <b>Skipped Post</b> • <i>{title_esc}</i>\n"
-                    "• Reason: <code>No priority provider links found</code></blockquote>",
+                    build_skipped_card(post, reason="No priority provider links found"),
                 )
                 continue
 
@@ -1004,8 +1004,13 @@ async def run_direct_job(
                             await _send_notice(
                                 bot,
                                 chat_id,
-                                f"<blockquote>⚠️ <b>Skipped Video {skipped_idx}/{total_vids}</b> • <i>{title_esc}</i>\n"
-                                f"• Host: <code>{html.escape(provider)}</code> • <code>{html.escape(reason_txt)}</code></blockquote>",
+                                build_skipped_card(
+                                    post,
+                                    reason=reason_txt,
+                                    host=provider,
+                                    vid_idx=skipped_idx,
+                                    total_vids=total_vids,
+                                ),
                             )
                     return uploaded_here, cur_album, err_msg
 
@@ -1063,8 +1068,13 @@ async def run_direct_job(
                             await _send_notice(
                                 bot,
                                 chat_id,
-                                f"<blockquote>⚠️ <b>Skipped Video {skipped_idx}/{total_vids}</b> • <i>{title_esc}</i>\n"
-                                f"• Host: <code>{html.escape(provider)}</code> • <code>{html.escape(reason_txt)}</code></blockquote>",
+                                build_skipped_card(
+                                    post,
+                                    reason=reason_txt,
+                                    host=provider,
+                                    vid_idx=skipped_idx,
+                                    total_vids=total_vids,
+                                ),
                             )
 
                 post_uploaded_count = grp_uploaded
@@ -1140,8 +1150,7 @@ async def run_direct_job(
                     await _send_notice(
                         bot,
                         chat_id,
-                        f"<blockquote>❌ <b>Skipped Post</b> • <i>{title_esc}</i>\n"
-                        f"• Reason: <code>{html.escape(last_group_error)}</code></blockquote>",
+                        build_skipped_card(post, reason=last_group_error),
                     )
 
         return {
