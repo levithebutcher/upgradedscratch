@@ -244,6 +244,7 @@ async def _flush_video_batch(
     album_num: int,
     total_links: int,
     cancel_event: asyncio.Event,
+    skipped_notes: list[tuple[int, str]] | None = None,
 ) -> int:
     """Upload accumulated 1..10 video items (single or Telegram album) with heartbeat and cleanup."""
     if not batch_items:
@@ -316,6 +317,7 @@ async def _flush_video_batch(
             post,
             part_idx=album_num,
             total_parts=max(album_num, (total_links + 9) // 10) if total_links > 10 else 1,
+            skipped_notes=skipped_notes,
         )
         await upload_video_group_hybrid(
             bot,
@@ -983,6 +985,7 @@ async def run_direct_job(
                                 album_num=cur_album,
                                 total_links=total_vids,
                                 cancel_event=cancel_event,
+                                skipped_notes=c_skips if is_final_sub else None,
                             )
                             uploaded_here += sent_n
                             videos_uploaded += sent_n
@@ -999,19 +1002,7 @@ async def run_direct_job(
                         _cleanup_batch_files(c_items, c_sources, c_thumbs)
 
                     if uploaded_here > 0 and c_skips:
-                        for skipped_idx, reason_txt in c_skips:
-                            videos_skipped += 1
-                            await _send_notice(
-                                bot,
-                                chat_id,
-                                build_skipped_card(
-                                    post,
-                                    reason=reason_txt,
-                                    host=provider,
-                                    vid_idx=skipped_idx,
-                                    total_vids=total_vids,
-                                ),
-                            )
+                        videos_skipped += len(c_skips)
                     return uploaded_here, cur_album, err_msg
 
                 grp_uploaded, next_album, chunk_err = await _deliver_chunk(
@@ -1063,19 +1054,26 @@ async def run_direct_job(
                         if more_err:
                             last_group_error = more_err
                     elif more_res["pending_skips"]:
-                        for skipped_idx, reason_txt in more_res["pending_skips"]:
-                            videos_skipped += 1
-                            await _send_notice(
-                                bot,
-                                chat_id,
-                                build_skipped_card(
-                                    post,
-                                    reason=reason_txt,
-                                    host=provider,
-                                    vid_idx=skipped_idx,
-                                    total_vids=total_vids,
-                                ),
-                            )
+                        videos_skipped += len(more_res["pending_skips"])
+                        first_idx, first_reason = more_res["pending_skips"][0]
+                        if len(more_res["pending_skips"]) == 1:
+                            tail_reason = first_reason
+                            tail_idx = first_idx
+                        else:
+                            idxs = ", ".join(f"#{i}" for i, _ in more_res["pending_skips"][:5])
+                            tail_reason = f"{len(more_res['pending_skips'])} links failed ({idxs})"
+                            tail_idx = 0
+                        await _send_notice(
+                            bot,
+                            chat_id,
+                            build_skipped_card(
+                                post,
+                                reason=tail_reason,
+                                host=provider,
+                                vid_idx=tail_idx,
+                                total_vids=total_vids,
+                            ),
+                        )
 
                 post_uploaded_count = grp_uploaded
                 if post_uploaded_count == 0 and not has_fallback and not post_cancelled:

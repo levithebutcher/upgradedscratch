@@ -32,20 +32,38 @@ from media_engine.downloader import (
 logger = logging.getLogger(__name__)
 
 
+def _format_missing_caption_line(skipped_notes: list[tuple[int, str]] | None) -> str:
+    if not skipped_notes:
+        return ""
+    if len(skipped_notes) == 1:
+        idx, reason = skipped_notes[0]
+        short_r = (reason or "failed").strip()[:48]
+        return f"⚠️ <i>Missing: Video #{idx} (<code>{html.escape(short_r)}</code>)</i>"
+    shown = ", ".join(f"#{idx}" for idx, _ in skipped_notes[:5])
+    if len(skipped_notes) > 5:
+        shown += f" +{len(skipped_notes) - 5} more"
+    return f"⚠️ <i>Missing Videos: {shown} (failed/deleted)</i>"
+
+
 def build_direct_caption(
     post: dict,
     *,
     part_idx: int = 1,
     total_parts: int = 1,
+    skipped_notes: list[tuple[int, str]] | None = None,
 ) -> str:
-    """Build minimal clean quoted caption for delivered video (NO embed links)."""
-    header = _format_header_quote(post, max_total_len=850)
+    """Build minimal clean quoted caption for delivered video (with inline missing-video note)."""
+    max_hdr = 740 if skipped_notes else 850
+    header = _format_header_quote(post, max_total_len=max_hdr)
     lines = [header]
     if total_parts > 1:
         lines.append(f"\n🎬 <b>Part {part_idx}/{total_parts}</b>")
     post_url = post.get("post_url") or ""
     if post_url:
         lines.append(f'\n🔗 <a href="{html.escape(post_url)}">Original Post</a>')
+    miss_line = _format_missing_caption_line(skipped_notes)
+    if miss_line:
+        lines.append(f"\n{miss_line}")
     return "\n".join(lines)
 
 
