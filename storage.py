@@ -305,45 +305,6 @@ def set_user_priority(user_id: int | str, priority: list) -> None:
         _save_user_settings(settings)
 
 
-def get_recent_searches(user_id: int | str, max_items: int = 4) -> list[str]:
-    """User ki recent /search queries return karein (newest first)."""
-    with _lock:
-        settings = _load_user_settings()
-        user = settings.get(str(user_id))
-        if not isinstance(user, dict):
-            return []
-        raw = user.get("recent_searches")
-        if not isinstance(raw, list):
-            return []
-        out: list[str] = []
-        for item in raw:
-            if isinstance(item, str):
-                cleaned = " ".join(item.split()).strip()
-                if cleaned and cleaned not in out:
-                    out.append(cleaned)
-            if len(out) >= max_items:
-                break
-        return out
-
-
-def add_recent_search(user_id: int | str, query: str, max_items: int = 4) -> None:
-    """User ki recent search query save karein (deduped, capped, Drive-safe atomic)."""
-    cleaned = " ".join((query or "").split()).strip()
-    if not cleaned:
-        return
-    cleaned = cleaned[:90]
-    with _lock:
-        settings = _load_user_settings()
-        key = str(user_id)
-        if key not in settings or not isinstance(settings.get(key), dict):
-            settings[key] = {"mode": DEFAULT_MODE, "priority": list(DEFAULT_PRIORITY)}
-        existing = settings[key].get("recent_searches")
-        items = [x for x in existing if isinstance(x, str)] if isinstance(existing, list) else []
-        deduped = [cleaned] + [x for x in items if x.lower() != cleaned.lower()]
-        settings[key]["recent_searches"] = deduped[:max_items]
-        _save_user_settings(settings)
-
-
 # ===============================================================
 # BOT STATE (Polling persistence)
 # ===============================================================

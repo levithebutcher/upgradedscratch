@@ -7,7 +7,6 @@
 #   - Sort: Newest / Relevancy
 #   - Date: All / Today / 7d / 30d / custom from:... to:...
 #   - New Only toggle (skips sent_posts.json)
-#   - Recent Searches 1-tap chips (persisted in user_settings.json)
 #   - Query syntax: limit:N, host:<provider>, from:... to:...
 #   - Preview Card with pagination, direct pick [1..5], Fetch All / First N
 #   - Zero-result smart retry buttons
@@ -57,8 +56,6 @@ from scraper import (
     search_site_topics,
 )
 from storage import (
-    add_recent_search,
-    get_recent_searches,
     get_user_settings,
     is_post_sent,
 )
@@ -273,18 +270,6 @@ def _build_setup_card(st: dict, user_id: int | str) -> tuple[str, InlineKeyboard
         ],
     ]
 
-    recents = get_recent_searches(user_id, max_items=4)
-    if recents:
-        chip_row: list[InlineKeyboardButton] = []
-        for idx, rq in enumerate(recents):
-            lbl = rq[:18] + ("…" if len(rq) > 18 else "")
-            chip_row.append(InlineKeyboardButton(f"🕒 {lbl}", callback_data=f"srch:rec:{idx}"))
-            if len(chip_row) == 2:
-                rows.append(chip_row)
-                chip_row = []
-        if chip_row:
-            rows.append(chip_row)
-
     rows.append([InlineKeyboardButton("❌ Cancel", callback_data="srch:cancel")])
     return text, InlineKeyboardMarkup(rows)
 
@@ -442,8 +427,6 @@ async def _run_search_query(
     if parsed["custom_start"] or parsed["custom_end"]:
         st["custom_start"] = parsed["custom_start"]
         st["custom_end"] = parsed["custom_end"]
-
-    add_recent_search(user_id, query_str, max_items=4)
 
     admin_user = is_admin(user_id)
     eff_limit = parsed["limit"] if parsed["limit"] > 0 else (100 if admin_user else MAX_SCRAPE_RESULTS)
@@ -851,16 +834,6 @@ async def handle_search_callback(update: Update, context: ContextTypes.DEFAULT_T
         txt, kb = _build_forum_picker(st)
         await _answer_query_safe(query, "Whole Site")
         await _edit_message_safe(query, txt, reply_markup=kb)
-        return
-
-    if data.startswith("srch:rec:"):
-        idx = int(data.split(":", 2)[2] or 0)
-        recents = get_recent_searches(user.id, max_items=4)
-        if 0 <= idx < len(recents):
-            await _answer_query_safe(query, f"Searching...")
-            await _run_search_query(query, context, chat_id, user.id, recents[idx], is_new_text=False)
-            return
-        await _answer_query_safe(query, "Expired", show_alert=True)
         return
 
     if data.startswith("srch:rtry:"):
