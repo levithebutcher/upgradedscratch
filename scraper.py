@@ -1481,6 +1481,210 @@ def _page_oldest_dt(items: list[dict]):
     return min(dts) if dts else None
 
 
+def split_search_terms(raw_query: str) -> tuple[str, list[str]]:
+    """
+    Separate positive search terms (preserving "exact phrases") from -excluded keywords.
+    Returns: (ips_query_str, exclude_words_lower)
+    """
+    text = (raw_query or "").strip()
+    if not text:
+        return "", []
+    # Tokenize keeping quoted phrases intact (including -"phrase" exclusions)
+    tokens = re.findall(r'-?"[^"]+"|\S+', text)
+    pos_tokens: list[str] = []
+    excludes: list[str] = []
+    for tok in tokens:
+        if tok.startswith("-") and len(tok) > 1:
+            ex = tok[1:].strip('"').strip().lower()
+            if ex:
+                excludes.append(ex)
+        else:
+            pos_tokens.append(tok)
+    return " ".join(pos_tokens).strip(), excludes
+
+
+def _extract_search_items_from_soup(soup: BeautifulSoup, resolved_url: str) -> list[dict]:
+    """Parse native IPS /search/ result rows into normalized post item dicts."""
+    items: list[dict] = []
+    seen_ids: set[str] = set()
+    rows = soup.select('li[data-role="activityItem"], ol.ipsStream li.ipsStreamItem')
+    for row in rows:
+        link = row.select_one('h2.ipsStreamItem_title a[href*="/topic/"]') or row.select_one('a[href*="/topic/"]')
+        if not link:
+            continue
+        href = (link.get("href") or "").strip()
+        if not href:
+            continue
+        full_url = _clean_topic_url(urljoin(resolved_url, href))
+        ckey = _post_cache_key(full_url)
+        if ckey in seen_ids:
+            continue
+        seen_ids.add(ckey)
+
+        title = " ".join(link.get_text(" ", strip=True).split()) or _extract_candidate_title(link)
+        if not title:
+            continue
+
+        forum_a = row.select_one('p.ipsStreamItem_status a[href*="/forum/"]')
+        forum_name = _shorten_forum_name(" ".join(forum_a.get_text(" ", strip=True).split())) if forum_a else None
+
+        dt_ist = None
+        time_el = row.find("time")
+        if time_el and time_el.get("datetime"):
+            dt_ist = parse_iso_to_ist(time_el.get("datetime"))
+        if dt_ist is None:
+            raw_ts = row.get("data-timestamp")
+            if raw_ts and str(raw_ts).isdigit():
+                try:
+                    dt_ist = parse_iso_to_ist(datetime.fromtimestamp(int(raw_ts), tz=timezone.utc).isoformat())
+                except Exception:
+                    dt_ist = None
+        if dt_ist is None and time_el:
+            dt_ist = parse_relative_to_ist(time_el.get_text(strip=True))
+
+        items.append({
+            "title": title,
+            "url": full_url,
+            "dt_ist": dt_ist,
+            "forum_name": forum_name,
+            "is_pinned": False,
+        })
+    return items
+
+
+def search_site_topics(
+    query: str,
+    *,
+    node_ids: list[str] | None = None,
+    search_in: str = "titles",
+    match_mode: str = "and",
+    sortby: str = "newest",
+    start_dt: datetime | None = None,
+    end_dt: datetime | None = None,
+    exclude_words: list[str] | None = None,
+    limit: int = 50,
+    max_pages: int = 12,
+    exclude_url_fn=None,
+    on_progress=None,
+    cancel_check=None,
+) -> dict:
+    """
+    Native IPS /search/ engine wrapper across one forum, multiple forums (nodes=2,20), or whole site.
+    Returns: {"posts": [...], "pages_scanned": int, "total_pages": int | None, "truncated": bool, "cancelled": bool}
+    """
+    pos_query, parsed_excludes = split_search_terms(query)
+    if not pos_query:
+        return {"posts": [], "pages_scanned": 0, "total_pages": 0, "truncated": False, "cancelled": False}
+
+    all_excludes = list(dict.fromkeys([e.lower() for e in (exclude_words or []) if e] + parsed_excludes))
+    clean_nodes = [str(n).strip() for n in (node_ids or []) if str(n).strip().isdigit()]
+    search_in_norm = "titles" if search_in == "titles" else "all"
+    match_norm = "or" if match_mode == "or" else "and"
+    sort_norm = "relevancy" if sortby == "relevancy" else "newest"
+    eff_max_pages = min(max(1, int(max_pages)), max(MAX_RANGE_PAGES, ADMIN_MAX_RANGE_PAGES))
+    has_limit = bool(limit and int(limit) > 0)
+
+    params: dict[str, str] = {
+        "q": pos_query,
+        "type": "forums_topic",
+        "search_and_or": match_norm,
+        "sortby": sort_norm,
+    }
+    if search_in_norm == "titles":
+        params["search_in"] = "titles"
+    if clean_nodes:
+        params["nodes"] = ",".join(clean_nodes)
+    if start_dt is not None:
+        # Pad 1 day back server-side to avoid TZ mismatch; enforce exact IST boundary client-side
+        params["start_after"] = str(max(0, int(start_dt.timestamp()) - 86400))
+    if end_dt is not None:
+        params["start_before"] = str(int(end_dt.timestamp()) + 86400)
+
+    matched: list[dict] = []
+    seen_keys: set[str] = set()
+    pages_scanned = 0
+    total_pages: int | None = None
+    truncated = False
+    cancelled = False
+
+    raw_origin = _working_mirror or BASE_URL
+    base_origin = (
+        raw_origin.strip("/").split("/")[0]
+        if "://" not in raw_origin
+        else (_extract_hostname(raw_origin) or _extract_hostname(BASE_URL))
+    )
+    base_search_url = f"https://{base_origin}/search/"
+
+    for page_num in range(1, eff_max_pages + 1):
+        if cancel_check and cancel_check():
+            cancelled = True
+            break
+        if on_progress:
+            try:
+                on_progress(page_num, len(matched), total_pages or eff_max_pages)
+            except Exception:
+                pass
+
+        p = dict(params)
+        if page_num > 1:
+            p["page"] = str(page_num)
+        url = f"{base_search_url}?{urlencode(p)}"
+        soup, resolved_url = _fetch_soup(url)
+        pages_scanned += 1
+        if total_pages is None:
+            total_pages = _extract_total_pages(soup)
+
+        page_items = _extract_search_items_from_soup(soup, resolved_url)
+        if not page_items:
+            break
+
+        new_raw_on_page = 0
+        for it in page_items:
+            ckey = _post_cache_key(it["url"])
+            if ckey in seen_keys:
+                continue
+            seen_keys.add(ckey)
+            new_raw_on_page += 1
+
+            t_low = (it.get("title") or "").lower()
+            if all_excludes and any(ex in t_low for ex in all_excludes):
+                continue
+
+            dt_val = it.get("dt_ist")
+            if start_dt is not None and dt_val is not None and dt_val < start_dt:
+                continue
+            if end_dt is not None and dt_val is not None and dt_val > end_dt:
+                continue
+            if (start_dt is not None or end_dt is not None) and dt_val is None:
+                continue
+
+            if exclude_url_fn and exclude_url_fn(it["url"]):
+                continue
+
+            matched.append(it)
+            if has_limit and len(matched) >= int(limit):
+                truncated = True
+                break
+
+        if truncated:
+            break
+        if total_pages is not None and page_num >= total_pages:
+            break
+        if total_pages is None and (len(page_items) < 25 or new_raw_on_page == 0):
+            break
+
+    if not truncated and total_pages is not None and pages_scanned < total_pages and pages_scanned >= eff_max_pages:
+        truncated = True
+
+    return {
+        "posts": matched,
+        "pages_scanned": pages_scanned,
+        "total_pages": total_pages,
+        "truncated": truncated,
+        "cancelled": cancelled,
+    }
+
+
 def get_filtered_forum_posts(
     forum_url: str,
     filter_spec: FilterSpec,
@@ -1489,9 +1693,35 @@ def get_filtered_forum_posts(
 ) -> dict:
     """
     Forum pages ko start_date descending order mein scan karke FilterSpec ke hisaab se posts nikaalein.
+    Search queries ke liye native IPS /search/?nodes=<id> use karta hai (fast + archive-complete).
     Purani date ranges ke liye Binary Search se seedha target page par jump karta hai.
     Returns: {"posts": [...], "pages_scanned": int, "truncated": bool, "cancelled": bool}
     """
+    if filter_spec.kind == "search" and (filter_spec.query or "").strip():
+        m_fid = _FORUM_ID_RE.search(forum_url or "")
+        if m_fid:
+            try:
+                res = search_site_topics(
+                    filter_spec.query,
+                    node_ids=[m_fid.group(1)],
+                    search_in="titles",
+                    match_mode="and",
+                    sortby="newest",
+                    start_dt=filter_spec.start_dt,
+                    end_dt=filter_spec.end_dt,
+                    limit=filter_spec.limit,
+                    max_pages=min(max(1, filter_spec.max_pages), 15),
+                    on_progress=on_progress,
+                    cancel_check=cancel_check,
+                )
+                return {
+                    "posts": res["posts"],
+                    "pages_scanned": res["pages_scanned"],
+                    "truncated": res["truncated"],
+                    "cancelled": res["cancelled"],
+                }
+            except Exception as e:
+                logger.warning(f"Native IPS search failed for forum {m_fid.group(1)} ({e}); falling back to page scan.")
     matched: list[dict] = []
     seen: set[str] = set()
     page_cache: dict[int, list[dict]] = {}

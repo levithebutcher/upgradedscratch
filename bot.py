@@ -82,6 +82,12 @@ from forum_handlers import (
     start_scrape,
 )
 from keyboards import build_stop_keyboard
+from search_handlers import (
+    clear_awaiting_search,
+    cmd_search,
+    handle_search_callback,
+    try_handle_search_text,
+)
 from media_engine.aria2_manager import aria2_manager
 from media_engine.mtproto_uploader import close_mtproto_client
 from media_engine.staging import clean_stale_direct_jobs
@@ -153,13 +159,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     chat_id = message.chat_id
     clear_awaiting_filter(context)
+    clear_awaiting_search(context)
     clear_awaiting_poll_target(context)
     if not is_chat_busy(chat_id):
         await cleanup_ephemeral_msg(context, chat_id)
 
     text = (
         "<blockquote>🔪 <b>ButcherScraper</b>\n"
-        "<i>Send a /topic/ or /forum/ link, or use /forums to browse.</i></blockquote>"
+        "<i>Send a /topic/ or /forum/ link, use /forums to browse, or /search to find posts.</i></blockquote>"
     )
     await message.reply_text(text, parse_mode=ParseMode.HTML)
 
@@ -174,6 +181,7 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     chat_id = message.chat_id
     clear_awaiting_filter(context)
+    clear_awaiting_search(context)
     clear_awaiting_poll_target(context)
     uid = getattr(update.effective_user, "id", None)
     args = getattr(context, "args", None) or []
@@ -240,18 +248,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raw_text = message.text.strip()
     url = _extract_first_url(raw_text)
 
-    # 1. Non-URL input: check active filter prompt first
+    # 1. Non-URL input: check active forum filter or /search prompt first
     if not url:
         if await try_handle_filter_text(update, context):
             return
+        if await try_handle_search_text(update, context):
+            return
         await message.reply_text(
-            "<blockquote>❌ Send a valid URL or use <code>/forums</code>.</blockquote>",
+            "<blockquote>❌ Send a valid URL, use <code>/forums</code>, or <code>/search</code>.</blockquote>",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    # URL received -> clear any stale filter / target prompt state
+    # URL received -> clear any stale filter / search / target prompt state
     clear_awaiting_filter(context)
+    clear_awaiting_search(context)
     clear_awaiting_poll_target(context)
 
     if not is_valid_dropmms_url(url):
@@ -504,6 +515,7 @@ async def post_init(app: Application) -> None:
         await app.bot.set_my_commands([
             BotCommand("start", "Welcome guide"),
             BotCommand("forums", "Browse video forums & filters"),
+            BotCommand("search", "Advanced whole-site & multi-forum search"),
             BotCommand("settings", "Mode, priority & polling settings"),
             BotCommand("status", "View settings & polling status"),
             BotCommand("stop", "Stop active scraping"),
@@ -602,6 +614,7 @@ def main():
     # Commands
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler(["forums", "scrape"], cmd_forums))
+    app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler(["stop", "cancel"], cmd_stop))
@@ -609,8 +622,9 @@ def main():
     app.add_handler(CommandHandler("priority", cmd_priority))
     app.add_handler(CommandHandler("polling", cmd_polling))
 
-    # Inline button callbacks (settings first, then forum/filter)
+    # Inline button callbacks (settings, advanced search, then forum/filter)
     app.add_handler(CallbackQueryHandler(handle_settings_callback, pattern=r"^stg:"))
+    app.add_handler(CallbackQueryHandler(handle_search_callback, pattern=r"^srch:"))
     app.add_handler(CallbackQueryHandler(handle_forum_callback))
 
     # Message handler (text, URLs, or forwarded channel/group messages; ignore edited messages)
