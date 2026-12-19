@@ -151,13 +151,12 @@ def end_scrape(chat_id: int) -> None:
     _cancelled_chats.discard(chat_id)
 
 
-def request_stop(chat_id: int, *, is_admin_caller: bool = False) -> bool:
-    """Register stop request for manual scrapes and active direct polling jobs."""
+def request_stop(chat_id: int) -> bool:
+    """Register stop request strictly for this chat's manual scrape (never polling)."""
     was_active = chat_id in _active_scrapes
     if was_active:
         _cancelled_chats.add(chat_id)
-    poll_stopped = request_stop_polling_jobs(chat_id, is_admin_caller=is_admin_caller)
-    return was_active or poll_stopped
+    return was_active
 
 
 def is_scrape_cancelled(chat_id: int) -> bool:
@@ -1235,8 +1234,13 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
     if data == "fstop":
         clear_awaiting_filter(context)
-        was_active = request_stop(chat_id, is_admin_caller=is_admin(user.id))
-        await _answer_query_safe(query, "Stopping..." if was_active else "No active scrape")
+        was_active = request_stop(chat_id)
+        await _answer_query_safe(query, "Stopping manual scrape..." if was_active else "No active manual scrape")
+        return
+
+    if data == "pstop":
+        poll_stopped = request_stop_polling_jobs(chat_id, is_admin_caller=is_admin(user.id))
+        await _answer_query_safe(query, "Stopping polling..." if poll_stopped else "No active polling job")
         return
 
     # Interrupted manual job resume / discard / fresh start

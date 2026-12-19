@@ -90,6 +90,7 @@ from transfer_coordinator import (
     is_direct_busy,
     is_polling_pending,
     make_direct_stage_callback,
+    request_stop_polling_jobs,
     start_manual_status,
     update_manual_status,
 )
@@ -174,11 +175,41 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     clear_awaiting_filter(context)
     clear_awaiting_poll_target(context)
     uid = getattr(update.effective_user, "id", None)
-    was_active = request_stop(chat_id, is_admin_caller=is_admin(uid))
+    args = getattr(context, "args", None) or []
+    sub = args[0].strip().lower() if args else ""
 
-    if was_active:
+    if sub in ("poll", "polling"):
+        poll_stopped = request_stop_polling_jobs(chat_id, is_admin_caller=is_admin(uid))
         await message.reply_text(
-            "<blockquote>🛑 <b>Stopping active scrape...</b></blockquote>",
+            "<blockquote>🛑 <b>Stopping active polling job...</b></blockquote>"
+            if poll_stopped
+            else "<blockquote>ℹ️ No active polling job.</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    manual_stopped = request_stop(chat_id)
+    if manual_stopped:
+        txt = (
+            "<blockquote>🛑 <b>Stopping active manual scrape...</b>\n"
+            "<i>Auto-polling stays active (use <code>/stop poll</code> to stop it).</i></blockquote>"
+            if is_polling_pending()
+            else "<blockquote>🛑 <b>Stopping active scrape...</b></blockquote>"
+        )
+        await message.reply_text(txt, parse_mode=ParseMode.HTML)
+        return
+
+    target_poll_stopped = request_stop_polling_jobs(chat_id, is_admin_caller=False)
+    if target_poll_stopped:
+        await message.reply_text(
+            "<blockquote>🛑 <b>Stopping active polling job...</b></blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+    elif is_admin(uid) and is_polling_pending():
+        await cleanup_ephemeral_msg(context, chat_id)
+        await message.reply_text(
+            "<blockquote>ℹ️ No active manual scrape.\n"
+            "<i>Polling is active in the target chat — use <code>/stop poll</code> or its Stop button to stop it.</i></blockquote>",
             parse_mode=ParseMode.HTML,
         )
     else:

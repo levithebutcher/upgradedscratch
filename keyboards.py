@@ -113,9 +113,9 @@ def build_date_range_keyboard(forum_id: str) -> InlineKeyboardMarkup:
     ])
 
 
-def build_stop_keyboard() -> InlineKeyboardMarkup:
+def build_stop_keyboard(callback_data: str = "fstop") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🛑 Stop", callback_data="fstop")],
+        [InlineKeyboardButton("🛑 Stop", callback_data=callback_data)],
     ])
 
 

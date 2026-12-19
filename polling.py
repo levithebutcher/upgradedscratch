@@ -557,7 +557,7 @@ async def poll_new_posts(context) -> None:
                         chat_id=target_chat_id,
                         text=queued_txt,
                         parse_mode=ParseMode.HTML,
-                        reply_markup=build_stop_keyboard(),
+                        reply_markup=build_stop_keyboard("pstop"),
                     )
                 )
             except TelegramError:
@@ -626,7 +626,7 @@ async def poll_new_posts(context) -> None:
                             poll_priority,
                             label=f"Polling{b_tag}",
                             status_msg=progress_msg,
-                            reply_markup=build_stop_keyboard(),
+                            reply_markup=build_stop_keyboard("pstop"),
                             cancel_check=lambda: cancel_ev.is_set(),
                             on_post_done=lambda u, up, fail: mark_post_sent(u),
                             on_post_ignore=lambda u: mark_post_sent(u),
