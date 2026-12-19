@@ -129,19 +129,77 @@ def format_short_caption(details: dict) -> str:
 # MODE 1: POSTER (Thumbnail + Quoted Header + Expandable Links)
 # ===============================================================
 
+def _format_provider_links_block(provider_key: str | None, links: list[str], *, title_prefix: str = "") -> list[str]:
+    """Single link inline code block, multi links expandable blockquote."""
+    provider_display = _provider_display_name(provider_key) if provider_key else "🎥 Streaming Links"
+    if len(links) == 1:
+        hdr = f"<b>{title_prefix}{provider_display}</b>" if title_prefix else f"<b>{provider_display}</b>"
+        return [hdr, f"<code>{html.escape(links[0][:3500])}</code>"]
+    hdr = (
+        f"<b>{title_prefix}{provider_display}</b> ({len(links)} Links)"
+        if title_prefix
+        else f"<b>{provider_display}</b> ({len(links)} Links)"
+    )
+    link_rows = [
+        f"{i}. <code>{html.escape(link[:3500])}</code>"
+        for i, link in enumerate(links, 1)
+    ]
+    return [hdr, "<blockquote expandable>" + "\n".join(link_rows) + "</blockquote>"]
+
+
+def format_related_topics_block(related_topics: list[dict], *, compact: bool = False) -> str:
+    """Format clickable related/previous topic links (never auto-scraped)."""
+    clean_items = [
+        (str(rt.get("url") or "").strip(), str(rt.get("label") or f"Topic #{rt.get('id') or '?'}").strip())
+        for rt in (related_topics or [])
+        if rt and rt.get("url")
+    ]
+    if not clean_items:
+        return ""
+    if compact:
+        parts = [
+            f'<a href="{html.escape(u)}">{html.escape(lbl)}</a>'
+            for u, lbl in clean_items[:4]
+        ]
+        more = f" (+{len(clean_items) - 4})" if len(clean_items) > 4 else ""
+        return "📎 Related: " + ", ".join(parts) + more
+    rows = [
+        f'• <a href="{html.escape(u)}">{html.escape(lbl)}</a>'
+        for u, lbl in clean_items
+    ]
+    tag = "blockquote expandable" if len(rows) > 5 else "blockquote"
+    return f"<{tag}><b>📎 Related Topics</b>\n" + "\n".join(rows) + "</blockquote>"
+
+
+def format_related_topics_card(post: dict) -> str:
+    """Minimal Mode 2 card jab video links na hon lekin comments mein related topic link(s) hon."""
+    lines = [_format_header_quote(post, max_total_len=850), ""]
+    post_url = post.get("post_url") or ""
+    if post_url:
+        lines.append(f'🔗 <a href="{html.escape(post_url)}">Original Post</a>')
+        lines.append("")
+    rel_block = format_related_topics_block(post.get("related_topics") or [])
+    if rel_block:
+        lines.append(rel_block)
+    return "\n".join(lines)
+
+
 def format_poster(details: dict) -> str:
     """
     Premium & minimal post card banayein.
     Multi-section topic hone par har video sub-title aur uske links alag section mein dikhte hain.
-    Single link: direct monospace code block.
-    Multiple links: saare links native <blockquote expandable> mein.
+    Comments mein naye streaming links ya related topics hon toh alag minimal section mein dikhte hain.
     """
     post_url = details.get("post_url") or ""
     provider = details.get("provider")
     links = list(details.get("streaming_links") or [])
     video_sections = list(details.get("video_sections") or [])
+    comment_provider = details.get("comment_provider")
+    comment_links = list(details.get("comment_streaming_links") or [])
+    related_topics = list(details.get("related_topics") or [])
     if MAX_LINKS_PER_POST and MAX_LINKS_PER_POST > 0:
         links = links[:MAX_LINKS_PER_POST]
+        comment_links = comment_links[:MAX_LINKS_PER_POST]
 
     lines = [_format_header_quote(details), ""]
 
@@ -149,41 +207,37 @@ def format_poster(details: dict) -> str:
         lines.append(f'🔗 <a href="{html.escape(post_url)}">Original Post</a>')
         lines.append("")
 
+    has_main = False
     if len(video_sections) >= 2:
         for idx, sec in enumerate(video_sections, 1):
             sec_title = html.escape((sec.get("title") or f"Video {idx}")[:140])
             sec_prov_key = sec.get("provider")
-            sec_prov = _provider_display_name(sec_prov_key) if sec_prov_key else "🎥 Streaming"
             sec_links = list(sec.get("links") or [])
             if MAX_LINKS_PER_POST and MAX_LINKS_PER_POST > 0:
                 sec_links = sec_links[:MAX_LINKS_PER_POST]
             if not sec_links:
                 continue
-            if len(sec_links) == 1:
-                lines.append(f"<b>{idx}. {sec_title}</b>  •  {sec_prov}")
-                lines.append(f"<code>{html.escape(sec_links[0][:3500])}</code>")
-            else:
-                lines.append(f"<b>{idx}. {sec_title}</b>  •  {sec_prov} ({len(sec_links)} Links)")
-                link_rows = [
-                    f"{j}. <code>{html.escape(link[:3500])}</code>"
-                    for j, link in enumerate(sec_links, 1)
-                ]
-                lines.append("<blockquote expandable>" + "\n".join(link_rows) + "</blockquote>")
+            has_main = True
+            lines.extend(_format_provider_links_block(sec_prov_key, sec_links, title_prefix=f"{idx}. {sec_title}  •  "))
             if idx < len(video_sections):
                 lines.append("")
     elif links:
-        provider_display = _provider_display_name(provider) if provider else "🎥 Streaming Links"
-        if len(links) == 1:
-            lines.append(f"<b>{provider_display}</b>")
-            lines.append(f"<code>{html.escape(links[0][:3500])}</code>")
-        else:
-            lines.append(f"<b>{provider_display}</b> ({len(links)} Links)")
-            link_rows = [
-                f"{i}. <code>{html.escape(link[:3500])}</code>"
-                for i, link in enumerate(links, 1)
-            ]
-            lines.append("<blockquote expandable>" + "\n".join(link_rows) + "</blockquote>")
-    else:
+        has_main = True
+        lines.extend(_format_provider_links_block(provider, links))
+
+    if comment_links:
+        if has_main:
+            lines.append("")
+        lines.append("<b>💬 From Comments</b>")
+        lines.extend(_format_provider_links_block(comment_provider, comment_links))
+
+    rel_block = format_related_topics_block(related_topics)
+    if rel_block:
+        if has_main or comment_links:
+            lines.append("")
+        lines.append(rel_block)
+
+    if not has_main and not comment_links and not rel_block:
         lines.append("❌ <b>Koi streaming link nahi mila</b>")
 
     return "\n".join(lines)

@@ -39,6 +39,7 @@ from config import (
 )
 from scraper import (
     get_post_details,
+    has_post_actionable_content,
     is_topic_url,
     is_forum_url,
     is_valid_dropmms_url,
@@ -385,7 +386,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         m1_outcome = {"outcome": "done", "done_ok": 0, "skipped": 0, "error": ""}
         try:
             details = await asyncio.to_thread(get_post_details, url, priority=priority)
-            if not (details.get("streaming_links") or details.get("all_grouped")):
+            if not has_post_actionable_content(details):
                 logger.info(f"Ignoring single post without supported links: {url}")
                 await delete_message_safe(status_msg)
             else:

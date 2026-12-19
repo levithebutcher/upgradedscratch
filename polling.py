@@ -36,6 +36,7 @@ from scraper import (
     get_site_recent_posts,
     get_post_details,
     download_image_bytes,
+    has_post_actionable_content,
 )
 from storage import (
     is_post_sent,
@@ -258,7 +259,7 @@ async def _prefetch_poll_item(
                 priority=priority,
                 dt_ist=post.get("dt_ist"),
             )
-            has_links = bool(details.get("streaming_links") or details.get("all_grouped"))
+            has_links = has_post_actionable_content(details)
             image_bytes = await prefetch_post_thumbnail(details) if has_links else None
             return {
                 "url": post_url,
@@ -314,7 +315,7 @@ async def _deliver_poll_batch(
                 continue
 
             det = bundle["details"]
-            if not (det.get("streaming_links") or det.get("all_grouped")):
+            if not has_post_actionable_content(det):
                 ignored_count += 1
                 mark_post_sent(post_url)
                 logger.info(f"Polling: ignoring post with no supported links '{title}' ({post_url})")

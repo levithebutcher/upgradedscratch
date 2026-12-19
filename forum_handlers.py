@@ -36,7 +36,12 @@ from polling import (
     prefetch_post_thumbnail,
     send_formatted_post,
 )
-from scraper import get_filtered_forum_posts, get_post_details, get_usable_forums
+from scraper import (
+    get_filtered_forum_posts,
+    get_post_details,
+    get_usable_forums,
+    has_post_actionable_content,
+)
 from storage import (
     _canonical_forum_key,
     clear_manual_job,
@@ -118,7 +123,7 @@ async def _prefetch_single_post(
             )
             if cancel_check():
                 return {"cancelled": True, "url": post["url"]}
-            has_links = bool(details.get("streaming_links") or details.get("all_grouped"))
+            has_links = has_post_actionable_content(details)
             image_bytes = await prefetch_post_thumbnail(details, cancel_check=cancel_check) if has_links else None
             return {
                 "cancelled": False,
@@ -994,7 +999,7 @@ async def execute_filtered_scrape(
                         if bundle.get("error") is not None:
                             raise bundle["error"]
                         det = bundle["details"]
-                        if not (det.get("streaming_links") or det.get("all_grouped")):
+                        if not has_post_actionable_content(det):
                             poster_ignored += 1
                             mark_manual_job_post_done(chat_id, bundle["url"], succeeded=False)
                             logger.info(f"Manual scrape: ignoring post without supported links ({bundle['url']})")

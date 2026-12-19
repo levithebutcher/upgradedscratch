@@ -74,11 +74,15 @@ def build_video_slots(details: dict, priority: list[str] | None) -> list[dict]:
 
 
 def partition_direct_posts(details_list: list[dict], priority: list[str] | None) -> tuple[list[dict], list[dict]]:
-    """Split prefetched posts into (actionable_with_priority_links, ignored_without_links)."""
+    """Split prefetched posts into (actionable_with_links_or_related, ignored_empty_posts)."""
     actionable: list[dict] = []
     ignored: list[dict] = []
     for det in details_list or []:
-        if order_priority_groups(det.get("all_grouped") or {}, priority):
+        if (
+            order_priority_groups(det.get("all_grouped") or {}, priority)
+            or order_priority_groups(det.get("comment_all_grouped") or {}, priority)
+            or bool(det.get("related_topics"))
+        ):
             actionable.append(det)
         else:
             ignored.append(det)
@@ -100,6 +104,8 @@ def _serialize_post_entry(idx: int, details: dict, priority: list[str]) -> dict:
         "thumbnail_candidates": list(details.get("thumbnail_candidates") or []),
         "priority_groups": order_priority_groups(details.get("all_grouped") or {}, priority),
         "video_slots": build_video_slots(details, priority),
+        "comment_priority_groups": order_priority_groups(details.get("comment_all_grouped") or {}, priority),
+        "related_topics": [dict(rt) for rt in (details.get("related_topics") or [])],
         "status": "pending",
     }
 
@@ -127,9 +133,12 @@ def create_staging_job(
 
     posts = [_serialize_post_entry(i, d, priority) for i, d in enumerate(post_details_list)]
     total_links = sum(
-        len(p["video_slots"])
-        if p.get("video_slots")
-        else (len(p["priority_groups"][0]["links"]) if p["priority_groups"] else 0)
+        (
+            len(p["video_slots"])
+            if p.get("video_slots")
+            else (len(p["priority_groups"][0]["links"]) if p["priority_groups"] else 0)
+        )
+        + (len(p["comment_priority_groups"][0]["links"]) if p.get("comment_priority_groups") else 0)
         for p in posts
     )
     payload = {

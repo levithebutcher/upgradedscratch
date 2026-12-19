@@ -18,6 +18,7 @@ from telegram import Bot
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
+from formatter import format_related_topics_card
 from media_engine.cleaner import remove_path
 from media_engine.extractors.manager import extract_media_link
 from media_engine.media_prep import (
@@ -254,6 +255,7 @@ async def _flush_video_batch(
     total_links: int,
     cancel_event: asyncio.Event,
     skipped_notes: list[tuple[int, str]] | None = None,
+    caption_badge: str = "",
 ) -> int:
     """Upload accumulated 1..10 video items (single or Telegram album) with heartbeat and cleanup."""
     if not batch_items:
@@ -328,6 +330,7 @@ async def _flush_video_batch(
             part_idx=album_num,
             total_parts=max(album_num, (total_links + 9) // 10) if total_links > 10 else 1,
             skipped_notes=skipped_notes,
+            caption_badge=caption_badge,
         )
         await upload_video_group_hybrid(
             bot,
@@ -1142,19 +1145,33 @@ async def run_direct_job(
                     ui_enabled=ui_flag,
                 )
 
-            if not prep.get("has_groups"):
-                update_staging_post(job, p_idx, "ignored")
-                posts_ignored += 1
-                p_url = post.get("post_url", "")
-                logger.info(f"Silently ignoring post without supported links: {p_url}")
-                if on_post_ignore:
-                    res_ign = on_post_ignore(p_url)
-                    if asyncio.iscoroutine(res_ign):
-                        await res_ign
-                elif on_post_skip:
-                    res_skip = on_post_skip(p_url)
-                    if asyncio.iscoroutine(res_skip):
-                        await res_skip
+            comment_groups = post.get("comment_priority_groups") or []
+            related_topics = post.get("related_topics") or []
+
+            if not prep.get("has_groups") and not comment_groups:
+                if related_topics:
+                    update_staging_post(job, p_idx, "done")
+                    posts_succeeded += 1
+                    p_url = post.get("post_url", "")
+                    succeeded_urls.append(p_url)
+                    await _send_notice(bot, chat_id, format_related_topics_card(post))
+                    if on_post_done:
+                        res_cb = on_post_done(p_url, 0, 0)
+                        if asyncio.iscoroutine(res_cb):
+                            await res_cb
+                else:
+                    update_staging_post(job, p_idx, "ignored")
+                    posts_ignored += 1
+                    p_url = post.get("post_url", "")
+                    logger.info(f"Silently ignoring post without supported links: {p_url}")
+                    if on_post_ignore:
+                        res_ign = on_post_ignore(p_url)
+                        if asyncio.iscoroutine(res_ign):
+                            await res_ign
+                    elif on_post_skip:
+                        res_skip = on_post_skip(p_url)
+                        if asyncio.iscoroutine(res_skip):
+                            await res_skip
                 remove_path(post_dir)
                 if _should_yield_now(p_idx):
                     yielded = True
@@ -1171,23 +1188,32 @@ async def run_direct_job(
             post_cancelled = False
             last_group_error = prep.get("last_group_error") or "Extraction failed"
 
-            if not prep.get("ready"):
-                videos_skipped += int(prep.get("failed_skips") or 0)
-            else:
-                update_staging_post(job, p_idx, "processing")
-                provider = prep["provider"]
-                links = prep["links"]
-                total_vids = prep["total_vids"]
-                has_fallback = prep["has_fallback"]
-                fb_tag = prep["fb_tag"]
-                post_thumb = prep["post_thumb"]
-                first_chunk = prep["first_chunk"]
+            async def _deliver_and_finish_prep(
+                target_post: dict,
+                target_prep: dict,
+                target_dir: Path,
+                *,
+                caption_badge: str = "",
+                allow_lookahead: bool = True,
+            ) -> tuple[int, str]:
+                nonlocal post_cancelled, videos_uploaded, videos_skipped
+                if not target_prep.get("ready"):
+                    videos_skipped += int(target_prep.get("failed_skips") or 0)
+                    return 0, target_prep.get("last_group_error") or "Extraction failed"
 
-                # 2-stage pipeline overlap: keep up to 2 future posts preparing while current uploads
-                is_slots_mode = bool(prep.get("is_slots"))
-                slots_list = prep.get("video_slots") or []
+                provider = target_prep["provider"]
+                links = target_prep["links"]
+                total_vids = target_prep["total_vids"]
+                has_fallback = target_prep["has_fallback"]
+                fb_tag = target_prep["fb_tag"]
+                post_thumb = target_prep["post_thumb"]
+                first_chunk = target_prep["first_chunk"]
+                err_out = target_prep.get("last_group_error") or "Extraction failed"
+
+                is_slots_mode = bool(target_prep.get("is_slots"))
+                slots_list = target_prep.get("video_slots") or []
                 more_total = len(slots_list) if is_slots_mode else len(links)
-                if prep["next_offset"] >= more_total:
+                if allow_lookahead and target_prep["next_offset"] >= more_total:
                     _schedule_lookahead(p_idx)
 
                 async def _deliver_chunk(
@@ -1196,6 +1222,8 @@ async def run_direct_job(
                     c_thumbs: list[Path],
                     c_skips: list[tuple[int, str]],
                     start_album_num: int,
+                    *,
+                    cur_provider: str = provider,
                 ) -> tuple[int, int, str]:
                     nonlocal post_cancelled, videos_uploaded, videos_skipped
                     uploaded_here = 0
@@ -1216,17 +1244,18 @@ async def run_direct_job(
                                 bot,
                                 chat_id,
                                 card,
-                                post,
+                                target_post,
                                 sub_batch,
                                 c_sources if is_final_sub else [],
                                 c_thumbs if is_final_sub else [],
                                 post_num=post_num,
                                 total_posts=disp_total,
-                                provider=provider,
+                                provider=cur_provider,
                                 album_num=cur_album,
                                 total_links=total_vids,
                                 cancel_event=cancel_event,
                                 skipped_notes=c_skips if is_final_sub else None,
+                                caption_badge=caption_badge,
                             )
                             uploaded_here += sent_n
                             videos_uploaded += sent_n
@@ -1237,8 +1266,8 @@ async def run_direct_job(
                         cancel_event.set()
                         post_cancelled = True
                     except Exception as e:
-                        err_msg = f"{provider}: {_short_reason(e)}"
-                        logger.warning(f"Mode 2 album upload failed ({provider}): {e}")
+                        err_msg = f"{cur_provider}: {_short_reason(e)}"
+                        logger.warning(f"Mode 2 album upload failed ({cur_provider}): {e}")
                     finally:
                         _cleanup_batch_files(c_items, c_sources, c_thumbs)
 
@@ -1254,9 +1283,9 @@ async def run_direct_job(
                     1,
                 )
                 if chunk_err:
-                    last_group_error = chunk_err
+                    err_out = chunk_err
 
-                offset = prep["next_offset"]
+                offset = target_prep["next_offset"]
                 while grp_uploaded > 0 and offset < more_total and not post_cancelled:
                     if cancel_check and cancel_check():
                         cancel_event.set()
@@ -1266,12 +1295,12 @@ async def run_direct_job(
                         next_slots = slots_list[offset : offset + 10]
                         more_slice, more_fb, more_sprov, more_prov_lbl = _build_slot_chunk_args(next_slots, offset + 1)
                         offset += len(next_slots)
-                        if offset >= more_total:
+                        if allow_lookahead and offset >= more_total:
                             _schedule_lookahead(p_idx)
                         more_res = await _prepare_link_chunk(
                             card,
-                            post,
-                            post_dir,
+                            target_post,
+                            target_dir,
                             post_thumb,
                             post_num=post_num,
                             total_posts=disp_total,
@@ -1288,18 +1317,18 @@ async def run_direct_job(
                         start_off = offset
                         more_slice = list(enumerate(links[start_off : start_off + 10], start_off + 1))
                         offset += len(more_slice)
-                        if offset >= more_total:
+                        if allow_lookahead and offset >= more_total:
                             _schedule_lookahead(p_idx)
                         more_eq_fb, _ = _build_equal_count_slot_fallbacks(
-                            prep.get("groups") or post.get("priority_groups") or [],
-                            prep["g_idx"],
+                            target_prep.get("groups") or target_post.get("priority_groups") or [],
+                            target_prep["g_idx"],
                             start_off,
                             len(more_slice),
                         )
                         more_res = await _prepare_link_chunk(
                             card,
-                            post,
-                            post_dir,
+                            target_post,
+                            target_dir,
                             post_thumb,
                             post_num=post_num,
                             total_posts=disp_total,
@@ -1324,7 +1353,7 @@ async def run_direct_job(
                         )
                         grp_uploaded += more_up
                         if more_err:
-                            last_group_error = more_err
+                            err_out = more_err
                     elif more_res["pending_skips"]:
                         videos_skipped += len(more_res["pending_skips"])
                         first_idx, first_reason = more_res["pending_skips"][0]
@@ -1339,7 +1368,7 @@ async def run_direct_job(
                             bot,
                             chat_id,
                             build_skipped_card(
-                                post,
+                                target_post,
                                 reason=tail_reason,
                                 host=provider,
                                 vid_idx=tail_idx,
@@ -1347,29 +1376,29 @@ async def run_direct_job(
                             ),
                         )
 
-                post_uploaded_count = grp_uploaded
-                if post_uploaded_count == 0 and not has_fallback and not post_cancelled:
+                uploaded_total = grp_uploaded
+                if uploaded_total == 0 and not has_fallback and not post_cancelled:
                     videos_skipped += len(first_chunk["pending_skips"])
 
-                if post_uploaded_count == 0 and has_fallback and not post_cancelled:
-                    groups = post.get("priority_groups") or []
-                    for g_idx2 in range(prep["g_idx"] + 1, len(groups)):
+                if uploaded_total == 0 and has_fallback and not post_cancelled:
+                    t_groups = target_post.get("priority_groups") or []
+                    for g_idx2 in range(target_prep["g_idx"] + 1, len(t_groups)):
                         if cancel_check and cancel_check():
                             cancel_event.set()
                             post_cancelled = True
                             break
-                        grp2 = groups[g_idx2]
-                        provider = grp2["provider"]
+                        grp2 = t_groups[g_idx2]
+                        prov2 = grp2["provider"]
                         links2 = grp2["links"]
                         total_vids2 = len(links2)
                         res2 = await _prepare_link_chunk(
                             card,
-                            post,
-                            post_dir,
+                            target_post,
+                            target_dir,
                             post_thumb,
                             post_num=post_num,
                             total_posts=disp_total,
-                            provider=provider,
+                            provider=prov2,
                             fb_tag=" (fallback)",
                             indexed_links=list(enumerate(links2[:10], 1)),
                             total_vids=total_vids2,
@@ -1380,16 +1409,67 @@ async def run_direct_job(
                             post_cancelled = True
                             break
                         if res2["last_error"]:
-                            last_group_error = res2["last_error"]
+                            err_out = res2["last_error"]
                         if res2["items"]:
                             up2, _, err2 = await _deliver_chunk(
-                                res2["items"], res2["sources"], res2["thumbs"], res2["pending_skips"], 1
+                                res2["items"],
+                                res2["sources"],
+                                res2["thumbs"],
+                                res2["pending_skips"],
+                                1,
+                                cur_provider=prov2,
                             )
                             if err2:
-                                last_group_error = err2
+                                err_out = err2
                             if up2 > 0:
-                                post_uploaded_count = up2
+                                uploaded_total = up2
                                 break
+                return uploaded_total, err_out
+
+            if prep.get("has_groups"):
+                update_staging_post(job, p_idx, "processing")
+                main_up, main_err = await _deliver_and_finish_prep(
+                    post,
+                    prep,
+                    post_dir,
+                    caption_badge="",
+                    allow_lookahead=(not comment_groups),
+                )
+                post_uploaded_count += main_up
+                if main_err:
+                    last_group_error = main_err
+
+            if comment_groups and not post_cancelled:
+                update_staging_post(job, p_idx, "processing")
+                c_dir = post_dir / "comments"
+                c_post = {
+                    **post,
+                    "priority_groups": comment_groups,
+                    "video_slots": [],
+                }
+                c_prep = await _prepare_first_post_chunk(
+                    card,
+                    c_post,
+                    c_dir,
+                    post_num=post_num,
+                    total_posts=disp_total,
+                    cancel_event=cancel_event,
+                    ui_enabled=[True],
+                )
+                if c_prep.get("cancelled") or cancel_event.is_set():
+                    post_cancelled = True
+                elif c_prep.get("has_groups"):
+                    c_up, c_err = await _deliver_and_finish_prep(
+                        c_post,
+                        c_prep,
+                        c_dir,
+                        caption_badge="💬 <b>Commented Videos</b>",
+                        allow_lookahead=True,
+                    )
+                    post_uploaded_count += c_up
+                    if c_up == 0 and c_err and post_uploaded_count == 0:
+                        last_group_error = c_err
+                remove_path(c_dir)
 
             remove_path(post_dir)
 
@@ -1403,6 +1483,15 @@ async def run_direct_job(
                 succeeded_urls.append(post.get("post_url", ""))
                 if on_post_done:
                     res_cb = on_post_done(post.get("post_url", ""), post_uploaded_count, 0)
+                    if asyncio.iscoroutine(res_cb):
+                        await res_cb
+            elif related_topics:
+                update_staging_post(job, p_idx, "done")
+                posts_succeeded += 1
+                succeeded_urls.append(post.get("post_url", ""))
+                await _send_notice(bot, chat_id, format_related_topics_card(post))
+                if on_post_done:
+                    res_cb = on_post_done(post.get("post_url", ""), 0, 0)
                     if asyncio.iscoroutine(res_cb):
                         await res_cb
             else:

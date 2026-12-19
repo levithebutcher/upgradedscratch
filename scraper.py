@@ -706,14 +706,19 @@ def _iter_inline_events(node, post_url: str):
         yield ev_end
 
 
-def _extract_links_from_scope(scope, post_url: str) -> tuple[dict, list[dict]]:
+def _extract_links_from_scope(
+    scope,
+    post_url: str,
+    *,
+    exclude_keys: set[str] | None = None,
+) -> tuple[dict, list[dict], set[str]]:
     """
     BeautifulSoup tag/document se streaming links aur section-wise video groups nikaalein.
-    Returns: (all_grouped, video_sections)
+    Returns: (all_grouped, video_sections, seen_keys)
     """
     grouped: dict[str, list[str]] = {}
     sections: list[dict] = []
-    seen_keys: set[str] = set()
+    seen_keys: set[str] = set(exclude_keys or ())
     cur_sec: dict | None = None
     pending_title = ""
 
@@ -751,22 +756,107 @@ def _extract_links_from_scope(scope, post_url: str) -> tuple[dict, list[dict]]:
 
     titled_sections = [s for s in sections if s.get("title") and s.get("grouped")]
     video_sections = titled_sections if len(titled_sections) >= 2 else []
-    return grouped, video_sections
+    return grouped, video_sections, seen_keys
 
 
-def _extract_streaming_links(soup: BeautifulSoup, post_url: str) -> tuple[dict, list[dict]]:
+def _normalize_related_topic_url(candidate_url: str, post_url: str) -> tuple[str | None, str | None]:
+    """Return (topic_id, normalized_live_mirror_url) for valid related site topics, excluding self-links."""
+    full_url = urljoin(post_url, _clean_extracted_text_url(candidate_url))
+    host = _extract_hostname(full_url)
+    if not host or not any(_is_domain_match(host, d) for d in SITE_DOMAINS):
+        return None, None
+    parsed = urlparse(full_url)
+    m = _TOPIC_ID_RE.search((parsed.path or "") + "/")
+    if not m:
+        return None, None
+    tid = m.group(1)
+    self_m = _TOPIC_ID_RE.search((urlparse(post_url).path or "") + "/")
+    if self_m and self_m.group(1) == tid:
+        return None, None
+    base_parsed = urlparse(post_url)
+    clean_path = re.sub(r"/page/\d+/?$", "/", parsed.path or "/")
+    if not clean_path.endswith("/"):
+        clean_path += "/"
+    live_url = urlunparse((base_parsed.scheme or parsed.scheme or "https", base_parsed.netloc or parsed.netloc, clean_path, "", "", ""))
+    return tid, live_url
+
+
+def _extract_comment_extras(
+    reply_nodes: list,
+    post_url: str,
+    main_seen_keys: set[str],
+) -> tuple[dict, list[dict]]:
     """
-    Post page se saare streaming links + multi-section groups nikaalein.
-    Pehle main post (commentContent[0]) check karta hai, warna fallback main scope par.
+    Page-1 non-quoted reply comments se:
+      1. Naye unique streaming links (main post & quoted replies exclude karke)
+      2. Related / previous site topic links (self-topic exclude karke, clickable links only)
+    """
+    comment_grouped: dict[str, list[str]] = {}
+    seen_stream_keys: set[str] = set(main_seen_keys or ())
+    related_topics: list[dict] = []
+    seen_topic_ids: set[str] = set()
+
+    for node in (reply_nodes or [])[:25]:
+        clean_node = BeautifulSoup(str(node), "lxml")
+        for bq in clean_node.find_all("blockquote"):
+            bq.decompose()
+
+        c_grouped, _, seen_stream_keys = _extract_links_from_scope(
+            clean_node, post_url, exclude_keys=seen_stream_keys
+        )
+        for prov, urls in c_grouped.items():
+            comment_grouped.setdefault(prov, [])
+            for u in urls:
+                if u not in comment_grouped[prov]:
+                    comment_grouped[prov].append(u)
+
+        for a in clean_node.find_all("a", href=True):
+            tid, norm_url = _normalize_related_topic_url(a.get("href", ""), post_url)
+            if tid and norm_url and tid not in seen_topic_ids:
+                seen_topic_ids.add(tid)
+                related_topics.append({"id": tid, "url": norm_url, "label": f"Topic #{tid}"})
+
+        plain_chunks = [
+            str(txt_node)
+            for txt_node in clean_node.find_all(string=True)
+            if not txt_node.find_parent(("a", "script", "style"))
+        ]
+        for match in _URL_TEXT_RE.findall(" ".join(plain_chunks)):
+            tid, norm_url = _normalize_related_topic_url(match, post_url)
+            if tid and norm_url and tid not in seen_topic_ids:
+                seen_topic_ids.add(tid)
+                related_topics.append({"id": tid, "url": norm_url, "label": f"Topic #{tid}"})
+
+    return comment_grouped, related_topics
+
+
+def _extract_streaming_links(soup: BeautifulSoup, post_url: str) -> tuple[dict, list[dict], dict, list[dict]]:
+    """
+    Post page se main streaming links + multi-section groups + page-1 comment extras nikaalein.
+    Returns: (all_grouped, video_sections, comment_all_grouped, related_topics)
     """
     comments = soup.find_all("div", attrs={"data-role": "commentContent"})
     if comments:
-        grouped, sections = _extract_links_from_scope(comments[0], post_url)
-        if grouped:
-            return grouped, sections
+        grouped, sections, main_seen_keys = _extract_links_from_scope(comments[0], post_url)
+        comment_grouped, related_topics = _extract_comment_extras(comments[1:], post_url, main_seen_keys)
+        return grouped, sections, comment_grouped, related_topics
 
     main_scope = soup.find("main") or soup.find("div", id="ipsLayout_mainArea") or soup
-    return _extract_links_from_scope(main_scope, post_url)
+    grouped, sections, _ = _extract_links_from_scope(main_scope, post_url)
+    return grouped, sections, {}, []
+
+
+def has_post_actionable_content(details: dict | None) -> bool:
+    """Return True if post has any main stream link, comment stream link, or related topic link."""
+    if not details:
+        return False
+    return bool(
+        details.get("streaming_links")
+        or details.get("all_grouped")
+        or details.get("comment_streaming_links")
+        or details.get("comment_all_grouped")
+        or details.get("related_topics")
+    )
 
 
 def _select_sections_by_priority(sections: list[dict], priority: list) -> list[dict]:
@@ -1834,6 +1924,9 @@ def _build_post_details_payload(
     sections_raw = _copy_sections(base.get("video_sections") or [])
     video_sections = _select_sections_by_priority(sections_raw, priority)
     provider, selected_links = _select_links_by_priority(grouped, priority)
+    comment_grouped = _copy_grouped_links(base.get("comment_all_grouped") or {})
+    comment_provider, comment_links = _select_links_by_priority(comment_grouped, priority)
+    related_topics = [dict(rt) for rt in (base.get("related_topics") or [])]
     return {
         "title": base["title"],
         "forum_name": final_forum,
@@ -1847,6 +1940,10 @@ def _build_post_details_payload(
         "streaming_links": selected_links,
         "all_grouped": grouped,
         "video_sections": video_sections,
+        "comment_provider": comment_provider,
+        "comment_streaming_links": comment_links,
+        "comment_all_grouped": comment_grouped,
+        "related_topics": related_topics,
     }
 
 
@@ -1895,7 +1992,7 @@ def get_post_details(
     final_dt = _extract_post_datetime_ist(soup)
     thumbnail_candidates = _extract_thumbnail_candidates(soup, resolved_url)
     thumbnail = thumbnail_candidates[0] if thumbnail_candidates else None
-    grouped, video_sections = _extract_streaming_links(soup, resolved_url)
+    grouped, video_sections, comment_grouped, related_topics = _extract_streaming_links(soup, resolved_url)
 
     base_payload = {
         "title": title,
@@ -1906,6 +2003,8 @@ def get_post_details(
         "post_url": resolved_url,
         "all_grouped": _copy_grouped_links(grouped),
         "video_sections": _copy_sections(video_sections),
+        "comment_all_grouped": _copy_grouped_links(comment_grouped),
+        "related_topics": [dict(rt) for rt in related_topics],
     }
     now = time.monotonic()
     with _post_cache_lock:

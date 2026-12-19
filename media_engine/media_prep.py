@@ -21,7 +21,7 @@ except ImportError:
     ImageStat = None
     _HAS_PILLOW = False
 
-from formatter import _format_header_quote
+from formatter import _format_header_quote, format_related_topics_block
 from media_engine.downloader import (
     download_direct_stream,
     download_m3u8_stream,
@@ -51,16 +51,29 @@ def build_direct_caption(
     part_idx: int = 1,
     total_parts: int = 1,
     skipped_notes: list[tuple[int, str]] | None = None,
+    caption_badge: str = "",
 ) -> str:
-    """Build minimal clean quoted caption for delivered video (with inline missing-video note)."""
-    max_hdr = 740 if skipped_notes else 850
+    """Build minimal clean quoted caption for delivered video (with optional badge, related links, and missing note)."""
+    rel_line = format_related_topics_block(post.get("related_topics") or [], compact=True)
+    extra_reserve = 0
+    if skipped_notes:
+        extra_reserve += 110
+    if caption_badge:
+        extra_reserve += len(caption_badge) + 8
+    if rel_line:
+        extra_reserve += len(rel_line) + 8
+    max_hdr = max(180, 880 - extra_reserve)
     header = _format_header_quote(post, max_total_len=max_hdr)
     lines = [header]
+    if caption_badge:
+        lines.append(f"\n{caption_badge}")
     if total_parts > 1:
         lines.append(f"\n🎬 <b>Part {part_idx}/{total_parts}</b>")
     post_url = post.get("post_url") or ""
     if post_url:
         lines.append(f'\n🔗 <a href="{html.escape(post_url)}">Original Post</a>')
+    if rel_line:
+        lines.append(f"\n{rel_line}")
     miss_line = _format_missing_caption_line(skipped_notes)
     if miss_line:
         lines.append(f"\n{miss_line}")
