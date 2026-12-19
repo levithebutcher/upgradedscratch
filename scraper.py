@@ -1579,13 +1579,20 @@ def search_site_topics(
     all_excludes = list(dict.fromkeys([e.lower() for e in (exclude_words or []) if e] + parsed_excludes))
     clean_nodes = [str(n).strip() for n in (node_ids or []) if str(n).strip().isdigit()]
     search_in_norm = "titles" if search_in == "titles" else "all"
-    match_norm = "or" if match_mode == "or" else "and"
+    is_exact = (match_mode or "").strip().lower() == "exact"
+    exact_phrase = pos_query.strip('"').strip().lower() if is_exact else ""
+    if is_exact and exact_phrase:
+        ips_query = f'"{exact_phrase}"'
+        match_norm = "and"
+    else:
+        ips_query = pos_query
+        match_norm = "or" if match_mode == "or" else "and"
     sort_norm = "relevancy" if sortby == "relevancy" else "newest"
     eff_max_pages = min(max(1, int(max_pages)), max(MAX_RANGE_PAGES, ADMIN_MAX_RANGE_PAGES))
     has_limit = bool(limit and int(limit) > 0)
 
     params: dict[str, str] = {
-        "q": pos_query,
+        "q": ips_query,
         "type": "forums_topic",
         "search_and_or": match_norm,
         "sortby": sort_norm,
@@ -1647,6 +1654,8 @@ def search_site_topics(
             new_raw_on_page += 1
 
             t_low = (it.get("title") or "").lower()
+            if is_exact and exact_phrase and search_in_norm == "titles" and exact_phrase not in t_low:
+                continue
             if all_excludes and any(ex in t_low for ex in all_excludes):
                 continue
 

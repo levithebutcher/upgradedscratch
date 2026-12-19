@@ -77,6 +77,16 @@ _STATE_KEY = "adv_search_state"
 _PREVIEW_PER_PAGE = 5
 _FORUMS_PER_PAGE = 8
 _DATE_CYCLE = ("all", "today", "7d", "30d")
+_MATCH_CYCLE = ("and", "or", "exact")
+
+
+def _match_label(mode: str, *, with_emoji: bool = False) -> str:
+    m = (mode or "and").lower()
+    if m == "or":
+        return "🔗 ANY" if with_emoji else "ANY"
+    if m == "exact":
+        return "🎯 EXACT" if with_emoji else "EXACT"
+    return "🔗 ALL" if with_emoji else "ALL"
 _HOST_ALIASES = {
     "st": "streamtape",
     "tape": "streamtape",
@@ -105,7 +115,7 @@ def _default_state() -> dict:
         "awaiting_query": False,
         "menu_msg_id": None,
         "search_in": "titles",   # "titles" | "all"
-        "match_mode": "and",     # "and" | "or"
+        "match_mode": "and",     # "and" | "or" | "exact"
         "sortby": "newest",      # "newest" | "relevancy"
         "date_preset": "all",    # "all" | "today" | "7d" | "30d"
         "new_only": False,
@@ -231,7 +241,7 @@ def _scope_label(st: dict) -> str:
 def _build_setup_card(st: dict, user_id: int | str) -> tuple[str, InlineKeyboardMarkup]:
     scope_lbl = _scope_label(st)
     in_lbl = "Titles" if st["search_in"] == "titles" else "Title + Body"
-    match_lbl = "ALL" if st["match_mode"] == "and" else "ANY"
+    match_lbl = _match_label(st["match_mode"])
     sort_lbl = "Newest" if st["sortby"] == "newest" else "Relevant"
     _, _, date_lbl = _resolve_date_bounds(st)
     new_lbl = "On" if st["new_only"] else "Off"
@@ -250,7 +260,7 @@ def _build_setup_card(st: dict, user_id: int | str) -> tuple[str, InlineKeyboard
     nids = st.get("node_ids") or []
     scope_btn = f"🌐 Site" if not nids else f"🗂️ {len(nids)} Forum(s)"
     in_btn = "📄 Titles" if st["search_in"] == "titles" else "📄 +Body"
-    match_btn = "🔗 ALL" if st["match_mode"] == "and" else "🔗 ANY"
+    match_btn = _match_label(st["match_mode"], with_emoji=True)
     sort_btn = "🔃 Newest" if st["sortby"] == "newest" else "🔃 Relevant"
     date_btn = f"📅 {date_lbl}"
     new_btn = f"🆕 New: {new_lbl}"
@@ -316,7 +326,7 @@ def _build_preview_card(st: dict) -> tuple[str, InlineKeyboardMarkup]:
     q_esc = html.escape((st.get("last_query") or "")[:48])
     scope_lbl = _scope_label(st)
     in_lbl = "Titles" if st["search_in"] == "titles" else "+Body"
-    match_lbl = "ALL" if st["match_mode"] == "and" else "ANY"
+    match_lbl = _match_label(st["match_mode"])
     sort_lbl = "Newest" if st["sortby"] == "newest" else "Relevant"
     _, _, date_lbl = _resolve_date_bounds(st)
     meta_parts = [scope_lbl, in_lbl, match_lbl, sort_lbl, date_lbl]
@@ -333,7 +343,9 @@ def _build_preview_card(st: dict) -> tuple[str, InlineKeyboardMarkup]:
             "Try loosening filters below:</blockquote>"
         )
         retry_row: list[InlineKeyboardButton] = []
-        if st["match_mode"] == "and":
+        if st["match_mode"] == "exact":
+            retry_row.append(InlineKeyboardButton("🔁 Retry: ALL", callback_data="srch:rtry:and"))
+        elif st["match_mode"] == "and":
             retry_row.append(InlineKeyboardButton("🔁 Retry: ANY", callback_data="srch:rtry:or"))
         if st["search_in"] == "titles":
             retry_row.append(InlineKeyboardButton("📄 Retry: +Body", callback_data="srch:rtry:body"))
@@ -782,7 +794,8 @@ async def handle_search_callback(update: Update, context: ContextTypes.DEFAULT_T
         if field == "in":
             st["search_in"] = "all" if st["search_in"] == "titles" else "titles"
         elif field == "match":
-            st["match_mode"] = "or" if st["match_mode"] == "and" else "and"
+            cur_m = st.get("match_mode") or "and"
+            st["match_mode"] = _MATCH_CYCLE[(_MATCH_CYCLE.index(cur_m) + 1) % len(_MATCH_CYCLE)] if cur_m in _MATCH_CYCLE else "and"
         elif field == "sort":
             st["sortby"] = "relevancy" if st["sortby"] == "newest" else "newest"
         elif field == "date":
@@ -838,7 +851,9 @@ async def handle_search_callback(update: Update, context: ContextTypes.DEFAULT_T
 
     if data.startswith("srch:rtry:"):
         act = data.split(":", 2)[2]
-        if act == "or":
+        if act == "and":
+            st["match_mode"] = "and"
+        elif act == "or":
             st["match_mode"] = "or"
         elif act == "body":
             st["search_in"] = "all"
