@@ -154,6 +154,14 @@ STREAMING_PROVIDERS = {
         "tapeblocker",
         "adblockeronstape",
         "advertape",
+        "streamta.site",
+        "tpead.net",
+        "advertape.net",
+        "strtapeadblock.me",
+        "gettapeads.com",
+        "streamtapeadblock.art",
+        "streamtapeadblockuser.xyz",
+        "advtpe.com",
     ],
     "streamfiles": [
         "streamfiles.net",
@@ -186,6 +194,8 @@ STREAMING_PROVIDERS = {
         "luluvdo",
         "playgo.",
         "lplay.to",
+        "732eg54de642sa.sbs",
+        "d00ds.site",
     ],
     "doodstream": [
         "doodstream",

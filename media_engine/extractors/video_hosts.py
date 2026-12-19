@@ -66,7 +66,9 @@ STREAMTAPE_DOMAINS = {
     "adblockstreamtape.com", "adblockeronstape.com", "watchadsontape.com",
     "tapeadvertisement.com", "tapeblocker.com", "tapenoads.com", "tapewithadblock.org",
     "shavetape.cash", "antiadtape.com", "adblocktape.wiki", "tapeadsenjoyer.com",
-    "streamadblockplus.com", "strcloud.online", "scloud.online", "strtpe.link"
+    "streamadblockplus.com", "strcloud.online", "scloud.online", "strtpe.link",
+    "streamta.site", "tpead.net", "advertape.net", "strtapeadblock.me",
+    "gettapeads.com", "streamtapeadblock.art", "streamtapeadblockuser.xyz", "advtpe.com"
 }
 
 DOOD_DOMAINS = {
@@ -107,7 +109,8 @@ LULUSTREAM_DOMAINS = {
     "streamhihi.com", "cdn1.site",
     # Lplaygo mirrors
     "lplaygo.com", "lplaygo.net", "lplaygo.org",
-    "luplaylu.com", "iplaygo.com", "lplay.to", "luluvise.com"
+    "luplaylu.com", "iplaygo.com", "lplay.to", "luluvise.com",
+    "732eg54de642sa.sbs", "d00ds.site"
 }
 
 STREAMFILES_DOMAINS = {

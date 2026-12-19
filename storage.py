@@ -49,13 +49,17 @@ _TITLE_TAG_NOISE_RE = re.compile(
     re.I,
 )
 _MEDIA_ID_RULES = (
-    ("streamtape", ("streamtape", "strtape", "streamta.pe", "tapecontent", "strcloud", "strtpe", "adblockstrtape", "stape"),
+    ("streamtape", (
+        "streamtape", "strtape", "streamta.pe", "streamta.site", "tapecontent",
+        "strcloud", "strtpe", "adblockstrtape", "stape", "tpead.net", "advertape",
+        "gettapeads.com", "advtpe.com", "streamtapeadblock",
+    ),
      re.compile(r"/(?:v|e|f)/([A-Za-z0-9_-]{6,})")),
     ("vidara", ("vidara", "gasobni", "pioqthn"),
      re.compile(r"/(?:v|e|d)/([A-Za-z0-9_-]{6,})")),
     ("streamfiles", ("streamfiles",),
      re.compile(r"/([A-Za-z0-9_-]{6,})(?:\.html?)?(?:$|[/?#])")),
-    ("lplaygo", ("lplaygo", "luluvid", "luluvdo", "luluvideo", "lulustream", "lulust.com"),
+    ("lplaygo", ("lplaygo", "luluvid", "luluvdo", "luluvideo", "lulustream", "lulust.com", "732eg54de642sa.sbs", "d00ds.site"),
      re.compile(r"/(?:e|d|v)?/?([A-Za-z0-9_-]{6,})(?:$|[/?#])")),
     ("doodstream", ("dood", "ds2play", "d000d", "d0000d", "do0od", "doodstream", "myvidplay"),
      re.compile(r"/(?:d|e)/([A-Za-z0-9_-]{6,})")),
