@@ -7,7 +7,7 @@ from contextvars import ContextVar
 import random
 import string
 import logging
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 import aiohttp
 from media_engine.config_bridge import DEFAULT_USER_AGENT, STREAMTAPE_LOGIN, STREAMTAPE_KEY, LPLAYGO_KEY, STREAMFILE_KEY
 
@@ -332,7 +332,19 @@ def sanitize_streamtape_url(raw_url: str, default_domain: str = "streamtape.com"
         else:
             url = "https://" + url
 
-    return url.replace("\\/", "/").replace("&amp;", "&")
+    url = url.replace("\\/", "/").replace("&amp;", "&")
+
+    # Permanent cure for random Streamtape anti-scraper typos on /get_video URLs
+    # (e.g. streamtape.codm, streamtape.comd, strdeamtape.com, streamtaped.com, streamtdape.com)
+    try:
+        parsed = urlparse(url)
+        host_low = (parsed.hostname or "").lower()
+        if "/get_video" in (parsed.path or "").lower() and host_low and not is_matching_host(host_low, STREAMTAPE_DOMAINS):
+            url = urlunparse(("https", default_domain, parsed.path, parsed.params, parsed.query, parsed.fragment))
+    except Exception:
+        pass
+
+    return url
 
 
 def evaluate_streamtape_js(expr: str) -> str:

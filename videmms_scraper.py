@@ -35,6 +35,12 @@ _TOPIC_ID_RE = re.compile(r"/topic/(\d+)(?:-|/|$)", re.I)
 _FORUM_ID_RE = re.compile(r"/forum/(\d+)(?:-|/|$)", re.I)
 _PAGE_SUFFIX_RE = re.compile(r"/page/\d+/?", re.I)
 
+# Guest-blocked (HTTP 403 / 1F176/3) and non-video admin/rule forums on videmms24.com
+_EXCLUDED_FORUM_IDS = {"20", "21", "38", "40", "41"}
+_EXCLUDED_TITLE_TOKENS = ("recycle bin", "guidelines and rules", "posting tutorials")
+_forbidden_lock = threading.Lock()
+_forbidden_forum_ids: set[str] = set()
+
 _forums_cache_lock = threading.Lock()
 _forums_cache_data: list[dict] = []
 _forums_cache_ts: float = 0.0
@@ -139,7 +145,7 @@ def _fetch_videmms_soup(url: str, *, max_attempts: int = 4) -> tuple[BeautifulSo
             return _base._fetch_single(url)
         except RuntimeError as e:
             status = getattr(e, "status_code", 0)
-            if status and status not in (403, 429) and status < 500:
+            if status and status != 429 and status < 500:
                 raise
             last_err = e
             if attempt + 1 < max_attempts:
@@ -233,6 +239,24 @@ def _extract_videmms_forum_items(soup: BeautifulSoup, resolved_url: str) -> list
     return list(by_key.values())
 
 
+def _is_excluded_videmms_forum(fid: str, title: str) -> bool:
+    if str(fid) in _EXCLUDED_FORUM_IDS:
+        return True
+    t_low = (title or "").strip().lower()
+    if any(tok in t_low for tok in _EXCLUDED_TITLE_TOKENS):
+        return True
+    with _forbidden_lock:
+        return str(fid) in _forbidden_forum_ids
+
+
+def _mark_forum_forbidden(fid: str, title: str, url: str) -> None:
+    with _forbidden_lock:
+        if str(fid) in _forbidden_forum_ids:
+            return
+        _forbidden_forum_ids.add(str(fid))
+    logger.info(f"VideMMS forum {fid} ({title!r}) returned HTTP 403 (restricted); skipping for this session: {url}")
+
+
 def get_videmms_usable_forums(force_refresh: bool = False) -> list[dict]:
     """Fetch usable video forums from videmms24.com homepage (cached)."""
     global _forums_cache_data, _forums_cache_ts
@@ -259,7 +283,7 @@ def get_videmms_usable_forums(force_refresh: bool = False) -> list[dict]:
         title = " ".join(title_a.get_text(" ", strip=True).split())
         stats_el = row.select_one(".ipsDataItem_stats")
         stats_txt = " ".join(stats_el.get_text(" ", strip=True).split()) if stats_el else ""
-        if not _base._is_usable_video_forum(title, clean_url, stats_txt):
+        if _is_excluded_videmms_forum(fid, title) or not _base._is_usable_video_forum(title, clean_url, stats_txt):
             continue
         forums_by_id.setdefault(fid, {"id": fid, "title": title, "url": clean_url, "stats": stats_txt})
 
@@ -274,7 +298,7 @@ def get_videmms_usable_forums(force_refresh: bool = False) -> list[dict]:
                 continue
             fid = m_id.group(1)
             title = " ".join(a.get_text(" ", strip=True).split())
-            if title and _base._is_usable_video_forum(title, clean_url, "1"):
+            if title and not _is_excluded_videmms_forum(fid, title) and _base._is_usable_video_forum(title, clean_url, "1"):
                 forums_by_id.setdefault(fid, {"id": fid, "title": title, "url": clean_url, "stats": ""})
 
     result = list(forums_by_id.values())
@@ -650,8 +674,9 @@ def get_videmms_site_recent_posts(
     workers = max(1, min(concurrency, len(forums)))
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_scan_one, f) for f in forums]
-        for fut in as_completed(futs):
+        fut_to_f = {ex.submit(_scan_one, f): f for f in forums}
+        for fut in as_completed(fut_to_f):
+            f = fut_to_f[fut]
             try:
                 for it in fut.result():
                     ckey = _videmms_cache_key(it["url"])
@@ -659,9 +684,12 @@ def get_videmms_site_recent_posts(
                         seen_keys.add(ckey)
                         all_items.append(it)
             except Exception as e:
+                if getattr(e, "status_code", 0) == 403:
+                    _mark_forum_forbidden(f["id"], f.get("title", ""), f["url"])
+                    continue
                 errors += 1
                 last_err = e
-                logger.warning(f"VideMMS poll forum scan failed: {e}")
+                logger.warning(f"VideMMS poll forum {f['id']} ({f.get('title', '')}) scan failed: {e}")
 
     if not all_items and errors == len(forums) and last_err is not None:
         raise last_err
@@ -706,8 +734,9 @@ def get_videmms_site_filtered_posts(
     workers = max(1, min(concurrency, len(forums)))
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(_scan_one, f) for f in forums]
-        for fut in as_completed(futs):
+        fut_to_f = {ex.submit(_scan_one, f): f for f in forums}
+        for fut in as_completed(fut_to_f):
+            f = fut_to_f[fut]
             try:
                 for it in fut.result():
                     ckey = _videmms_cache_key(it["url"])
@@ -715,9 +744,12 @@ def get_videmms_site_filtered_posts(
                         seen_keys.add(ckey)
                         merged.append(it)
             except Exception as e:
+                if getattr(e, "status_code", 0) == 403:
+                    _mark_forum_forbidden(f["id"], f.get("title", ""), f["url"])
+                    continue
                 errors += 1
                 last_err = e
-                logger.warning(f"VideMMS catchup forum scan failed: {e}")
+                logger.warning(f"VideMMS catchup forum {f['id']} ({f.get('title', '')}) scan failed: {e}")
 
     if not merged and errors == len(forums) and last_err is not None:
         raise last_err

@@ -284,6 +284,7 @@ FILELOCKER_DOMAINS = (
     "upfiles.com",
     "d.torupload.com",
     "myupload.us",
+    "fredl.ru",
 )
 
 # Ad / tracker / filelocker domains jo ignore kiye jayenge
