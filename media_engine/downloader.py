@@ -365,8 +365,9 @@ async def download_direct_stream(
         parsed_u = urlparse(url)
         req_headers["Referer"] = f"{parsed_u.scheme}://{parsed_u.netloc}/"
 
-    # 1. Accelerated parallel download via persistent aria2c RPC daemon (or subprocess fallback)
+    # 1. Accelerated parallel download via persistent aria2c RPC daemon (or subprocess fallback if RPC unavailable)
     if shutil.which("aria2c"):
+        rpc_attempted = True
         try:
             rpc_success = await aria2_manager.download_via_rpc(
                 url=url,
@@ -379,29 +380,32 @@ async def download_direct_stream(
             if rpc_success:
                 _validate_downloaded_file(target_path)
                 return target_path
+            # RPC daemon unavailable/not started -> fall back to aria2c CLI subprocess
+            rpc_attempted = False
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.debug(f"aria2c RPC attempt failed: {e}")
+            logger.info(f"aria2c RPC attempt failed ({e}); falling back to range/aiohttp.")
 
-        try:
-            success = await _download_via_aria2(
-                url=url,
-                target_path=target_path,
-                headers=clean_headers,
-                progress_callback=progress_callback,
-                cancel_event=cancel_event,
-                connections=ARIA2_CONNECTIONS
-            )
-            if success:
-                _validate_downloaded_file(target_path)
-                return target_path
-            else:
-                logger.info("aria2c multi-connection download did not complete, falling back to aiohttp.")
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.warning(f"aria2c attempt failed: {e}, falling back to aiohttp.")
+        if not rpc_attempted:
+            try:
+                success = await _download_via_aria2(
+                    url=url,
+                    target_path=target_path,
+                    headers=clean_headers,
+                    progress_callback=progress_callback,
+                    cancel_event=cancel_event,
+                    connections=ARIA2_CONNECTIONS
+                )
+                if success:
+                    _validate_downloaded_file(target_path)
+                    return target_path
+                else:
+                    logger.info("aria2c multi-connection download did not complete, falling back to aiohttp.")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"aria2c attempt failed: {e}, falling back to aiohttp.")
 
     # 2. Multi-connection accelerated byte-range chunk downloader (Python turbo mode)
     try:

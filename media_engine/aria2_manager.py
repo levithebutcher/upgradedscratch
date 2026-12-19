@@ -16,6 +16,10 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+class _RpcTaskFailed(RuntimeError):
+    """Internal signal that aria2c RPC executed and failed the transfer task."""
+
+
 class Aria2Manager:
     """
     Persistent background aria2c RPC daemon manager using aioaria2.
@@ -87,9 +91,9 @@ class Aria2Manager:
                 "--http-accept-gzip=true",
                 "--check-certificate=false",
                 "--stream-piece-selector=geom",
-                "--timeout=60",
-                "--connect-timeout=20",
-                "--max-tries=5",
+                "--timeout=30",
+                "--connect-timeout=15",
+                "--max-tries=3",
                 "--retry-wait=2",
                 "--summary-interval=0",
                 "--quiet=true",
@@ -228,7 +232,7 @@ class Aria2Manager:
                         pass
                     target_path.unlink(missing_ok=True)
                     aria2_control_file.unlink(missing_ok=True)
-                    return False
+                    raise _RpcTaskFailed(f"aria2c RPC failed ({status}, code {err_code}): {err_msg}")
 
                 await asyncio.sleep(0.25)
 
@@ -242,6 +246,8 @@ class Aria2Manager:
             target_path.unlink(missing_ok=True)
             aria2_control_file.unlink(missing_ok=True)
             raise
+        except _RpcTaskFailed:
+            raise
         except Exception as e:
             logger.warning(f"aria2c RPC error for {target_path.name}: {e}")
             if gid and self.client:
@@ -252,6 +258,10 @@ class Aria2Manager:
                     pass
             target_path.unlink(missing_ok=True)
             aria2_control_file.unlink(missing_ok=True)
+            if gid is not None:
+                raise RuntimeError(f"aria2c RPC transfer error: {e}") from e
+            # Daemon/websocket died before task submission; allow CLI fallback
+            self.client = None
             return False
 
     async def close(self):

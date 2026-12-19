@@ -20,7 +20,7 @@ import re
 import time
 import logging
 import threading
-from urllib.parse import urljoin, urlparse, urlunparse, parse_qs, urlencode
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qs, urlencode, unquote
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -120,7 +120,19 @@ _RELATIVE_TIME_RE = re.compile(
     r"^(?:\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago|yesterday|just now)$",
     re.I,
 )
-_URL_TEXT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.I)
+_URL_TEXT_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+
+
+def _clean_extracted_text_url(raw_url: str) -> str:
+    """Strip trailing punctuation while preserving balanced parentheses in filenames like record_(3).mp4."""
+    u = (raw_url or "").strip().rstrip(".,;:!?")
+    while u and (
+        (u.endswith(")") and u.count(")") > u.count("("))
+        or (u.endswith("]") and u.count("]") > u.count("["))
+        or (u.endswith("}") and u.count("}") > u.count("{"))
+    ):
+        u = u[:-1].rstrip(".,;:!?")
+    return u
 _TOPIC_ID_RE = re.compile(r"/topic/(\d+)(?:-|/|$)", re.I)
 
 _IMAGE_HOST_KEYWORDS = (
@@ -593,11 +605,36 @@ def _clean_section_heading(raw_text: str) -> str:
     return clean
 
 
-def _add_grouped_link(grouped: dict, candidate_url: str, post_url: str) -> tuple[str | None, str | None]:
-    full_url = urljoin(post_url, candidate_url.strip())
+def _canonical_provider_link_key(provider: str, url: str) -> str:
+    """Build canonical dedup key so mirror aliases or escaped/unescaped titles don't duplicate videos."""
+    try:
+        parsed = urlparse(url)
+        parts = [p for p in parsed.path.split("/") if p and p.lower() not in ("e", "v", "d", "f", "embed", "watch", "view", "play")]
+        if provider in ("streamtape", "vidara", "streamfiles", "lplaygo", "doodstream", "streamwish", "filelions", "mixdrop") and parts and not parsed.query:
+            code = re.sub(r"\.(?:html?|mp4)$", "", parts[0], flags=re.I)
+            if len(code) >= 6:
+                return f"{provider}:{code.lower()}"
+        norm_path = unquote(parsed.path).rstrip("/").lower()
+        return f"{provider}:{(parsed.netloc or '').lower()}{norm_path}?{parsed.query}"
+    except Exception:
+        return f"{provider}:{url}"
+
+
+def _add_grouped_link(
+    grouped: dict,
+    candidate_url: str,
+    post_url: str,
+    seen_keys: set[str] | None = None,
+) -> tuple[str | None, str | None]:
+    full_url = urljoin(post_url, _clean_extracted_text_url(candidate_url))
     provider = _get_provider_key(full_url)
     if not provider:
         return None, None
+    key = _canonical_provider_link_key(provider, full_url)
+    if seen_keys is not None:
+        if key in seen_keys:
+            return None, None
+        seen_keys.add(key)
     grouped.setdefault(provider, [])
     if full_url not in grouped[provider]:
         grouped[provider].append(full_url)
@@ -676,6 +713,7 @@ def _extract_links_from_scope(scope, post_url: str) -> tuple[dict, list[dict]]:
     """
     grouped: dict[str, list[str]] = {}
     sections: list[dict] = []
+    seen_keys: set[str] = set()
     cur_sec: dict | None = None
     pending_title = ""
 
@@ -685,7 +723,7 @@ def _extract_links_from_scope(scope, post_url: str) -> tuple[dict, list[dict]]:
             if heading:
                 pending_title = heading
         elif ev_kind == "link":
-            prov, full_url = _add_grouped_link(grouped, ev_val, post_url)
+            prov, full_url = _add_grouped_link(grouped, ev_val, post_url, seen_keys=seen_keys)
             if prov and full_url:
                 if cur_sec is None or (pending_title and pending_title != cur_sec["title"] and cur_sec["grouped"]):
                     cur_sec = {"title": pending_title, "grouped": {}}
@@ -696,13 +734,17 @@ def _extract_links_from_scope(scope, post_url: str) -> tuple[dict, list[dict]]:
                 if full_url not in cur_sec["grouped"][prov]:
                     cur_sec["grouped"][prov].append(full_url)
 
-    # Catch any plain-text raw URLs missed by inline anchors
-    raw_text = scope.get_text(" ")
+    # Catch any plain-text raw URLs strictly outside <a> tags (never re-scrape anchor display text)
+    plain_chunks = [
+        str(txt_node)
+        for txt_node in scope.find_all(string=True)
+        if not txt_node.find_parent(("a", "script", "style"))
+    ]
+    raw_text = " ".join(plain_chunks)
     for match in _URL_TEXT_RE.findall(raw_text):
-        cleaned = match.rstrip(".,;:!?)]}")
-        prov, full_url = _add_grouped_link(grouped, cleaned, post_url)
+        cleaned = _clean_extracted_text_url(match)
+        prov, full_url = _add_grouped_link(grouped, cleaned, post_url, seen_keys=seen_keys)
         if prov and full_url and cur_sec is not None:
-            # Only append if not already present anywhere in sections
             already_seen = any(full_url in (s["grouped"].get(prov) or []) for s in sections)
             if not already_seen:
                 cur_sec["grouped"].setdefault(prov, []).append(full_url)
