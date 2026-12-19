@@ -345,11 +345,21 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     dur = state.get("last_duration_s", 0.0)
     if last_status == "ok":
         cnt = state.get("last_new_count", 0)
-        lines.append(f"• Result: <code>✅ {cnt} new sent • {dur:.1f}s</code>")
+        lines.append(f"• DropMMS: <code>✅ {cnt} new sent • {dur:.1f}s</code>")
     elif last_status == "error":
         err = state.get("last_error") or "Unknown error"
-        lines.append(f"• Result: <code>❌ Error • {dur:.1f}s</code>")
+        lines.append(f"• DropMMS: <code>❌ Error • {dur:.1f}s</code>")
         lines.append(f"• Error: <code>{html.escape(err[:180])}</code>")
+
+    vm_ok_dt = parse_iso_to_ist(state.get("last_success_at_videmms"))
+    vm_err = state.get("last_error_videmms") or ""
+    if vm_err:
+        lines.append(f"• VideMMS24: <code>❌ {html.escape(vm_err[:120])}</code>")
+    elif vm_ok_dt is not None:
+        vm_cnt = int(state.get("last_new_count_videmms") or 0)
+        dups = int(state.get("last_dups_skipped") or 0)
+        dup_txt = f" • {dups} dup skipped" if dups else ""
+        lines.append(f"• VideMMS24: <code>✅ {vm_cnt} new sent{dup_txt}</code>")
 
     if checkpoint_dt is not None:
         lines.append(f"• Resume From: <code>{_fmt_dt_short(checkpoint_dt)}</code>")

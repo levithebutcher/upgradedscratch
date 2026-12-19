@@ -201,13 +201,21 @@ async def _fetch_post_thumb_file(post: dict, dest_dir: Path) -> Path | None:
     return None
 
 
-async def _send_notice(bot: Bot, chat_id: int | str, text: str) -> None:
+async def _send_notice(
+    bot: Bot,
+    chat_id: int | str,
+    text: str,
+    *,
+    message_thread_id: int | None = None,
+) -> None:
+    t_kw = {"message_thread_id": int(message_thread_id)} if message_thread_id else {}
     try:
         await bot.send_message(
             chat_id=chat_id,
             text=text,
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
+            **t_kw,
         )
     except RetryAfter as e:
         await asyncio.sleep(int(getattr(e, "retry_after", 3)) + 1)
@@ -217,6 +225,7 @@ async def _send_notice(bot: Bot, chat_id: int | str, text: str) -> None:
                 text=text,
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
+                **t_kw,
             )
         except TelegramError:
             pass
@@ -256,6 +265,7 @@ async def _flush_video_batch(
     cancel_event: asyncio.Event,
     skipped_notes: list[tuple[int, str]] | None = None,
     caption_badge: str = "",
+    message_thread_id: int | None = None,
 ) -> int:
     """Upload accumulated 1..10 video items (single or Telegram album) with heartbeat and cleanup."""
     if not batch_items:
@@ -332,6 +342,7 @@ async def _flush_video_batch(
             skipped_notes=skipped_notes,
             caption_badge=caption_badge,
         )
+        extra_up_kw = {"message_thread_id": message_thread_id} if message_thread_id else {}
         await upload_video_group_hybrid(
             bot,
             chat_id,
@@ -339,6 +350,7 @@ async def _flush_video_batch(
             caption=caption,
             progress_callback=_up_prog,
             cancel_event=cancel_event,
+            **extra_up_kw,
         )
         return count
     finally:
@@ -1037,6 +1049,7 @@ async def run_direct_job(
     post_offset: int = 0,
     overall_total: int | None = None,
     inter_video_delay: float = 0.5,
+    message_thread_id: int | None = None,
 ) -> dict:
     """
     Execute Mode 2 server-side pipeline using local temp staging (zero link cards in chat).
@@ -1154,7 +1167,7 @@ async def run_direct_job(
                     posts_succeeded += 1
                     p_url = post.get("post_url", "")
                     succeeded_urls.append(p_url)
-                    await _send_notice(bot, chat_id, format_related_topics_card(post))
+                    await _send_notice(bot, chat_id, format_related_topics_card(post), message_thread_id=message_thread_id)
                     if on_post_done:
                         res_cb = on_post_done(p_url, 0, 0)
                         if asyncio.iscoroutine(res_cb):
@@ -1256,6 +1269,7 @@ async def run_direct_job(
                                 cancel_event=cancel_event,
                                 skipped_notes=c_skips if is_final_sub else None,
                                 caption_badge=caption_badge,
+                                message_thread_id=message_thread_id,
                             )
                             uploaded_here += sent_n
                             videos_uploaded += sent_n
@@ -1374,6 +1388,7 @@ async def run_direct_job(
                                 vid_idx=tail_idx,
                                 total_vids=total_vids,
                             ),
+                            message_thread_id=message_thread_id,
                         )
 
                 uploaded_total = grp_uploaded
@@ -1489,7 +1504,7 @@ async def run_direct_job(
                 update_staging_post(job, p_idx, "done")
                 posts_succeeded += 1
                 succeeded_urls.append(post.get("post_url", ""))
-                await _send_notice(bot, chat_id, format_related_topics_card(post))
+                await _send_notice(bot, chat_id, format_related_topics_card(post), message_thread_id=message_thread_id)
                 if on_post_done:
                     res_cb = on_post_done(post.get("post_url", ""), 0, 0)
                     if asyncio.iscoroutine(res_cb):
@@ -1508,6 +1523,7 @@ async def run_direct_job(
                         bot,
                         chat_id,
                         build_skipped_card(post, reason=last_group_error),
+                        message_thread_id=message_thread_id,
                     )
 
             if _should_yield_now(p_idx):

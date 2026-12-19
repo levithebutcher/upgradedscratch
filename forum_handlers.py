@@ -26,6 +26,7 @@ from keyboards import (
     build_forum_picker_keyboard,
     build_latest_n_keyboard,
     build_search_keyboard,
+    build_site_picker_keyboard,
     build_stop_keyboard,
     build_today_keyboard,
 )
@@ -37,10 +38,15 @@ from polling import (
     send_formatted_post,
 )
 from scraper import (
-    get_filtered_forum_posts,
-    get_post_details,
-    get_usable_forums,
     has_post_actionable_content,
+)
+from site_router import (
+    SITE_LABELS,
+    SUPPORTED_SITES,
+    detect_site_key,
+    get_filtered_forum_posts_for_site,
+    get_post_details_for_site,
+    get_usable_forums_for_site,
 )
 from storage import (
     _canonical_forum_key,
@@ -107,6 +113,7 @@ async def _prefetch_single_post(
     *,
     priority: list,
     forum_title: str | None,
+    site_key: str = "dropmms",
     cancel_check,
 ) -> dict:
     """Bounded concurrency ke saath single post ke details aur thumbnail prefetch karein."""
@@ -115,11 +122,12 @@ async def _prefetch_single_post(
             return {"cancelled": True, "url": post["url"]}
         try:
             details = await asyncio.to_thread(
-                get_post_details,
+                get_post_details_for_site,
                 post["url"],
                 priority=priority,
                 forum_name=forum_title,
                 dt_ist=post.get("dt_ist"),
+                site_key=site_key,
             )
             if cancel_check():
                 return {"cancelled": True, "url": post["url"]}
@@ -269,29 +277,50 @@ def _forum_store(context: ContextTypes.DEFAULT_TYPE) -> dict[str, dict]:
     return bot_data.setdefault("forums_by_id", {})
 
 
-def register_forums(context: ContextTypes.DEFAULT_TYPE, forums: list[dict]) -> None:
+def _site_forum_cb_id(raw_id: str, site_key: str) -> str:
+    rid = str(raw_id)
+    if site_key == "videmms" and not rid.startswith("v"):
+        return f"v{rid}"
+    return rid
+
+
+def register_forums(
+    context: ContextTypes.DEFAULT_TYPE,
+    forums: list[dict],
+    site_key: str = "dropmms",
+) -> list[dict]:
     store = _forum_store(context)
+    out: list[dict] = []
     for item in forums:
-        store[str(item["id"])] = dict(item)
+        entry = dict(item)
+        entry["site_key"] = site_key
+        cb_id = _site_forum_cb_id(entry["id"], site_key)
+        entry["id"] = cb_id
+        store[cb_id] = entry
+        out.append(entry)
+    return out
 
 
 def register_custom_forum_url(context: ContextTypes.DEFAULT_TYPE, forum_url: str) -> dict:
-    """Register manually pasted /forum/ URL under a short callback ID."""
+    """Register manually pasted /forum/ URL (DropMMS or VideMMS24) under a short callback ID."""
+    site_key = detect_site_key(forum_url) or "dropmms"
     m = re.search(r"/forum/(\d+)(?:-|/|$)", forum_url, re.I)
     if m:
-        fid = m.group(1)
+        fid = _site_forum_cb_id(m.group(1), site_key)
     else:
-        fid = "c" + hashlib.md5(forum_url.encode("utf-8")).hexdigest()[:8]
+        fid = ("vc" if site_key == "videmms" else "c") + hashlib.md5(forum_url.encode("utf-8")).hexdigest()[:8]
 
     store = _forum_store(context)
     existing = store.get(fid)
     if existing and existing.get("url") == forum_url:
         return existing
 
-    slug = urlparse(forum_url).path.strip("/").split("/")[-1]
+    parsed = urlparse(forum_url)
+    route_src = parsed.query if (parsed.query and "index.php" in (parsed.path or "").lower()) else (parsed.path or "")
+    slug = route_src.strip("/").split("/")[-1]
     slug_clean = re.sub(r"^\d+-", "", slug).replace("-", " ").strip()
     title = slug_clean.title() if slug_clean else "Custom Forum"
-    info = {"id": fid, "title": title, "url": forum_url, "stats": ""}
+    info = {"id": fid, "title": title, "url": forum_url, "stats": "", "site_key": site_key}
     store[fid] = info
     return info
 
@@ -398,6 +427,63 @@ def _invalid_input_hint(expected_kind: str | None, *, is_admin_user: bool = Fals
 # ENTRY COMMAND: /forums
 # ===============================================================
 
+def _site_picker_text() -> str:
+    return (
+        "<blockquote>🌐 <b>ButcherScraper • Video Sites</b>\n"
+        "<i>Choose a site to browse forums, or paste any topic/forum URL:</i></blockquote>"
+    )
+
+
+def _site_picker_markup():
+    sites = tuple((k, SITE_LABELS.get(k, k)) for k in SUPPORTED_SITES)
+    return build_site_picker_keyboard(sites)
+
+
+async def _show_site_forums(
+    target_msg,
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    site_key: str,
+    page: int = 0,
+) -> None:
+    sk = site_key if site_key in SUPPORTED_SITES else "dropmms"
+    label = SITE_LABELS.get(sk, sk)
+    if getattr(context, "user_data", None) is not None:
+        context.user_data["forums_active_site"] = sk
+    try:
+        raw_forums = await asyncio.to_thread(get_usable_forums_for_site, sk)
+    except Exception as e:
+        logger.error(f"Failed to fetch {sk} forums list: {e}")
+        clear_ephemeral_tracking(context, chat_id)
+        await _edit_message_safe(
+            target_msg,
+            f"<blockquote>❌ Could not load <b>{html.escape(label)}</b> forums: <code>{html.escape(str(e)[:250])}</code></blockquote>",
+            reply_markup=_site_picker_markup() if len(SUPPORTED_SITES) > 1 else None,
+        )
+        return
+    if not raw_forums:
+        clear_ephemeral_tracking(context, chat_id)
+        await _edit_message_safe(
+            target_msg,
+            f"<blockquote>❌ No usable video forums found on <b>{html.escape(label)}</b>.</blockquote>",
+            reply_markup=_site_picker_markup() if len(SUPPORTED_SITES) > 1 else None,
+        )
+        return
+    forums = register_forums(context, raw_forums, site_key=sk)
+    markup, page, total_pages = build_forum_picker_keyboard(
+        forums,
+        page=page,
+        site_key=sk,
+        show_sites_back=(len(SUPPORTED_SITES) > 1),
+    )
+    await _edit_message_safe(
+        target_msg,
+        f"<blockquote>📂 <b>{html.escape(label)} Forums</b> • Page {page + 1}/{total_pages}\n"
+        "<i>Select a forum or send any link:</i></blockquote>",
+        reply_markup=markup,
+    )
+
+
 async def cmd_forums(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if not message:
@@ -410,40 +496,23 @@ async def cmd_forums(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not is_chat_busy(chat_id):
         await cleanup_ephemeral_msg(context, chat_id)
 
+    if len(SUPPORTED_SITES) > 1:
+        msg = await message.reply_text(
+            _site_picker_text(),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_site_picker_markup(),
+        )
+        if not is_chat_busy(chat_id):
+            track_ephemeral_msg(context, chat_id, getattr(msg, "message_id", None))
+        return
+
     status_msg = await message.reply_text(
         "<blockquote>⏳ Loading forums...</blockquote>",
         parse_mode=ParseMode.HTML,
     )
     if not is_chat_busy(chat_id):
         track_ephemeral_msg(context, chat_id, getattr(status_msg, "message_id", None))
-
-    try:
-        forums = await asyncio.to_thread(get_usable_forums)
-    except Exception as e:
-        logger.error(f"Failed to fetch forums list: {e}")
-        clear_ephemeral_tracking(context, chat_id)
-        await _edit_message_safe(
-            status_msg,
-            f"<blockquote>❌ Could not load forums: <code>{html.escape(str(e)[:250])}</code></blockquote>",
-        )
-        return
-
-    if not forums:
-        clear_ephemeral_tracking(context, chat_id)
-        await _edit_message_safe(
-            status_msg,
-            "<blockquote>❌ No usable video forums found.</blockquote>",
-        )
-        return
-
-    register_forums(context, forums)
-    markup, page, total_pages = build_forum_picker_keyboard(forums, page=0)
-    await _edit_message_safe(
-        status_msg,
-        f"<blockquote>📂 <b>Video Forums</b> • Page {page + 1}/{total_pages}\n"
-        "<i>Select a forum or send any link:</i></blockquote>",
-        reply_markup=markup,
-    )
+    await _show_site_forums(status_msg, context, chat_id, "dropmms", page=0)
 
 
 async def show_filter_menu_for_url(
@@ -640,11 +709,12 @@ async def execute_filtered_scrape(
             }
         else:
             result = await asyncio.to_thread(
-                get_filtered_forum_posts,
+                get_filtered_forum_posts_for_site,
                 forum["url"],
                 filter_spec,
-                _on_progress,
-                cancel_fn,
+                site_key=forum.get("site_key") or detect_site_key(forum["url"]) or "dropmms",
+                on_progress=_on_progress,
+                cancel_check=cancel_fn,
             )
         scan_done = True
 
@@ -725,8 +795,9 @@ async def execute_filtered_scrape(
                     batch_posts,
                     priority=priority,
                     forum_title=forum.get("title"),
+                    site_key=forum.get("site_key") or detect_site_key(forum["url"]) or "dropmms",
                     cancel_check=cancel_fn,
-                    concurrency=_DIRECT_PREFETCH_CONCURRENCY,
+                    concurrency=2 if (forum.get("site_key") or detect_site_key(forum["url"])) == "videmms" else _DIRECT_PREFETCH_CONCURRENCY,
                     on_progress=_on_gather_prog,
                 )
 
@@ -976,6 +1047,7 @@ async def execute_filtered_scrape(
                         post,
                         priority=priority,
                         forum_title=forum_title_raw,
+                        site_key=forum.get("site_key") or detect_site_key(forum["url"]) or "dropmms",
                         cancel_check=cancel_fn,
                     )
                 )
@@ -1310,7 +1382,29 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
-    # Paginated forum list: fp:<page>
+    # Site picker menu: fsites / fsite:<site_key>:<page>
+    if data == "fsites":
+        clear_awaiting_filter(context)
+        await _answer_query_safe(query)
+        track_ephemeral_msg(context, chat_id, msg_id)
+        await _edit_message_safe(query, _site_picker_text(), reply_markup=_site_picker_markup())
+        return
+
+    if data.startswith("fsite:"):
+        clear_awaiting_filter(context)
+        parts = data.split(":")
+        sk = parts[1] if len(parts) > 1 else "dropmms"
+        try:
+            page = int(parts[2]) if len(parts) > 2 else 0
+        except ValueError:
+            page = 0
+        await _answer_query_safe(query)
+        track_ephemeral_msg(context, chat_id, msg_id)
+        await _edit_message_safe(query, f"<blockquote>⏳ Loading <b>{html.escape(SITE_LABELS.get(sk, sk))}</b> forums...</blockquote>")
+        await _show_site_forums(query, context, chat_id, sk, page=page)
+        return
+
+    # Paginated forum list: fp:<page> (uses active site in user_data)
     if data.startswith("fp:"):
         clear_awaiting_filter(context)
         try:
@@ -1318,31 +1412,9 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         except ValueError:
             page = 0
         await _answer_query_safe(query)
-        try:
-            forums = await asyncio.to_thread(get_usable_forums)
-        except Exception as e:
-            clear_ephemeral_tracking(context, chat_id)
-            await _edit_message_safe(
-                query,
-                f"<blockquote>❌ Could not load forums: <code>{html.escape(str(e)[:250])}</code></blockquote>",
-            )
-            return
-        if not forums:
-            clear_ephemeral_tracking(context, chat_id)
-            await _edit_message_safe(
-                query,
-                "<blockquote>❌ No usable video forums found.</blockquote>",
-            )
-            return
-        register_forums(context, forums)
+        active_sk = (getattr(context, "user_data", None) or {}).get("forums_active_site") or "dropmms"
         track_ephemeral_msg(context, chat_id, msg_id)
-        markup, page, total_pages = build_forum_picker_keyboard(forums, page=page)
-        await _edit_message_safe(
-            query,
-            f"<blockquote>📂 <b>Video Forums</b> • Page {page + 1}/{total_pages}\n"
-            "<i>Select a forum or send any link:</i></blockquote>",
-            reply_markup=markup,
-        )
+        await _show_site_forums(query, context, chat_id, active_sk, page=page)
         return
 
     # Forum selected: fs:<forum_id>
@@ -1351,9 +1423,10 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await _answer_query_safe(query)
         forum = get_registered_forum(context, fid)
         if not forum:
+            sk_guess = "videmms" if fid.startswith("v") else "dropmms"
             try:
-                forums = await asyncio.to_thread(get_usable_forums)
-                register_forums(context, forums)
+                raw_forums = await asyncio.to_thread(get_usable_forums_for_site, sk_guess)
+                register_forums(context, raw_forums, site_key=sk_guess)
                 forum = get_registered_forum(context, fid)
             except Exception:
                 forum = None
@@ -1364,6 +1437,8 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             return
 
+        if getattr(context, "user_data", None) is not None:
+            context.user_data["forums_active_site"] = forum.get("site_key") or "dropmms"
         track_ephemeral_msg(context, chat_id, msg_id)
         _set_awaiting_filter(context, fid, expected_kind=None, menu_msg_id=msg_id)
         await _edit_message_safe(

@@ -14,10 +14,23 @@ def _short_label(text: str, max_len: int = 24) -> str:
     return cleaned[: max_len - 1].rstrip() + "…"
 
 
+def build_site_picker_keyboard(sites: tuple[tuple[str, str], ...]) -> InlineKeyboardMarkup:
+    """Site picker shown on /forums (e.g. DropMMS | VideMMS24)."""
+    row = [
+        InlineKeyboardButton(f"🌐 {label}", callback_data=f"fsite:{key}:0")
+        for key, label in sites
+    ]
+    rows = [row, [InlineKeyboardButton("❌ Cancel", callback_data="fcancel")]]
+    return InlineKeyboardMarkup(rows)
+
+
 def build_forum_picker_keyboard(
     forums: list[dict],
     page: int = 0,
     page_size: int = 8,
+    *,
+    site_key: str = "dropmms",
+    show_sites_back: bool = False,
 ) -> tuple[InlineKeyboardMarkup, int, int]:
     """Paginated usable video forums keyboard return karein: (markup, page, total_pages)."""
     total_pages = max(1, (len(forums) + page_size - 1) // page_size)
@@ -36,13 +49,17 @@ def build_forum_picker_keyboard(
     if total_pages > 1:
         nav_row = []
         if page > 0:
-            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"fp:{page - 1}"))
+            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"fsite:{site_key}:{page - 1}"))
         nav_row.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data="noop"))
         if page < total_pages - 1:
-            nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"fp:{page + 1}"))
+            nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"fsite:{site_key}:{page + 1}"))
         rows.append(nav_row)
 
-    rows.append([InlineKeyboardButton("❌ Cancel", callback_data="fcancel")])
+    footer = []
+    if show_sites_back:
+        footer.append(InlineKeyboardButton("🔙 Sites", callback_data="fsites"))
+    footer.append(InlineKeyboardButton("❌ Cancel", callback_data="fcancel"))
+    rows.append(footer)
     return InlineKeyboardMarkup(rows), page, total_pages
 
 

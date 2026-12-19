@@ -1,0 +1,151 @@
+# site_router.py
+# ---------------------------------------------------------------
+# Lightweight multi-site dispatcher routing between:
+#   - "dropmms" -> scraper.py
+#   - "videmms" -> videmms_scraper.py
+# ---------------------------------------------------------------
+
+from datetime import datetime
+
+from config import VIDEMMS_ENABLED
+import scraper as _dropmms
+import videmms_scraper as _videmms
+from time_filters import FilterSpec
+
+SITE_LABELS = {
+    "dropmms": "DropMMS",
+    "videmms": "VideMMS24",
+}
+
+SUPPORTED_SITES = ("dropmms", "videmms") if VIDEMMS_ENABLED else ("dropmms",)
+
+
+def detect_site_key(url: str) -> str | None:
+    """Detect site key ('dropmms' or 'videmms') from a pasted topic/forum URL."""
+    if not url or not isinstance(url, str):
+        return None
+    if _videmms.is_valid_videmms_url(url):
+        return "videmms"
+    if _dropmms.is_valid_dropmms_url(url):
+        return "dropmms"
+    return None
+
+
+def is_valid_any_site_url(url: str) -> bool:
+    return detect_site_key(url) is not None
+
+
+def get_usable_forums_for_site(site_key: str = "dropmms", force_refresh: bool = False) -> list[dict]:
+    if site_key == "videmms":
+        return _videmms.get_videmms_usable_forums(force_refresh=force_refresh)
+    return _dropmms.get_usable_forums(force_refresh=force_refresh)
+
+
+def get_filtered_forum_posts_for_site(
+    forum_url: str,
+    filter_spec: FilterSpec,
+    *,
+    site_key: str | None = None,
+    on_progress=None,
+    cancel_check=None,
+) -> dict:
+    sk = site_key or detect_site_key(forum_url) or "dropmms"
+    if sk == "videmms":
+        return _videmms.get_videmms_filtered_forum_posts(
+            forum_url, filter_spec, on_progress=on_progress, cancel_check=cancel_check
+        )
+    return _dropmms.get_filtered_forum_posts(
+        forum_url, filter_spec, on_progress=on_progress, cancel_check=cancel_check
+    )
+
+
+def get_post_details_for_site(
+    post_url: str,
+    priority: list | None = None,
+    forum_name: str | None = None,
+    dt_ist=None,
+    force_refresh: bool = False,
+    site_key: str | None = None,
+) -> dict:
+    sk = site_key or detect_site_key(post_url) or "dropmms"
+    if sk == "videmms":
+        return _videmms.get_videmms_post_details(
+            post_url,
+            priority=priority,
+            forum_name=forum_name,
+            dt_ist=dt_ist,
+            force_refresh=force_refresh,
+        )
+    return _dropmms.get_post_details(
+        post_url,
+        priority=priority,
+        forum_name=forum_name,
+        dt_ist=dt_ist,
+        force_refresh=force_refresh,
+    )
+
+
+def search_site_topics_for_site(
+    query: str,
+    *,
+    site_key: str = "dropmms",
+    node_ids: list[str] | None = None,
+    search_in: str = "titles",
+    match_mode: str = "and",
+    sortby: str = "newest",
+    start_dt: datetime | None = None,
+    end_dt: datetime | None = None,
+    exclude_words: list[str] | None = None,
+    limit: int = 50,
+    max_pages: int = 12,
+    exclude_url_fn=None,
+    on_progress=None,
+    cancel_check=None,
+) -> dict:
+    fn = _videmms.search_videmms_topics if site_key == "videmms" else _dropmms.search_site_topics
+    return fn(
+        query,
+        node_ids=node_ids,
+        search_in=search_in,
+        match_mode=match_mode,
+        sortby=sortby,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        exclude_words=exclude_words,
+        limit=limit,
+        max_pages=max_pages,
+        exclude_url_fn=exclude_url_fn,
+        on_progress=on_progress,
+        cancel_check=cancel_check,
+    )
+
+
+def get_site_recent_posts_for_site(
+    site_key: str = "dropmms",
+    *,
+    limit: int = 10,
+    per_forum_limit: int = 5,
+    fallback_forum_url: str | None = None,
+) -> list[dict]:
+    if site_key == "videmms":
+        return _videmms.get_videmms_site_recent_posts(
+            limit=limit, per_forum_limit=per_forum_limit, fallback_forum_url=fallback_forum_url
+        )
+    return _dropmms.get_site_recent_posts(
+        limit=limit, per_forum_limit=per_forum_limit, fallback_forum_url=fallback_forum_url
+    )
+
+
+def get_site_filtered_posts_for_site(
+    site_key: str,
+    filter_spec: FilterSpec,
+    *,
+    fallback_forum_url: str | None = None,
+) -> dict:
+    if site_key == "videmms":
+        return _videmms.get_videmms_site_filtered_posts(
+            filter_spec, fallback_forum_url=fallback_forum_url
+        )
+    return _dropmms.get_site_filtered_posts(
+        filter_spec, fallback_forum_url=fallback_forum_url
+    )

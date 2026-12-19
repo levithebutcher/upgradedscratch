@@ -29,21 +29,25 @@ from telegram.ext import (
 )
 
 from config import (
+    ALL_SITE_DOMAINS,
     BOT_TOKEN,
     DATA_DIR,
     ENV_POLL_TARGET_CHAT_ID,
     POLL_INTERVAL_SECONDS,
-    SITE_DOMAINS,
     LOG_LEVEL,
     is_admin,
 )
 from scraper import (
-    get_post_details,
     has_post_actionable_content,
     is_topic_url,
     is_forum_url,
-    is_valid_dropmms_url,
 )
+from site_router import (
+    detect_site_key,
+    get_post_details_for_site,
+    is_valid_any_site_url,
+)
+from videmms_scraper import is_videmms_topic_url
 from storage import (
     get_user_settings,
     has_sent_posts_file,
@@ -265,8 +269,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     clear_awaiting_search(context)
     clear_awaiting_poll_target(context)
 
-    if not is_valid_dropmms_url(url):
-        domains_str = ", ".join(SITE_DOMAINS[:4]) + ", ..."
+    if not is_valid_any_site_url(url):
+        domains_str = ", ".join(ALL_SITE_DOMAINS[:4]) + ", ..."
         await message.reply_text(
             f"<blockquote>❌ Unsupported domain. Supported: <code>{html.escape(domains_str)}</code></blockquote>",
             parse_mode=ParseMode.HTML,
@@ -283,8 +287,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else None
     )
 
+    is_any_topic = is_topic_url(url) or is_videmms_topic_url(url)
+    is_any_forum = is_forum_url(url) or (
+        detect_site_key(url) == "videmms" and "/forum/" in url.lower() and not is_any_topic
+    )
+
     # ============ Case 1: Post link (/topic/) ============
-    if is_topic_url(url):
+    if is_any_topic:
         if mode == "direct":
             if is_chat_busy(chat_id):
                 await message.reply_text(
@@ -320,7 +329,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             on_topic_stage = make_direct_stage_callback(chat_id, kind="manual")
 
             try:
-                details = await asyncio.to_thread(get_post_details, url, priority=priority)
+                details = await asyncio.to_thread(get_post_details_for_site, url, priority=priority)
                 topic_title = details.get("title") or url
                 update_manual_status(chat_id, source=topic_title, post_title=topic_title)
                 if is_direct_busy() or is_polling_pending():
@@ -396,7 +405,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         m1_outcome = {"outcome": "done", "done_ok": 0, "skipped": 0, "error": ""}
         try:
-            details = await asyncio.to_thread(get_post_details, url, priority=priority)
+            details = await asyncio.to_thread(get_post_details_for_site, url, priority=priority)
             if not has_post_actionable_content(details):
                 logger.info(f"Ignoring single post without supported links: {url}")
                 await delete_message_safe(status_msg)
@@ -440,7 +449,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
     # ============ Case 2: Forum page link (/forum/) ============
-    elif is_forum_url(url):
+    elif is_any_forum:
         await show_filter_menu_for_url(update, context, url)
 
     else:

@@ -22,25 +22,35 @@ from telegram.error import RetryAfter, TelegramError
 
 from config import (
     OWNER_ID,
+    POLL_DROPMMS_THREAD_ID,
+    POLL_FORUM_CHAT_ID,
     POLL_FORUM_URL,
     POLL_INTERVAL_SECONDS,
     POLL_MAX_POSTS,
     POLL_SCOPE,
     POLL_TARGET_CHAT_ID,
+    POLL_VIDEMMS_THREAD_ID,
+    VIDEMMS_ENABLED,
 )
 from keyboards import build_stop_keyboard
 from scraper import (
     get_filtered_forum_posts,
     get_post_links_from_forum,
-    get_site_filtered_posts,
-    get_site_recent_posts,
-    get_post_details,
     download_image_bytes,
     has_post_actionable_content,
 )
+from site_router import (
+    SITE_LABELS,
+    get_post_details_for_site,
+    get_site_filtered_posts_for_site,
+    get_site_recent_posts_for_site,
+)
 from storage import (
+    is_duplicate_media_ids,
+    is_duplicate_title,
     is_post_sent,
     mark_post_sent,
+    record_sent_fingerprint,
     get_user_settings,
     get_polling_state,
     record_poll_result,
@@ -83,14 +93,61 @@ async def _call_with_retry_after(coro_factory, max_retries: int = 3):
             await asyncio.sleep(wait_s)
 
 
+def _thread_kwargs(message_thread_id: int | None) -> dict:
+    if message_thread_id is None:
+        return {}
+    try:
+        tid = int(message_thread_id)
+        return {"message_thread_id": tid} if tid > 0 else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _resolve_site_thread_id(target_chat_id: int | str, site_key: str) -> int | None:
+    """Return forum topic thread_id only when target chat is the configured forum supergroup."""
+    if not POLL_FORUM_CHAT_ID or str(target_chat_id) != str(POLL_FORUM_CHAT_ID):
+        return None
+    if site_key == "videmms":
+        return POLL_VIDEMMS_THREAD_ID
+    return POLL_DROPMMS_THREAD_ID
+
+
+def _collect_detail_media_urls(details: dict) -> list[str]:
+    """Gather every streaming link in a parsed post for exact media-ID cross-site dedup."""
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add(u: str):
+        if u and isinstance(u, str) and u not in seen:
+            seen.add(u)
+            urls.append(u)
+
+    for u in details.get("streaming_links") or []:
+        _add(u)
+    for grp_dict in (details.get("all_grouped") or {}, details.get("comment_all_grouped") or {}):
+        if isinstance(grp_dict, dict):
+            for lst in grp_dict.values():
+                for u in lst or []:
+                    _add(u)
+    for sec in details.get("video_sections") or []:
+        if isinstance(sec, dict):
+            for lst in (sec.get("grouped") or {}).values():
+                for u in lst or []:
+                    _add(u)
+    return urls
+
+
 async def _send_photo_bytes(
     bot: Bot,
     chat_id: int | str,
     image_bytes: bytes,
     caption: str,
     reply_to_message_id: int | None = None,
+    message_thread_id: int | None = None,
 ) -> None:
     """BytesIO har retry par naya banakar photo bhejein (stream EOF se bachne ke liye)."""
+    t_kw = _thread_kwargs(message_thread_id)
+
     async def _attempt():
         bio = BytesIO(image_bytes)
         bio.name = "poster.jpg"
@@ -100,6 +157,7 @@ async def _send_photo_bytes(
             caption=caption,
             parse_mode=ParseMode.HTML,
             reply_to_message_id=reply_to_message_id,
+            **t_kw,
         )
 
     await _call_with_retry_after(_attempt)
@@ -111,8 +169,10 @@ async def _send_text_chunks(
     text: str,
     reply_to_message_id: int | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    message_thread_id: int | None = None,
 ) -> None:
     """Lambi message ko safe HTML chunks mein bhejein."""
+    t_kw = _thread_kwargs(message_thread_id)
     for idx, chunk in enumerate(split_html_chunks(text)):
         if cancel_check and cancel_check():
             return
@@ -124,6 +184,7 @@ async def _send_text_chunks(
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
                 reply_to_message_id=r,
+                **t_kw,
             )
         )
 
@@ -162,6 +223,7 @@ async def send_formatted_post(
     reply_to_message_id: int | None = None,
     cancel_check: Callable[[], bool] | None = None,
     prefetched_image: bytes | None | object = _IMAGE_NOT_PREFETCHED,
+    message_thread_id: int | None = None,
 ) -> None:
     """
     Formatted post ko validated thumbnail ke saath (ya detached photo + text chunks) bhejein.
@@ -181,7 +243,12 @@ async def send_formatted_post(
     if image_bytes and len(text) <= MAX_TELEGRAM_CAPTION:
         try:
             await _send_photo_bytes(
-                bot, chat_id, image_bytes, text, reply_to_message_id=reply_to_message_id
+                bot,
+                chat_id,
+                image_bytes,
+                text,
+                reply_to_message_id=reply_to_message_id,
+                message_thread_id=message_thread_id,
             )
             return
         except TelegramError as e:
@@ -195,6 +262,7 @@ async def send_formatted_post(
                 image_bytes,
                 format_short_caption(details),
                 reply_to_message_id=reply_to_message_id,
+                message_thread_id=message_thread_id,
             )
             reply_to_message_id = None  # Text message turant neeche bhejein
         except TelegramError as e:
@@ -206,6 +274,7 @@ async def send_formatted_post(
         text,
         reply_to_message_id=reply_to_message_id,
         cancel_check=cancel_check,
+        message_thread_id=message_thread_id,
     )
 
 
@@ -248,16 +317,18 @@ async def _prefetch_poll_item(
     post: dict,
     *,
     priority: list | None,
+    site_key: str = "dropmms",
 ) -> dict:
     """Poll post ke details + thumbnail bounded concurrency se fetch karein."""
     post_url = post["url"]
     async with sem:
         try:
             details = await asyncio.to_thread(
-                get_post_details,
+                get_post_details_for_site,
                 post_url,
                 priority=priority,
                 dt_ist=post.get("dt_ist"),
+                site_key=site_key,
             )
             has_links = has_post_actionable_content(details)
             image_bytes = await prefetch_post_thumbnail(details) if has_links else None
@@ -282,21 +353,26 @@ async def _deliver_poll_batch(
     bot: Bot,
     target_chat_id: int | str,
     posts: list[dict],
-) -> tuple[int, int, int]:
-    """New/catch-up posts ko fast prefetch aur adaptive delay ke saath bhejein."""
+    *,
+    site_key: str = "dropmms",
+    message_thread_id: int | None = None,
+) -> tuple[int, int, int, int]:
+    """New/catch-up posts ko fast prefetch, Layer-2 media-ID dedup, aur adaptive delay ke saath bhejein."""
     settings = _resolve_poll_settings(target_chat_id)
     mode = settings.get("mode", "poster")
     priority = settings.get("priority")
 
-    sem = asyncio.Semaphore(_POLL_PREFETCH_CONCURRENCY)
+    conc = 2 if site_key == "videmms" else _POLL_PREFETCH_CONCURRENCY
+    sem = asyncio.Semaphore(conc)
     tasks = [
-        asyncio.create_task(_prefetch_poll_item(sem, post, priority=priority))
+        asyncio.create_task(_prefetch_poll_item(sem, post, priority=priority, site_key=site_key))
         for post in posts
     ]
 
     sent_count = 0
     failed_count = 0
     ignored_count = 0
+    dups_skipped = 0
     delay_s = _adaptive_post_delay(len(posts))
 
     try:
@@ -309,7 +385,7 @@ async def _deliver_poll_batch(
             if err is not None:
                 failed_count += 1
                 status = getattr(err, "status_code", 0)
-                logger.error(f"Polling: scrape failed for {post_url}: {err}")
+                logger.error(f"Polling [{site_key}]: scrape failed for {post_url}: {err}")
                 if isinstance(err, RuntimeError) and status and 400 <= status < 500 and status not in (403, 429):
                     mark_post_sent(post_url)
                 continue
@@ -318,7 +394,14 @@ async def _deliver_poll_batch(
             if not has_post_actionable_content(det):
                 ignored_count += 1
                 mark_post_sent(post_url)
-                logger.info(f"Polling: ignoring post with no supported links '{title}' ({post_url})")
+                logger.info(f"Polling [{site_key}]: ignoring post with no supported links '{title}' ({post_url})")
+                continue
+
+            media_urls = _collect_detail_media_urls(det)
+            if is_duplicate_media_ids(media_urls):
+                dups_skipped += 1
+                mark_post_sent(post_url)
+                logger.info(f"Polling [{site_key}]: skipped cross-site duplicate (media ID) '{title}' ({post_url})")
                 continue
 
             try:
@@ -328,16 +411,18 @@ async def _deliver_poll_batch(
                     det,
                     mode=mode,
                     prefetched_image=bundle["image_bytes"],
+                    message_thread_id=message_thread_id,
                 )
                 mark_post_sent(post_url)
+                record_sent_fingerprint(det.get("title") or title, media_urls)
                 sent_count += 1
-                logger.info(f"Polling: sent post '{title}' ({post_url})")
+                logger.info(f"Polling [{site_key}]: sent post '{title}' ({post_url})")
             except TelegramError as e:
                 failed_count += 1
-                logger.error(f"Polling: Telegram send failed for {post_url}: {e}")
+                logger.error(f"Polling [{site_key}]: Telegram send failed for {post_url}: {e}")
             except Exception as e:
                 failed_count += 1
-                logger.error(f"Polling: unexpected send error for {post_url}: {e}")
+                logger.error(f"Polling [{site_key}]: unexpected send error for {post_url}: {e}")
 
             if i < len(tasks) - 1:
                 await asyncio.sleep(delay_s)
@@ -348,7 +433,7 @@ async def _deliver_poll_batch(
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
-    return sent_count, failed_count, ignored_count
+    return sent_count, failed_count, ignored_count, dups_skipped
 
 
 async def prefetch_post_details_batch(
@@ -356,6 +441,7 @@ async def prefetch_post_details_batch(
     *,
     priority: list | None,
     forum_title: str | None = None,
+    site_key: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
     concurrency: int = _POLL_PREFETCH_CONCURRENCY,
     on_progress: Callable[[int, int], object] | None = None,
@@ -372,11 +458,12 @@ async def prefetch_post_details_batch(
                 return None, None
             try:
                 det = await asyncio.to_thread(
-                    get_post_details,
+                    get_post_details_for_site,
                     post["url"],
                     priority=priority,
                     forum_name=forum_title,
                     dt_ist=post.get("dt_ist"),
+                    site_key=site_key,
                 )
                 return det, None
             except Exception as e:
@@ -423,11 +510,15 @@ async def _send_poll_completion_notice(
     is_catchup: bool,
     last_poll_dt,
     run_start,
+    site_label: str = "",
+    dups_skipped: int = 0,
     direct_videos: int | None = None,
     direct_skipped: int = 0,
 ) -> None:
-    """New posts deliver hone ke baad minimal quoted summary card bhejein."""
+    """New posts deliver hone ke baad minimal quoted summary card General mein bhejein."""
     tags = []
+    if site_label:
+        tags.append(site_label)
     if direct_videos is not None:
         tags.append("Direct Mode")
     if is_catchup:
@@ -442,6 +533,8 @@ async def _send_poll_completion_notice(
         stat_line = f"• Sent: <code>{sent_count}/{total_found}</code> new post(s)"
 
     lines = [header, stat_line]
+    if dups_skipped > 0:
+        lines.append(f"• Duplicates skipped: <code>{dups_skipped}</code>")
     if is_catchup and last_poll_dt is not None:
         win_start = last_poll_dt.strftime("%d %b %I:%M %p").lstrip("0")
         win_end = run_start.strftime("%I:%M %p").lstrip("0")
@@ -459,34 +552,32 @@ async def _send_poll_completion_notice(
 
 
 # ===============================================================
-# MAIN POLLING FUNCTION (JobQueue se call hoga)
+# MAIN POLLING FUNCTION (Single 30-min cycle: DropMMS -> VideMMS24)
 # ===============================================================
 
-async def poll_new_posts(context) -> None:
+async def _poll_single_site(
+    bot: Bot,
+    target_chat_id: int | str,
+    *,
+    site_key: str,
+    poll_scope: str,
+    state: dict,
+    run_start,
+) -> tuple[bool, int]:
     """
-    JobQueue se har POLL_INTERVAL_SECONDS par call hoga.
-    Agar bot pehle band tha aur last_poll_at saved hai, toh wahan se bina limit ke catch-up karta hai.
+    Poll one site ('dropmms' or 'videmms'):
+      - Posts go to that site's Telegram Forum Topic (393 / 391)
+      - Progress & completion notices stay in General (message_thread_id=None)
+      - 2-layer cross-site duplicate filter skips already-sent titles & media IDs
+    Returns: (was_cancelled, dups_skipped)
     """
-    global _poll_running
-    target_chat_id = resolve_polling_chat_id()
-    if not target_chat_id:
-        logger.debug("Polling skipped: target chat ID not set.")
-        return
-    if _poll_running:
-        logger.info("Polling skipped: previous poll cycle still running.")
-        return
-
-    _poll_running = True
+    site_label = SITE_LABELS.get(site_key, site_key)
+    thread_id = _resolve_site_thread_id(target_chat_id, site_key)
     t0 = time.monotonic()
-    run_start = now_ist()
-    state = get_polling_state()
-    last_poll_dt = parse_iso_to_ist(state.get("last_poll_at"))
+    last_iso = state.get("last_poll_at_videmms") if site_key == "videmms" else state.get("last_poll_at")
+    last_poll_dt = parse_iso_to_ist(last_iso)
     is_catchup = False
-    bot: Bot = context.bot
-
-    logger.info("Polling started: checking for new posts...")
-    poll_scope = str(state.get("scope") or POLL_SCOPE or "site").lower()
-    start_poll_runtime("Checking posts", target_chat_id=target_chat_id)
+    dups_skipped = 0
 
     try:
         if last_poll_dt is not None:
@@ -494,31 +585,43 @@ async def poll_new_posts(context) -> None:
             is_catchup = gap_s > (POLL_INTERVAL_SECONDS * 1.5)
             catchup_start = last_poll_dt - timedelta(minutes=2)
             filter_spec = make_catchup_filter(catchup_start, run_start + timedelta(minutes=1))
-            if poll_scope == "site":
+            if poll_scope == "site" or site_key == "videmms":
                 res = await asyncio.to_thread(
-                    get_site_filtered_posts,
+                    get_site_filtered_posts_for_site,
+                    site_key,
                     filter_spec,
-                    fallback_forum_url=POLL_FORUM_URL,
+                    fallback_forum_url=POLL_FORUM_URL if site_key == "dropmms" else None,
                 )
             else:
                 res = await asyncio.to_thread(get_filtered_forum_posts, POLL_FORUM_URL, filter_spec)
             posts = res.get("posts") or []
-            new_posts = [p for p in posts if not is_post_sent(p["url"])]
-            new_posts.reverse()  # Oldest -> newest chronological order
+            raw_new = [p for p in posts if not is_post_sent(p["url"])]
+            raw_new.reverse()  # Oldest -> newest chronological order
         else:
-            if poll_scope == "site":
+            if poll_scope == "site" or site_key == "videmms":
                 posts = await asyncio.to_thread(
-                    get_site_recent_posts,
+                    get_site_recent_posts_for_site,
+                    site_key,
                     limit=POLL_MAX_POSTS * 2,
                     per_forum_limit=3,
-                    fallback_forum_url=POLL_FORUM_URL,
+                    fallback_forum_url=POLL_FORUM_URL if site_key == "dropmms" else None,
                 )
             else:
                 posts = await asyncio.to_thread(
                     get_post_links_from_forum, POLL_FORUM_URL, limit=POLL_MAX_POSTS * 2
                 )
-            new_posts = [p for p in (posts or []) if not is_post_sent(p["url"])][:POLL_MAX_POSTS]
-            new_posts.reverse()
+            raw_new = [p for p in (posts or []) if not is_post_sent(p["url"])][:POLL_MAX_POSTS]
+            raw_new.reverse()
+
+        # Layer 1 cross-site dedup: skip exact normalized title match BEFORE fetching topic HTML
+        new_posts: list[dict] = []
+        for p in raw_new:
+            if is_duplicate_title(p.get("title", "")):
+                dups_skipped += 1
+                mark_post_sent(p["url"])
+                logger.info(f"Polling [{site_key}]: skipped cross-site duplicate (title) '{p.get('title', '')}' ({p['url']})")
+                continue
+            new_posts.append(p)
 
         if not new_posts:
             record_poll_result(
@@ -526,11 +629,16 @@ async def poll_new_posts(context) -> None:
                 poll_started_iso=run_start.isoformat(),
                 new_count=0,
                 duration_s=time.monotonic() - t0,
+                site_key=site_key,
+                dups_skipped=dups_skipped,
             )
-            logger.info("Polling: no new posts.")
-            return
+            logger.info(f"Polling [{site_key}]: no new posts (dups_skipped={dups_skipped}).")
+            return False, dups_skipped
 
-        logger.info(f"Polling: found {len(new_posts)} new post(s) (scope={poll_scope}, catchup={is_catchup}).")
+        logger.info(
+            f"Polling [{site_key}]: found {len(new_posts)} new post(s) "
+            f"(scope={poll_scope}, catchup={is_catchup}, dups_skipped={dups_skipped})."
+        )
         poll_settings = _resolve_poll_settings(target_chat_id)
         poll_mode = poll_settings.get("mode", "poster")
         poll_priority = poll_settings.get("priority")
@@ -542,14 +650,14 @@ async def poll_new_posts(context) -> None:
             cancel_ev = asyncio.Event()
             register_poll_cancel(cancel_ev, target_chat_id)
             update_poll_runtime(
-                stage="Waiting for current post" if is_direct_busy() else "Gathering links",
+                stage=f"[{site_label}] Waiting" if is_direct_busy() else f"[{site_label}] Gathering links",
                 total_posts=len(new_posts),
             )
             queued_txt = (
-                f"<blockquote>⏳ <b>Poll • Direct Mode</b>\n"
+                f"<blockquote>⏳ <b>Poll • {html.escape(site_label)} • Direct Mode</b>\n"
                 f"📦 Found <code>{len(new_posts)}</code> post(s) — auto-pausing manual job after current post...</blockquote>"
                 if is_direct_busy()
-                else f"<blockquote>📦 <b>Poll • Direct Mode</b>\n⏳ Preparing {len(new_posts)} post(s)...</blockquote>"
+                else f"<blockquote>📦 <b>Poll • {html.escape(site_label)} • Direct Mode</b>\n⏳ Preparing {len(new_posts)} post(s)...</blockquote>"
             )
             progress_msg = None
             try:
@@ -571,6 +679,7 @@ async def poll_new_posts(context) -> None:
             direct_videos = 0
             direct_skipped = 0
             was_cancelled = False
+            url_meta: dict[str, tuple[str, list[str]]] = {}
             batches = [
                 new_posts[i : i + _POLL_DIRECT_CHUNK]
                 for i in range(0, len(new_posts), _POLL_DIRECT_CHUNK)
@@ -580,22 +689,24 @@ async def poll_new_posts(context) -> None:
                 async with acquire_direct_slot(
                     kind="polling",
                     chat_id=target_chat_id,
-                    label=f"Polling ({poll_scope})",
+                    label=f"Polling {site_label}",
                     cancel_event=cancel_ev,
                 ):
                     for b_idx, batch in enumerate(batches):
                         if cancel_ev.is_set():
                             was_cancelled = True
                             break
+                        prefetch_conc = 2 if site_key == "videmms" else _DIRECT_PREFETCH_CONCURRENCY
                         details_list, detail_errs = await prefetch_post_details_batch(
                             batch,
                             priority=poll_priority,
+                            site_key=site_key,
                             cancel_check=lambda: cancel_ev.is_set(),
-                            concurrency=_DIRECT_PREFETCH_CONCURRENCY,
+                            concurrency=prefetch_conc,
                         )
                         for err_url, err in detail_errs:
                             status = getattr(err, "status_code", 0)
-                            logger.error(f"Polling: scrape failed for {err_url}: {err}")
+                            logger.error(f"Polling [{site_key}]: scrape failed for {err_url}: {err}")
                             failed_count += 1
                             if isinstance(err, RuntimeError) and status and 400 <= status < 500 and status not in (403, 429):
                                 mark_post_sent(err_url)
@@ -604,37 +715,63 @@ async def poll_new_posts(context) -> None:
                             was_cancelled = True
                             break
 
-                        actionable_details, ignored_details = partition_direct_posts(details_list, poll_priority)
+                        # Layer 2 cross-site dedup: check exact streaming media IDs BEFORE download/upload
+                        deduped_details: list[dict] = []
+                        for det in details_list:
+                            d_url = det.get("post_url") or ""
+                            d_title = det.get("title") or ""
+                            media_urls = _collect_detail_media_urls(det)
+                            if is_duplicate_media_ids(media_urls):
+                                dups_skipped += 1
+                                if d_url:
+                                    mark_post_sent(d_url)
+                                logger.info(f"Polling [{site_key}]: skipped cross-site duplicate (media ID) '{d_title}' ({d_url})")
+                                continue
+                            if d_url:
+                                url_meta[d_url] = (d_title, media_urls)
+                            deduped_details.append(det)
+
+                        actionable_details, ignored_details = partition_direct_posts(deduped_details, poll_priority)
                         for ig_det in ignored_details:
                             ig_url = ig_det.get("post_url") or ""
                             ignored_count += 1
                             if ig_url:
                                 mark_post_sent(ig_url)
-                            logger.info(f"Polling: ignoring post without supported links ({ig_url})")
+                            logger.info(f"Polling [{site_key}]: ignoring post without supported links ({ig_url})")
 
                         if not actionable_details:
                             continue
 
+                        def _on_done(u: str, up: int, fail: int) -> None:
+                            mark_post_sent(u)
+                            if u in url_meta:
+                                mt, mu = url_meta[u]
+                                record_sent_fingerprint(mt, mu)
+
                         b_tag = f" ({b_idx + 1}/{len(batches)})" if len(batches) > 1 else ""
-                        update_poll_runtime(stage="Processing direct transfers")
+                        update_poll_runtime(stage=f"[{site_label}] Direct transfers")
                         on_poll_stage = make_direct_stage_callback(target_chat_id, kind="polling")
-                        batch_overall = max(dispatched_offset + len(actionable_details), len(new_posts) - ignored_count)
+                        batch_overall = max(
+                            dispatched_offset + len(actionable_details),
+                            len(new_posts) - ignored_count,
+                        )
 
                         run_res = await run_direct_job(
                             bot,
                             target_chat_id,
                             actionable_details,
                             poll_priority,
-                            label=f"Polling{b_tag}",
+                            label=f"Polling {site_label}{b_tag}",
                             status_msg=progress_msg,
                             reply_markup=build_stop_keyboard("pstop"),
                             cancel_check=lambda: cancel_ev.is_set(),
-                            on_post_done=lambda u, up, fail: mark_post_sent(u),
+                            on_post_done=_on_done,
                             on_post_ignore=lambda u: mark_post_sent(u),
                             on_status_update=on_poll_stage,
                             post_offset=dispatched_offset,
                             overall_total=batch_overall,
                             inter_video_delay=_adaptive_post_delay(batch_overall),
+                            message_thread_id=thread_id,
                         )
                         dispatched_offset += len(actionable_details)
                         sent_count += int(run_res.get("posts_succeeded", 0))
@@ -663,18 +800,23 @@ async def poll_new_posts(context) -> None:
                     poll_started_iso=run_start.isoformat(),
                     duration_s=duration_s,
                     error="Polling stopped by user",
+                    site_key=site_key,
+                    dups_skipped=dups_skipped,
                 )
                 try:
                     await _call_with_retry_after(
                         lambda: bot.send_message(
                             chat_id=target_chat_id,
-                            text=f"<blockquote>🛑 <b>Polling Stopped</b> • {direct_videos} video(s) uploaded ({sent_count}/{actionable_total} posts)</blockquote>",
+                            text=(
+                                f"<blockquote>🛑 <b>Polling Stopped • {html.escape(site_label)}</b> • "
+                                f"{direct_videos} video(s) uploaded ({sent_count}/{actionable_total} posts)</blockquote>"
+                            ),
                             parse_mode=ParseMode.HTML,
                         )
                     )
                 except TelegramError:
                     pass
-                return
+                return True, dups_skipped
 
             if sent_count == 0 and failed_count > 0:
                 record_poll_result(
@@ -682,14 +824,18 @@ async def poll_new_posts(context) -> None:
                     poll_started_iso=run_start.isoformat(),
                     duration_s=duration_s,
                     error=f"All {failed_count} post(s) failed to upload",
+                    site_key=site_key,
+                    dups_skipped=dups_skipped,
                 )
-                return
+                return False, dups_skipped
 
             record_poll_result(
                 status="ok",
                 poll_started_iso=run_start.isoformat(),
                 new_count=sent_count,
                 duration_s=duration_s,
+                site_key=site_key,
+                dups_skipped=dups_skipped,
             )
             if sent_count > 0:
                 await _send_poll_completion_notice(
@@ -700,17 +846,27 @@ async def poll_new_posts(context) -> None:
                     is_catchup=is_catchup,
                     last_poll_dt=last_poll_dt,
                     run_start=run_start,
+                    site_label=site_label,
+                    dups_skipped=dups_skipped,
                     direct_videos=direct_videos,
                     direct_skipped=direct_skipped,
                 )
-            elif ignored_count:
-                logger.info(f"Polling: silently ignored {ignored_count} post(s) with no supported links.")
-            return
+            elif ignored_count or dups_skipped:
+                logger.info(f"Polling [{site_key}]: ignored={ignored_count}, dups_skipped={dups_skipped}.")
+            return False, dups_skipped
 
-        update_poll_runtime(stage="Delivering Mode-1 posts", total_posts=len(new_posts))
-        sent_count, failed_count, ignored_count = await _deliver_poll_batch(bot, target_chat_id, new_posts)
+        # Mode 1 (Poster)
+        update_poll_runtime(stage=f"[{site_label}] Mode-1 posts", total_posts=len(new_posts))
+        sent_count, failed_count, ignored_count, m1_dups = await _deliver_poll_batch(
+            bot,
+            target_chat_id,
+            new_posts,
+            site_key=site_key,
+            message_thread_id=thread_id,
+        )
+        dups_skipped += m1_dups
         duration_s = time.monotonic() - t0
-        actionable_total = max(sent_count, len(new_posts) - ignored_count)
+        actionable_total = max(sent_count, len(new_posts) - ignored_count - m1_dups)
 
         if sent_count == 0 and failed_count > 0:
             record_poll_result(
@@ -718,14 +874,18 @@ async def poll_new_posts(context) -> None:
                 poll_started_iso=run_start.isoformat(),
                 duration_s=duration_s,
                 error=f"All {failed_count} post(s) failed to deliver",
+                site_key=site_key,
+                dups_skipped=dups_skipped,
             )
-            return
+            return False, dups_skipped
 
         record_poll_result(
             status="ok",
             poll_started_iso=run_start.isoformat(),
             new_count=sent_count,
             duration_s=duration_s,
+            site_key=site_key,
+            dups_skipped=dups_skipped,
         )
         if sent_count > 0:
             await _send_poll_completion_notice(
@@ -736,9 +896,12 @@ async def poll_new_posts(context) -> None:
                 is_catchup=is_catchup,
                 last_poll_dt=last_poll_dt,
                 run_start=run_start,
+                site_label=site_label,
+                dups_skipped=dups_skipped,
             )
-        elif ignored_count:
-            logger.info(f"Polling: silently ignored {ignored_count} post(s) with no supported links.")
+        elif ignored_count or dups_skipped:
+            logger.info(f"Polling [{site_key}]: ignored={ignored_count}, dups_skipped={dups_skipped}.")
+        return False, dups_skipped
 
     except Exception as e:
         duration_s = time.monotonic() - t0
@@ -747,11 +910,13 @@ async def poll_new_posts(context) -> None:
             poll_started_iso=run_start.isoformat(),
             duration_s=duration_s,
             error=str(e),
+            site_key=site_key,
+            dups_skipped=dups_skipped,
         )
-        logger.exception(f"Polling error: {e}")
+        logger.exception(f"Polling [{site_key}] error: {e}")
         try:
             err_msg = (
-                "<blockquote>⚠️ <b>Poll Error</b>\n"
+                f"<blockquote>⚠️ <b>Poll Error • {html.escape(site_label)}</b>\n"
                 f"<code>{html.escape(str(e)[:250])}</code>\n"
                 "<i>Will retry from last checkpoint next cycle.</i></blockquote>"
             )
@@ -760,6 +925,49 @@ async def poll_new_posts(context) -> None:
             )
         except TelegramError:
             pass
+        return False, dups_skipped
+
+
+async def poll_new_posts(context) -> None:
+    """
+    Single 30-min JobQueue cycle: sequentially polls DropMMS -> VideMMS24 (zero clash).
+    DropMMS posts -> topic 393, VideMMS24 posts -> topic 391, progress/notices -> General.
+    """
+    global _poll_running
+    target_chat_id = resolve_polling_chat_id()
+    if not target_chat_id:
+        logger.debug("Polling skipped: target chat ID not set.")
+        return
+    if _poll_running:
+        logger.info("Polling skipped: previous poll cycle still running.")
+        return
+
+    _poll_running = True
+    run_start = now_ist()
+    state = get_polling_state()
+    bot: Bot = context.bot
+    poll_scope = str(state.get("scope") or POLL_SCOPE or "site").lower()
+
+    logger.info("Polling started: checking DropMMS & VideMMS24 sequentially...")
+    start_poll_runtime("Checking posts", target_chat_id=target_chat_id)
+    try:
+        cancelled, _ = await _poll_single_site(
+            bot,
+            target_chat_id,
+            site_key="dropmms",
+            poll_scope=poll_scope,
+            state=state,
+            run_start=run_start,
+        )
+        if not cancelled and VIDEMMS_ENABLED:
+            await _poll_single_site(
+                bot,
+                target_chat_id,
+                site_key="videmms",
+                poll_scope="site",
+                state=state,
+                run_start=run_start,
+            )
     finally:
         finish_poll_runtime()
         _poll_running = False
@@ -771,24 +979,37 @@ async def poll_new_posts(context) -> None:
 
 def mark_existing_posts_as_sent(limit: int = 20) -> None:
     """
-    Bot ke pehli baar chalne par site/forum ke existing posts ko 'sent' mark kar dein.
+    Bot ke pehli baar chalne par DropMMS aur VideMMS24 ke existing posts ko 'sent' mark kar dein.
     Isse polling pehli baar mein hi purane posts ka backlog nahi bhejegi.
     """
     logger.info("Marking existing posts as sent (first-run setup)...")
     try:
         state = get_polling_state()
         scope = str(state.get("scope") or POLL_SCOPE or "site").lower()
-        if scope == "site":
-            posts = get_site_recent_posts(
-                limit=0,
-                per_forum_limit=limit,
-                fallback_forum_url=POLL_FORUM_URL,
-            )
-        else:
-            posts = get_post_links_from_forum(POLL_FORUM_URL, limit=limit)
-        for post in posts:
-            if not is_post_sent(post["url"]):
-                mark_post_sent(post["url"])
-        logger.info(f"Marked {len(posts)} existing post(s) as sent.")
+        sites_to_seed = [("dropmms", scope)]
+        if VIDEMMS_ENABLED:
+            sites_to_seed.append(("videmms", "site"))
+
+        total_marked = 0
+        for site_key, s_scope in sites_to_seed:
+            try:
+                if s_scope == "site":
+                    posts = get_site_recent_posts_for_site(
+                        site_key,
+                        limit=0,
+                        per_forum_limit=limit,
+                        fallback_forum_url=POLL_FORUM_URL if site_key == "dropmms" else None,
+                    )
+                else:
+                    posts = get_post_links_from_forum(POLL_FORUM_URL, limit=limit)
+                for post in posts:
+                    if not is_post_sent(post["url"]):
+                        mark_post_sent(post["url"])
+                        record_sent_fingerprint(post.get("title") or "", None)
+                        total_marked += 1
+                logger.info(f"Seeded {len(posts)} existing post(s) for {SITE_LABELS.get(site_key, site_key)}.")
+            except Exception as se:
+                logger.warning(f"Failed to seed existing posts for {site_key}: {se}")
+        logger.info(f"Marked {total_marked} new existing post(s) as sent.")
     except Exception as e:
         logger.error(f"Failed to mark existing posts: {e}")

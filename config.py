@@ -109,6 +109,14 @@ SITE_DOMAINS = MIRROR_DOMAINS + [
 
 BASE_URL = (os.environ.get("BASE_URL") or "https://dropmms.wtf").strip().rstrip("/")
 
+# Second IPS site: VideMMS24 (index.php?/ URL style)
+VIDEMMS_MIRROR_DOMAINS = [
+    "videmms24.com",
+]
+VIDEMMS_BASE_URL = (os.environ.get("VIDEMMS_BASE_URL") or "https://videmms24.com").strip().rstrip("/")
+ALL_SITE_DOMAINS = SITE_DOMAINS + VIDEMMS_MIRROR_DOMAINS
+VIDEMMS_ENABLED = os.environ.get("VIDEMMS_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
 # Forum page / post page ke URL patterns
 TOPIC_URL_PATTERN = "/topic/"        # Post ka URL isme hota hai
 FORUM_URL_PATTERN = "/forum/"        # Forum/category page ka URL
@@ -261,6 +269,10 @@ FILELOCKER_DOMAINS = (
     "hexupload.net",
     "icerbox.com",
     "cloudfam.io",
+    "seen.st",
+    "upfiles.com",
+    "d.torupload.com",
+    "myupload.us",
 )
 
 # Ad / tracker / filelocker domains jo ignore kiye jayenge
@@ -315,6 +327,10 @@ ENV_POLL_TARGET_CHAT_ID = os.environ.get("POLL_TARGET_CHAT_ID", "").strip()
 POLL_TARGET_CHAT_ID = ENV_POLL_TARGET_CHAT_ID or (
     str(OWNER_ID) if OWNER_ID is not None else ""
 )
+# Forum Topics routing (ButcherDump supergroup): progress stays in General (None)
+POLL_FORUM_CHAT_ID = os.environ.get("POLL_FORUM_CHAT_ID", "-1005987527187").strip()
+POLL_DROPMMS_THREAD_ID = _parse_int(os.environ.get("POLL_DROPMMS_THREAD_ID"), 393)
+POLL_VIDEMMS_THREAD_ID = _parse_int(os.environ.get("POLL_VIDEMMS_THREAD_ID"), 391)
 
 
 # ===============================================================
@@ -323,6 +339,7 @@ POLL_TARGET_CHAT_ID = ENV_POLL_TARGET_CHAT_ID or (
 DATA_DIR = os.environ.get("DATA_DIR", "").strip()   # Khali = current folder
 
 SENT_POSTS_FILE = "sent_posts.json"
+SENT_FINGERPRINTS_FILE = "sent_fingerprints.json"
 USER_SETTINGS_FILE = "user_settings.json"
 BOT_STATE_FILE = "bot_state.json"
 

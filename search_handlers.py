@@ -49,11 +49,13 @@ from polling import (
     prefetch_post_thumbnail,
     send_formatted_post,
 )
-from scraper import (
-    get_post_details,
-    get_usable_forums,
-    has_post_actionable_content,
-    search_site_topics,
+from scraper import has_post_actionable_content
+from site_router import (
+    SITE_LABELS,
+    SUPPORTED_SITES,
+    get_post_details_for_site,
+    get_usable_forums_for_site,
+    search_site_topics_for_site,
 )
 from storage import (
     get_user_settings,
@@ -114,6 +116,7 @@ def _default_state() -> dict:
     return {
         "awaiting_query": False,
         "menu_msg_id": None,
+        "site_key": "dropmms",   # "dropmms" | "videmms"
         "search_in": "titles",   # "titles" | "all"
         "match_mode": "and",     # "and" | "or" | "exact"
         "sortby": "newest",      # "newest" | "relevancy"
@@ -239,6 +242,8 @@ def _scope_label(st: dict) -> str:
 
 
 def _build_setup_card(st: dict, user_id: int | str) -> tuple[str, InlineKeyboardMarkup]:
+    sk = st.get("site_key") if st.get("site_key") in SUPPORTED_SITES else "dropmms"
+    site_lbl = SITE_LABELS.get(sk, sk)
     scope_lbl = _scope_label(st)
     in_lbl = "Titles" if st["search_in"] == "titles" else "Title + Body"
     match_lbl = _match_label(st["match_mode"])
@@ -247,7 +252,7 @@ def _build_setup_card(st: dict, user_id: int | str) -> tuple[str, InlineKeyboard
     new_lbl = "On" if st["new_only"] else "Off"
 
     text = (
-        "<blockquote>🔍 <b>ButcherScraper • Advanced Search</b>\n"
+        f"<blockquote>🔍 <b>ButcherScraper • Advanced Search ({html.escape(site_lbl)})</b>\n"
         f"• Scope: <code>{html.escape(scope_lbl)}</code>  •  In: <code>{in_lbl}</code>\n"
         f"• Match: <code>{match_lbl}</code>  •  Sort: <code>{sort_lbl}</code>\n"
         f"• Date: <code>{date_lbl}</code>  •  New Only: <code>{new_lbl}</code>\n\n"
@@ -258,14 +263,17 @@ def _build_setup_card(st: dict, user_id: int | str) -> tuple[str, InlineKeyboard
     )
 
     nids = st.get("node_ids") or []
-    scope_btn = f"🌐 Site" if not nids else f"🗂️ {len(nids)} Forum(s)"
+    scope_btn = f"🗂️ All Forums" if not nids else f"🗂️ {len(nids)} Forum(s)"
     in_btn = "📄 Titles" if st["search_in"] == "titles" else "📄 +Body"
     match_btn = _match_label(st["match_mode"], with_emoji=True)
     sort_btn = "🔃 Newest" if st["sortby"] == "newest" else "🔃 Relevant"
     date_btn = f"📅 {date_lbl}"
     new_btn = f"🆕 New: {new_lbl}"
 
-    rows: list[list[InlineKeyboardButton]] = [
+    rows: list[list[InlineKeyboardButton]] = []
+    if len(SUPPORTED_SITES) > 1:
+        rows.append([InlineKeyboardButton(f"🌐 Site: {site_lbl} ⇄", callback_data="srch:tgl:site")])
+    rows.extend([
         [
             InlineKeyboardButton(scope_btn, callback_data="srch:forums:0"),
             InlineKeyboardButton(in_btn, callback_data="srch:tgl:in"),
@@ -278,7 +286,7 @@ def _build_setup_card(st: dict, user_id: int | str) -> tuple[str, InlineKeyboard
             InlineKeyboardButton(date_btn, callback_data="srch:tgl:date"),
             InlineKeyboardButton(new_btn, callback_data="srch:tgl:new"),
         ],
-    ]
+    ])
 
     rows.append([InlineKeyboardButton("❌ Cancel", callback_data="srch:cancel")])
     return text, InlineKeyboardMarkup(rows)
@@ -458,10 +466,12 @@ async def _run_search_query(
         await _edit_message_safe(status_msg, loading_txt)
 
     exclude_fn = is_post_sent if st.get("new_only") else None
+    sk = st.get("site_key") if st.get("site_key") in SUPPORTED_SITES else "dropmms"
     try:
         res = await asyncio.to_thread(
-            search_site_topics,
+            search_site_topics_for_site,
             query_str,
+            site_key=sk,
             node_ids=st.get("node_ids") or None,
             search_in=st["search_in"],
             match_mode=st["match_mode"],
@@ -580,11 +590,13 @@ async def _execute_search_delivery(
                         reply_markup=build_stop_keyboard(),
                     )
                 async with acquire_manual_direct_slot(chat_id, label=q_label, is_cancelled_fn=cancel_fn):
+                    sk = st.get("site_key") if st.get("site_key") in SUPPORTED_SITES else "dropmms"
                     details_list, detail_errs = await prefetch_post_details_batch(
                         batch,
                         priority=priority,
+                        site_key=sk,
                         cancel_check=cancel_fn,
-                        concurrency=_DIRECT_PREFETCH_CONCURRENCY,
+                        concurrency=2 if sk == "videmms" else _DIRECT_PREFETCH_CONCURRENCY,
                     )
                     for err_url, err in detail_errs:
                         logger.error(f"Search scrape failed for {err_url}: {err}")
@@ -650,12 +662,14 @@ async def _execute_search_delivery(
                     break
                 update_manual_status(chat_id, stage="Sending posters", current_post=idx + 1, post_title=item.get("title") or "")
                 try:
+                    sk = st.get("site_key") if st.get("site_key") in SUPPORTED_SITES else "dropmms"
                     det = await asyncio.to_thread(
-                        get_post_details,
+                        get_post_details_for_site,
                         item["url"],
                         priority=priority,
                         forum_name=item.get("forum_name"),
                         dt_ist=item.get("dt_ist"),
+                        site_key=sk,
                     )
                     if cancel_fn():
                         break
@@ -791,7 +805,14 @@ async def handle_search_callback(update: Update, context: ContextTypes.DEFAULT_T
 
     if data.startswith("srch:tgl:"):
         field = data.split(":", 2)[2]
-        if field == "in":
+        if field == "site":
+            cur_sk = st.get("site_key") if st.get("site_key") in SUPPORTED_SITES else "dropmms"
+            nxt_sk = SUPPORTED_SITES[(SUPPORTED_SITES.index(cur_sk) + 1) % len(SUPPORTED_SITES)]
+            st["site_key"] = nxt_sk
+            st["node_ids"] = []
+            st["forums_list"] = []
+            st["forum_picker_page"] = 0
+        elif field == "in":
             st["search_in"] = "all" if st["search_in"] == "titles" else "titles"
         elif field == "match":
             cur_m = st.get("match_mode") or "and"
@@ -815,8 +836,9 @@ async def handle_search_callback(update: Update, context: ContextTypes.DEFAULT_T
     if data.startswith("srch:forums:"):
         page = int(data.split(":", 2)[2] or 0)
         if not st.get("forums_list"):
+            sk = st.get("site_key") if st.get("site_key") in SUPPORTED_SITES else "dropmms"
             try:
-                st["forums_list"] = await asyncio.to_thread(get_usable_forums)
+                st["forums_list"] = await asyncio.to_thread(get_usable_forums_for_site, sk)
             except Exception as e:
                 await _answer_query_safe(query, f"Failed: {str(e)[:60]}", show_alert=True)
                 return

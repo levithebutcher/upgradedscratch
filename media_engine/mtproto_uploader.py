@@ -330,6 +330,39 @@ async def _ptb_send_with_retry(coro_factory, max_retries: int = 2):
             await asyncio.sleep(delay)
 
 
+def _thread_kwargs(message_thread_id: int | None) -> dict:
+    """Return {'message_thread_id': int} when targeting a Telegram Forum Topic, else {}."""
+    if message_thread_id is None:
+        return {}
+    try:
+        tid = int(message_thread_id)
+        return {"message_thread_id": tid} if tid > 0 else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _raw_reply_to_kwargs(raw, message_thread_id: int | None) -> dict:
+    """Return raw MTProto reply_to kwarg for Forum Topics (supports newer Kurigram/Pyrogram layers)."""
+    if message_thread_id is None:
+        return {}
+    try:
+        tid = int(message_thread_id)
+    except (TypeError, ValueError):
+        return {}
+    if tid <= 0:
+        return {}
+    cls = getattr(raw.types, "InputReplyToMessage", None)
+    if cls is None:
+        return {}
+    try:
+        params = inspect.signature(cls).parameters
+        if "top_msg_id" in params:
+            return {"reply_to": cls(reply_to_msg_id=tid, top_msg_id=tid)}
+        return {"reply_to": cls(reply_to_msg_id=tid)}
+    except Exception:
+        return {}
+
+
 async def _upload_via_bot_api(
     bot: Bot,
     chat_id: int | str,
@@ -340,8 +373,11 @@ async def _upload_via_bot_api(
     width: int,
     height: int,
     thumb_path: Path | None,
+    message_thread_id: int | None = None,
 ) -> None:
     """Upload <= 45 MiB video via standard Telegram Bot API with retries."""
+    t_kw = _thread_kwargs(message_thread_id)
+
     async def _send_video_once():
         with ExitStack() as stack:
             vf = stack.enter_context(open(file_path, "rb"))
@@ -359,6 +395,7 @@ async def _upload_via_bot_api(
                 read_timeout=180,
                 write_timeout=180,
                 connect_timeout=30,
+                **t_kw,
             )
 
     async def _send_doc_once():
@@ -374,6 +411,7 @@ async def _upload_via_bot_api(
                 read_timeout=180,
                 write_timeout=180,
                 connect_timeout=30,
+                **t_kw,
             )
 
     try:
@@ -427,6 +465,7 @@ async def _upload_via_telethon(
     thumb_path: Path | None,
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
+    message_thread_id: int | None = None,
 ) -> None:
     """Telethon single-video failover uploader."""
     from telethon.errors import FloodWaitError
@@ -480,6 +519,7 @@ async def _upload_via_telethon(
                     supports_streaming=True,
                     attributes=attrs,
                     progress_callback=_tele_prog,
+                    reply_to=int(message_thread_id) if message_thread_id else None,
                 ),
                 last_activity_fn=lambda: last_activity[0],
                 stall_timeout=max(_MTPROTO_STALL_TIMEOUT, 120.0),
@@ -715,6 +755,7 @@ async def _send_video_fast_kurigram(
     thumb_arg: str | None,
     progress_hook,
     cancel_event: asyncio.Event | None,
+    message_thread_id: int | None = None,
 ) -> None:
     """Upload single video using multi-socket _fast_save_file_kurigram + raw SendMedia."""
     from pyrogram import enums, raw, utils
@@ -744,12 +785,14 @@ async def _send_video_fast_kurigram(
         ],
     )
     cap_kwargs = await utils.parse_text_entities(client, caption[:1024], enums.ParseMode.HTML, None)
+    reply_kw = _raw_reply_to_kwargs(raw, message_thread_id)
     while True:
         try:
             rpc = raw.functions.messages.SendMedia(
                 peer=peer,
                 media=media,
                 random_id=client.rnd_id(),
+                **reply_kw,
                 **cap_kwargs,
             )
             await client.invoke(rpc)
@@ -771,6 +814,7 @@ async def _upload_via_mtproto(
     thumb_path: Path | None,
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
+    message_thread_id: int | None = None,
 ) -> None:
     """Upload video via Kurigram MTProto (multi-socket w/ stall guard) then Telethon failover."""
     from pyrogram import enums
@@ -829,6 +873,7 @@ async def _upload_via_mtproto(
                     thumb_arg=thumb_arg,
                     progress_hook=_progress_hook,
                     cancel_event=cancel_event,
+                    message_thread_id=message_thread_id,
                 )
             else:
                 upload_coro = client.send_video(
@@ -842,6 +887,7 @@ async def _upload_via_mtproto(
                     thumb=thumb_arg,
                     supports_streaming=True,
                     progress=_progress_hook,
+                    **_thread_kwargs(message_thread_id),
                 )
             await _await_with_stall_guard(
                 upload_coro,
@@ -902,6 +948,7 @@ async def _upload_via_mtproto(
         thumb_path=thumb_path,
         progress_callback=progress_callback,
         cancel_event=cancel_event,
+        message_thread_id=message_thread_id,
     )
 
 
@@ -917,6 +964,7 @@ async def upload_video_hybrid(
     thumb_path: Path | None = None,
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
+    message_thread_id: int | None = None,
 ) -> str:
     """
     Upload single video: Bot API for <= 45 MiB, falling back to Kurigram MTProto
@@ -937,6 +985,7 @@ async def upload_video_hybrid(
                 width=width,
                 height=height,
                 thumb_path=thumb_path,
+                message_thread_id=message_thread_id,
             )
             return "bot_api"
         except (TelegramError, *_TRANSIENT_BOT_ERRORS) as e:
@@ -952,6 +1001,7 @@ async def upload_video_hybrid(
         thumb_path=thumb_path,
         progress_callback=progress_callback,
         cancel_event=cancel_event,
+        message_thread_id=message_thread_id,
     )
     return "mtproto"
 
@@ -961,6 +1011,7 @@ async def _upload_group_via_bot_api(
     chat_id: int | str,
     items: list[dict],
     caption: str,
+    message_thread_id: int | None = None,
 ) -> None:
     """Send 2..10 videos as one Telegram album via Bot API."""
     async def _send_group_once():
@@ -988,6 +1039,7 @@ async def _upload_group_via_bot_api(
                 read_timeout=300,
                 write_timeout=300,
                 connect_timeout=30,
+                **_thread_kwargs(message_thread_id),
             )
 
     await _ptb_send_with_retry(_send_group_once)
@@ -1000,6 +1052,7 @@ async def _upload_group_via_telethon(
     *,
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
+    message_thread_id: int | None = None,
 ) -> None:
     """Telethon failover album uploader (preserves per-video thumbnails + byte progress callbacks)."""
     from telethon import TelegramClient
@@ -1094,6 +1147,7 @@ async def _upload_group_via_telethon(
                     caption=captions,
                     parse_mode="html",
                     supports_streaming=True,
+                    reply_to=int(message_thread_id) if message_thread_id else None,
                 )
 
             return await client.send_file(
@@ -1103,6 +1157,7 @@ async def _upload_group_via_telethon(
                 parse_mode="html",
                 supports_streaming=True,
                 progress_callback=_tele_group_prog,
+                reply_to=int(message_thread_id) if message_thread_id else None,
             )
 
         try:
@@ -1137,6 +1192,7 @@ async def _upload_group_parallel_kurigram(
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
     last_activity: list[float] | None = None,
+    message_thread_id: int | None = None,
 ) -> None:
     """Upload 2..10 album videos concurrently via multi-socket save_file + SendMultiMedia."""
     from pyrogram import enums, raw, utils
@@ -1223,8 +1279,9 @@ async def _upload_group_parallel_kurigram(
     multi_media = list(
         await asyncio.gather(*[_prep_and_upload_item(idx, it) for idx, it in enumerate(items)])
     )
+    reply_kw = _raw_reply_to_kwargs(raw, message_thread_id)
     await client.invoke(
-        raw.functions.messages.SendMultiMedia(peer=peer, multi_media=multi_media),
+        raw.functions.messages.SendMultiMedia(peer=peer, multi_media=multi_media, **reply_kw),
         sleep_threshold=60,
     )
 
@@ -1235,6 +1292,7 @@ async def _upload_group_via_mtproto(
     caption: str,
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
+    message_thread_id: int | None = None,
 ) -> None:
     """Send 2..10 videos as one Telegram album via parallel Kurigram MTProto (w/ Telethon failover)."""
     from pyrogram import enums
@@ -1270,6 +1328,7 @@ async def _upload_group_via_mtproto(
                         progress_callback=progress_callback,
                         cancel_event=cancel_event,
                         last_activity=last_activity,
+                        message_thread_id=message_thread_id,
                     ),
                     last_activity_fn=lambda: last_activity[0],
                     stall_timeout=_MTPROTO_STALL_TIMEOUT,
@@ -1294,7 +1353,11 @@ async def _upload_group_via_mtproto(
                         )
                     )
                 await _await_with_stall_guard(
-                    client.send_media_group(chat_id=target_id, media=media),
+                    client.send_media_group(
+                        chat_id=target_id,
+                        media=media,
+                        **_thread_kwargs(message_thread_id),
+                    ),
                     last_activity_fn=lambda: last_activity[0],
                     stall_timeout=group_total_cap,
                     max_total_timeout=group_total_cap,
@@ -1326,6 +1389,7 @@ async def _upload_group_via_mtproto(
         caption,
         progress_callback=progress_callback,
         cancel_event=cancel_event,
+        message_thread_id=message_thread_id,
     )
 
 
@@ -1337,6 +1401,7 @@ async def upload_video_group_hybrid(
     caption: str,
     progress_callback=None,
     cancel_event: asyncio.Event | None = None,
+    message_thread_id: int | None = None,
 ) -> str:
     """
     Upload 1 video cleanly via upload_video_hybrid, OR 2..10 videos together
@@ -1357,6 +1422,7 @@ async def upload_video_group_hybrid(
             thumb_path=it.get("thumb"),
             progress_callback=progress_callback,
             cancel_event=cancel_event,
+            message_thread_id=message_thread_id,
         )
 
     chunk = items[:_MAX_ALBUM_SIZE]
@@ -1364,7 +1430,7 @@ async def upload_video_group_hybrid(
 
     if bot is not None and total_bytes <= _BOT_API_SAFE_BYTES:
         try:
-            await _upload_group_via_bot_api(bot, chat_id, chunk, caption)
+            await _upload_group_via_bot_api(bot, chat_id, chunk, caption, message_thread_id=message_thread_id)
             return "bot_api_group"
         except (TelegramError, *_TRANSIENT_BOT_ERRORS) as e:
             logger.warning(f"Bot API album upload failed ({type(e).__name__}: {e}); switching to MTProto album.")
@@ -1376,6 +1442,7 @@ async def upload_video_group_hybrid(
             caption,
             progress_callback=progress_callback,
             cancel_event=cancel_event,
+            message_thread_id=message_thread_id,
         )
         return "mtproto_group"
     except asyncio.CancelledError:
@@ -1396,5 +1463,6 @@ async def upload_video_group_hybrid(
                 thumb_path=it.get("thumb"),
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
+                message_thread_id=message_thread_id,
             )
         return "fallback_individual"

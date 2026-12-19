@@ -21,11 +21,13 @@ from datetime import datetime, timezone, timedelta
 from config import (
     DATA_DIR,
     SENT_POSTS_FILE,
+    SENT_FINGERPRINTS_FILE,
     USER_SETTINGS_FILE,
     BOT_STATE_FILE,
     DEFAULT_MODE,
     DEFAULT_PRIORITY,
     POLL_SCOPE,
+    VIDEMMS_MIRROR_DOMAINS,
 )
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,42 @@ logger = logging.getLogger(__name__)
 _lock = Lock()
 _TOPIC_ID_RE = re.compile(r"/topic/(\d+)(?:-|/|$)", re.I)
 _sent_cache: dict | None = None
+_fp_cache: dict | None = None
+_MAX_FP_TITLES = 2500
+_MAX_FP_MEDIA_IDS = 8000
+
+_TITLE_PREFIX_NOISE_RE = re.compile(
+    r"^(?:update[sd]?|new|exclusive|hot|leaked|latest|repost|re-post)\b[\s:|\-~•]+",
+    re.I,
+)
+_TITLE_TAG_NOISE_RE = re.compile(
+    r"\b(?:1080p|720p|480p|360p|2160p|4k|fhd|uhd|hd|sd|hevc|x264|x265|h264|h265|mp4|mkv|ppvs?|full\s+video)\b",
+    re.I,
+)
+_MEDIA_ID_RULES = (
+    ("streamtape", ("streamtape", "strtape", "streamta.pe", "tapecontent", "strcloud", "strtpe", "adblockstrtape", "stape"),
+     re.compile(r"/(?:v|e|f)/([A-Za-z0-9_-]{6,})")),
+    ("vidara", ("vidara", "gasobni"),
+     re.compile(r"/(?:v|e|d)/([A-Za-z0-9_-]{6,})")),
+    ("streamfiles", ("streamfiles",),
+     re.compile(r"/([A-Za-z0-9_-]{6,})(?:\.html?)?(?:$|[/?#])")),
+    ("lplaygo", ("lplaygo", "luluvid", "luluvdo", "luluvideo", "lulustream", "lulust.com"),
+     re.compile(r"/(?:e|d|v)?/?([A-Za-z0-9_-]{6,})(?:$|[/?#])")),
+    ("doodstream", ("dood", "ds2play", "d000d", "d0000d", "do0od", "doodstream", "myvidplay"),
+     re.compile(r"/(?:d|e)/([A-Za-z0-9_-]{6,})")),
+    ("mixdrop", ("mixdrop", "mdzsmutpcvykb"),
+     re.compile(r"/(?:e|f)/([A-Za-z0-9_-]{6,})")),
+    ("filelions", ("filelions", "vidhide", "callistanise", "dhtpre"),
+     re.compile(r"/(?:v|d|f|embed)/([A-Za-z0-9_-]{6,})")),
+    ("streamwish", ("streamwish", "flaswish", "awish", "swish", "strwish"),
+     re.compile(r"/(?:e|f|d)/([A-Za-z0-9_-]{6,})")),
+    ("dropload", ("dropload",),
+     re.compile(r"/(?:e|d)?/?([A-Za-z0-9_-]{6,})(?:\.html?)?(?:$|[/?#])")),
+    ("uqload", ("uqload",),
+     re.compile(r"/(?:embed-)?([A-Za-z0-9_-]{6,})(?:\.html?)?(?:$|[/?#])")),
+    ("streamruby", ("streamruby",),
+     re.compile(r"/(?:e|d)?/?([A-Za-z0-9_-]{6,})(?:\.html?)?(?:$|[/?#])")),
+)
 
 
 def _sent_file_sig(path: str) -> tuple[int, int] | None:
@@ -126,18 +164,36 @@ def _save_json(filename: str, data) -> None:
             pass
 
 
-def _canonical_post_key(post_url: str) -> str:
-    """Mirror-independent key banayein (taaki mirror badalne par duplicate na aaye)."""
-    if post_url.startswith("topic:"):
-        return post_url
+def _is_videmms_url(url: str) -> bool:
     try:
-        path = urlparse(post_url).path
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
     except Exception:
-        path = post_url
-    match = _TOPIC_ID_RE.search(path)
+        return False
+    return any(host == d or host.endswith("." + d) for d in VIDEMMS_MIRROR_DOMAINS)
+
+
+def _canonical_post_key(post_url: str) -> str:
+    """Mirror-independent key banayein (DropMMS: topic:<id>, VideMMS24: videmms:topic:<id>)."""
+    raw = str(post_url or "").strip()
+    if raw.startswith("topic:") or raw.startswith("videmms:topic:"):
+        return raw
+    try:
+        parsed = urlparse(raw)
+        path = parsed.path or ""
+        query = parsed.query or ""
+    except Exception:
+        parsed = None
+        path = raw
+        query = ""
+
+    is_videmms = _is_videmms_url(raw)
+    target_str = f"{path}?{query}" if query else path
+    match = _TOPIC_ID_RE.search(target_str) or _TOPIC_ID_RE.search(path)
     if match:
-        return f"topic:{match.group(1)}"
-    return (path.rstrip("/") or post_url).lower()
+        return f"videmms:topic:{match.group(1)}" if is_videmms else f"topic:{match.group(1)}"
+
+    norm = (target_str.rstrip("/") or raw).lower()
+    return f"videmms:{norm}" if is_videmms else norm
 
 
 # ===============================================================
@@ -306,6 +362,160 @@ def set_user_priority(user_id: int | str, priority: list) -> None:
 
 
 # ===============================================================
+# CROSS-SITE DEDUP FINGERPRINTS (DropMMS <-> VideMMS24)
+# ===============================================================
+
+def normalize_title_fingerprint(title: str) -> str:
+    """Normalize topic title so minor tags/prefixes don't defeat cross-site dedup."""
+    s = " ".join((title or "").strip().lower().split())
+    if not s or s == "untitled post":
+        return ""
+    while True:
+        stripped = _TITLE_PREFIX_NOISE_RE.sub("", s, count=1).strip()
+        if stripped == s:
+            break
+        s = stripped
+    s = _TITLE_TAG_NOISE_RE.sub(" ", s)
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    s = " ".join(s.split()).strip()
+    # Require enough signal to avoid falsely matching generic short titles
+    if len(s) < 20 or len(s.split()) < 4:
+        return ""
+    return s
+
+
+def extract_canonical_media_ids(urls: list[str] | None) -> list[str]:
+    """Extract canonical host:media_id tokens from streaming URLs (zero false positives)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in urls or []:
+        u = str(raw or "").strip()
+        if not u:
+            continue
+        try:
+            parsed = urlparse(u)
+            host = (parsed.hostname or "").lower()
+            path = parsed.path or ""
+        except Exception:
+            continue
+        if not host or not path:
+            continue
+        for prov, host_tokens, id_re in _MEDIA_ID_RULES:
+            if not any(tok in host for tok in host_tokens):
+                continue
+            m = id_re.search(path)
+            if m:
+                mid = m.group(1).strip()
+                if mid.lower() in ("embed", "watch", "video", "index", "login", "register"):
+                    break
+                token = f"{prov}:{mid}"
+                if token not in seen:
+                    seen.add(token)
+                    out.append(token)
+            break
+    return out
+
+
+def _load_fingerprints_cached() -> tuple[list[str], set[str], list[str], set[str]]:
+    """Load rolling sent_fingerprints.json with mtime+size cache."""
+    global _fp_cache
+    path = _file_path(SENT_FINGERPRINTS_FILE)
+    sig = _sent_file_sig(path)
+    if (
+        sig is not None
+        and _fp_cache is not None
+        and _fp_cache["path"] == path
+        and _fp_cache["sig"] == sig
+    ):
+        return (
+            _fp_cache["titles_list"],
+            _fp_cache["titles_set"],
+            _fp_cache["ids_list"],
+            _fp_cache["ids_set"],
+        )
+    raw = _load_json(SENT_FINGERPRINTS_FILE, {})
+    titles_list = [str(x) for x in (raw.get("titles") or []) if isinstance(x, str) and x]
+    ids_list = [str(x) for x in (raw.get("media_ids") or []) if isinstance(x, str) and x]
+    titles_set = set(titles_list)
+    ids_set = set(ids_list)
+    sig_after = _sent_file_sig(path)
+    if sig_after is not None:
+        _fp_cache = {
+            "path": path,
+            "sig": sig_after,
+            "titles_list": titles_list,
+            "titles_set": titles_set,
+            "ids_list": ids_list,
+            "ids_set": ids_set,
+        }
+    else:
+        _fp_cache = None
+    return titles_list, titles_set, ids_list, ids_set
+
+
+def is_duplicate_title(title: str) -> bool:
+    """Layer 1 cross-site check: return True if normalized title was already sent."""
+    fp = normalize_title_fingerprint(title)
+    if not fp:
+        return False
+    with _lock:
+        _, titles_set, _, _ = _load_fingerprints_cached()
+        return fp in titles_set
+
+
+def is_duplicate_media_ids(urls: list[str] | None) -> bool:
+    """Layer 2 cross-site check: return True if any streaming media ID was already sent."""
+    ids = extract_canonical_media_ids(urls)
+    if not ids:
+        return False
+    with _lock:
+        _, _, _, ids_set = _load_fingerprints_cached()
+        return any(tok in ids_set for tok in ids)
+
+
+def record_sent_fingerprint(title: str = "", urls: list[str] | None = None) -> None:
+    """Persist title + media ID fingerprints for cross-site duplicate filtering (rolling cap)."""
+    global _fp_cache
+    fp_title = normalize_title_fingerprint(title)
+    media_ids = extract_canonical_media_ids(urls)
+    if not fp_title and not media_ids:
+        return
+    with _lock:
+        titles_list, titles_set, ids_list, ids_set = _load_fingerprints_cached()
+        changed = False
+        if fp_title and fp_title not in titles_set:
+            titles_list.append(fp_title)
+            titles_set.add(fp_title)
+            changed = True
+        for tok in media_ids:
+            if tok not in ids_set:
+                ids_list.append(tok)
+                ids_set.add(tok)
+                changed = True
+        if not changed:
+            return
+        if len(titles_list) > _MAX_FP_TITLES:
+            titles_list = titles_list[-_MAX_FP_TITLES:]
+            titles_set = set(titles_list)
+        if len(ids_list) > _MAX_FP_MEDIA_IDS:
+            ids_list = ids_list[-_MAX_FP_MEDIA_IDS:]
+            ids_set = set(ids_list)
+        _save_json(SENT_FINGERPRINTS_FILE, {"titles": titles_list, "media_ids": ids_list})
+        sig = _sent_file_sig(_file_path(SENT_FINGERPRINTS_FILE))
+        if sig is not None:
+            _fp_cache = {
+                "path": _file_path(SENT_FINGERPRINTS_FILE),
+                "sig": sig,
+                "titles_list": titles_list,
+                "titles_set": titles_set,
+                "ids_list": ids_list,
+                "ids_set": ids_set,
+            }
+        else:
+            _fp_cache = None
+
+
+# ===============================================================
 # BOT STATE (Polling persistence)
 # ===============================================================
 
@@ -322,6 +532,11 @@ def _default_polling_state() -> dict:
         "last_status": "",
         "last_error": "",
         "total_sent": 0,
+        "last_poll_at_videmms": "",
+        "last_success_at_videmms": "",
+        "last_new_count_videmms": 0,
+        "last_dups_skipped": 0,
+        "last_error_videmms": "",
     }
 
 
@@ -350,6 +565,17 @@ def _normalize_polling_dict(polling) -> dict:
         base["total_sent"] = int(polling.get("total_sent", 0) or 0)
     except (ValueError, TypeError):
         base["total_sent"] = 0
+    base["last_poll_at_videmms"] = str(polling.get("last_poll_at_videmms", "") or "")
+    base["last_success_at_videmms"] = str(polling.get("last_success_at_videmms", "") or "")
+    try:
+        base["last_new_count_videmms"] = int(polling.get("last_new_count_videmms", 0) or 0)
+    except (ValueError, TypeError):
+        base["last_new_count_videmms"] = 0
+    try:
+        base["last_dups_skipped"] = int(polling.get("last_dups_skipped", 0) or 0)
+    except (ValueError, TypeError):
+        base["last_dups_skipped"] = 0
+    base["last_error_videmms"] = str(polling.get("last_error_videmms", "") or "")
     return base
 
 
@@ -411,23 +637,38 @@ def record_poll_result(
     new_count: int = 0,
     duration_s: float = 0.0,
     error: str = "",
+    site_key: str = "dropmms",
+    dups_skipped: int = 0,
 ) -> dict:
-    """Poll run ka result aur checkpoint save karein ('ok' ya 'error')."""
+    """Poll run ka result aur per-site checkpoint save karein ('ok' ya 'error')."""
     ist = timezone(timedelta(hours=5, minutes=30))
     now_iso = datetime.now(ist).isoformat()
     with _lock:
         state = _load_json(BOT_STATE_FILE, {})
         polling = _normalize_polling_dict(state.get("polling"))
-        polling["last_status"] = status
-        polling["last_duration_s"] = round(max(0.0, float(duration_s)), 2)
-        if status == "ok":
-            polling["last_poll_at"] = poll_started_iso
-            polling["last_success_at"] = now_iso
-            polling["last_new_count"] = int(new_count)
-            polling["last_error"] = ""
-            polling["total_sent"] = int(polling["total_sent"]) + max(0, int(new_count))
+        if site_key == "videmms":
+            if status == "ok":
+                polling["last_poll_at_videmms"] = poll_started_iso
+                polling["last_success_at_videmms"] = now_iso
+                polling["last_new_count_videmms"] = int(new_count)
+                polling["last_error_videmms"] = ""
+                polling["total_sent"] = int(polling["total_sent"]) + max(0, int(new_count))
+            else:
+                polling["last_error_videmms"] = str(error or "")[:250]
+            if dups_skipped:
+                polling["last_dups_skipped"] = int(dups_skipped)
         else:
-            polling["last_error"] = str(error or "")[:250]
+            polling["last_status"] = status
+            polling["last_duration_s"] = round(max(0.0, float(duration_s)), 2)
+            polling["last_dups_skipped"] = int(dups_skipped)
+            if status == "ok":
+                polling["last_poll_at"] = poll_started_iso
+                polling["last_success_at"] = now_iso
+                polling["last_new_count"] = int(new_count)
+                polling["last_error"] = ""
+                polling["total_sent"] = int(polling["total_sent"]) + max(0, int(new_count))
+            else:
+                polling["last_error"] = str(error or "")[:250]
         state["polling"] = polling
         _save_json(BOT_STATE_FILE, state)
         return dict(polling)
@@ -438,12 +679,19 @@ def record_poll_result(
 # ===============================================================
 
 def _canonical_forum_key(forum_url: str) -> str:
+    raw = (forum_url or "").strip()
     try:
-        path = urlparse(forum_url or "").path
+        parsed = urlparse(raw)
+        path = parsed.path or ""
+        query = parsed.query or ""
     except Exception:
-        path = forum_url or ""
+        path = raw
+        query = ""
+    if query and "index.php" in path.lower():
+        q_clean = re.sub(r"/page/\d+/?", "/", query).split("&")[0].rstrip("/").lower()
+        return f"videmms:{q_clean}"
     path = re.sub(r"/page/\d+/?$", "/", path).rstrip("/").lower()
-    return path or (forum_url or "").strip().lower()
+    return path or raw.lower()
 
 
 def serialize_manual_posts(posts: list[dict]) -> list[dict]:
