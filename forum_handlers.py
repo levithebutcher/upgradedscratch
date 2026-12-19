@@ -32,6 +32,7 @@ from keyboards import (
 )
 from polling import (
     _adaptive_post_delay,
+    _append_card_thumb_fallback,
     _call_with_retry_after,
     prefetch_post_details_batch,
     prefetch_post_thumbnail,
@@ -129,6 +130,7 @@ async def _prefetch_single_post(
                 dt_ist=post.get("dt_ist"),
                 site_key=site_key,
             )
+            _append_card_thumb_fallback(details, post)
             if cancel_check():
                 return {"cancelled": True, "url": post["url"]}
             has_links = has_post_actionable_content(details)

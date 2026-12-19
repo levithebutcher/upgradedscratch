@@ -116,7 +116,7 @@ STREAMFILES_DOMAINS = {
 
 VIDARA_DOMAINS = {
     "vidara.to", "vidara.so", "vidara.net", "vidara.org",
-    "gasobni.com", "vidara.cc", "vidara.click", "vidara.xyz", "vidara.live", "vidara.co"
+    "gasobni.com", "pioqthn.com", "vidara.cc", "vidara.click", "vidara.xyz", "vidara.live", "vidara.co"
 }
 
 FILEMOON_DOMAINS = {
@@ -1189,7 +1189,7 @@ async def resolve_vidara(url: str) -> dict:
         candidate_domains = []
         if parsed.netloc:
             candidate_domains.append(parsed.netloc)
-        for d in ("vidara.to", "gasobni.com", "vidara.so", "vidara.net"):
+        for d in ("vidara.to", "gasobni.com", "pioqthn.com", "vidara.so", "vidara.net"):
             if d not in candidate_domains:
                 candidate_domains.append(d)
 

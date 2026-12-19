@@ -165,6 +165,7 @@ STREAMING_PROVIDERS = {
         "vidara.to",
         "vidara.so",
         "vidavra.com",
+        "pioqthn.com",
         "vidara",
     ],
     "lplaygo": [

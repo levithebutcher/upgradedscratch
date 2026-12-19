@@ -1365,6 +1365,22 @@ def _extract_card_timestamp_ist(container):
     return parse_relative_to_ist(time_elem.get_text(strip=True))
 
 
+def _extract_card_thumb_url(card, resolved_url: str) -> str | None:
+    """Extract forum grid card poster (.tthumbGridview_img data-background-src or inline style) as fallback."""
+    if not card:
+        return None
+    thumb_div = card.select_one(".tthumbGridview_img")
+    if thumb_div:
+        raw = (thumb_div.get("data-background-src") or "").strip()
+        if not raw:
+            style = str(thumb_div.get("style") or "")
+            m = re.search(r"url\(['\"]?([^'\")]+)", style)
+            raw = m.group(1).strip() if m else ""
+        if raw and _is_valid_thumb_url(raw):
+            return _clean_highres_image_url(urljoin(resolved_url, raw))
+    return None
+
+
 def _extract_forum_items_from_soup(soup: BeautifulSoup, resolved_url: str) -> list[dict]:
     """
     Forum page se structured topic items extract karein (title, url, dt_ist, is_pinned).
@@ -1411,12 +1427,16 @@ def _extract_forum_items_from_soup(soup: BeautifulSoup, resolved_url: str) -> li
         seen.add(clean_url)
 
         title = _extract_candidate_title(link_elem) or "Untitled Post"
-        items.append({
+        item = {
             "title": title,
             "url": clean_url,
             "dt_ist": _extract_card_timestamp_ist(card),
             "is_pinned": _is_pinned_card(card),
-        })
+        }
+        card_thumb = _extract_card_thumb_url(card, resolved_url)
+        if card_thumb:
+            item["card_thumb"] = card_thumb
+        items.append(item)
 
     if items:
         return items
@@ -2192,6 +2212,7 @@ def get_post_details(
     forum_name: str | None = None,
     dt_ist=None,
     force_refresh: bool = False,
+    _follow_wrapper: bool = True,
 ) -> dict:
     """
     Post page se details nikaalein (short TTL cache ke saath).
@@ -2232,6 +2253,37 @@ def get_post_details(
     thumbnail_candidates = _extract_thumbnail_candidates(soup, resolved_url)
     thumbnail = thumbnail_candidates[0] if thumbnail_candidates else None
     grouped, video_sections, comment_grouped, related_topics = _extract_streaming_links(soup, resolved_url)
+
+    # 1-hop wrapper topic follow: agar main + comment links 0 hon lekin first post / comment mein topic link diya ho
+    if _follow_wrapper and not grouped and not comment_grouped:
+        wrapper_ref_url = str(related_topics[0].get("url") or "").strip() if related_topics else ""
+        if not wrapper_ref_url:
+            first_content = soup.find("div", attrs={"data-role": "commentContent"}) or soup.find("main") or soup
+            for a_tag in first_content.find_all("a", href=True):
+                if a_tag.find_parent("blockquote"):
+                    continue
+                tid, norm_ref = _normalize_related_topic_url(a_tag["href"], resolved_url)
+                if tid and norm_ref:
+                    wrapper_ref_url = norm_ref
+                    break
+        if wrapper_ref_url and _post_cache_key(wrapper_ref_url) != cache_key:
+            try:
+                ref_det = get_post_details(
+                    wrapper_ref_url,
+                    priority=priority,
+                    force_refresh=False,
+                    _follow_wrapper=False,
+                )
+                ref_grouped = ref_det.get("all_grouped") or {}
+                if ref_grouped:
+                    grouped = _copy_grouped_links(ref_grouped)
+                    video_sections = _copy_sections(ref_det.get("video_sections") or [])
+                    if not thumbnail_candidates and ref_det.get("thumbnail_candidates"):
+                        thumbnail_candidates = list(ref_det["thumbnail_candidates"])
+                        thumbnail = thumbnail_candidates[0] if thumbnail_candidates else None
+                    logger.info(f"Followed 1-hop wrapper topic: {resolved_url} -> {wrapper_ref_url}")
+            except Exception as we:
+                logger.debug(f"Wrapper topic follow failed ({wrapper_ref_url}): {we}")
 
     base_payload = {
         "title": title,

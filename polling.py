@@ -312,6 +312,20 @@ def _adaptive_post_delay(total_posts: int) -> float:
     return 2.8
 
 
+def _append_card_thumb_fallback(details: dict, post: dict) -> dict:
+    """Append forum grid poster (card_thumb) as lowest-priority thumbnail fallback."""
+    ct = (post or {}).get("card_thumb")
+    if not ct or not isinstance(ct, str) or not isinstance(details, dict):
+        return details
+    cands = list(details.get("thumbnail_candidates") or [])
+    if ct not in cands:
+        cands.append(ct)
+        details["thumbnail_candidates"] = cands
+    if not details.get("thumbnail"):
+        details["thumbnail"] = ct
+    return details
+
+
 async def _prefetch_poll_item(
     sem: asyncio.Semaphore,
     post: dict,
@@ -330,6 +344,7 @@ async def _prefetch_poll_item(
                 dt_ist=post.get("dt_ist"),
                 site_key=site_key,
             )
+            _append_card_thumb_fallback(details, post)
             has_links = has_post_actionable_content(details)
             image_bytes = await prefetch_post_thumbnail(details) if has_links else None
             return {
@@ -465,6 +480,7 @@ async def prefetch_post_details_batch(
                     dt_ist=post.get("dt_ist"),
                     site_key=site_key,
                 )
+                _append_card_thumb_fallback(det, post)
                 return det, None
             except Exception as e:
                 return None, (post["url"], e)

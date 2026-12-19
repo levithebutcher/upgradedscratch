@@ -51,7 +51,7 @@ _TITLE_TAG_NOISE_RE = re.compile(
 _MEDIA_ID_RULES = (
     ("streamtape", ("streamtape", "strtape", "streamta.pe", "tapecontent", "strcloud", "strtpe", "adblockstrtape", "stape"),
      re.compile(r"/(?:v|e|f)/([A-Za-z0-9_-]{6,})")),
-    ("vidara", ("vidara", "gasobni"),
+    ("vidara", ("vidara", "gasobni", "pioqthn"),
      re.compile(r"/(?:v|e|d)/([A-Za-z0-9_-]{6,})")),
     ("streamfiles", ("streamfiles",),
      re.compile(r"/([A-Za-z0-9_-]{6,})(?:\.html?)?(?:$|[/?#])")),

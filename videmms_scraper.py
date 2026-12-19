@@ -195,12 +195,16 @@ def _extract_videmms_forum_items(soup: BeautifulSoup, resolved_url: str) -> list
         seen.add(ckey)
 
         title = _base._extract_candidate_title(link_elem) or "Untitled Post"
-        items.append({
+        item = {
             "title": title,
             "url": clean_url,
             "dt_ist": _base._extract_card_timestamp_ist(card),
             "is_pinned": _base._is_pinned_card(card),
-        })
+        }
+        card_thumb = _base._extract_card_thumb_url(card, resolved_url)
+        if card_thumb:
+            item["card_thumb"] = card_thumb
+        items.append(item)
 
     if items:
         return items
