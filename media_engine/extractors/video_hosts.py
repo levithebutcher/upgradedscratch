@@ -294,16 +294,31 @@ def is_luluvid_host(netloc: str) -> bool:
 
 
 def sanitize_streamtape_url(raw_url: str, default_domain: str = "streamtape.com") -> str:
-    """Neutralizes Streamtape decoy domains (stdreamtape, streamtadpe) and ensures valid HTTPS scheme."""
+    """Neutralizes Streamtape decoy/typo domains and duplicate prefixes across any TLD."""
     if not raw_url:
         return ""
     url = re.sub(r"[\x00-\x1f\x7f-\x9f\r\n\t]", "", str(raw_url)).strip().strip("'\"")
-    # Fix duplicate domain prefixes (e.g. streamtape.com/streamtape.com/get_video)
-    url = re.sub(r"(?:https?://)?(?:[a-z0-9\-]+\.)*streamt[a-z0-9\-]*\.com/(?:[a-z0-9\-]+\.)*streamt[a-z0-9\-]*\.com/", f"https://{default_domain}/", url)
-    # Neutralize anti-scraper typo domains (stdreamtape.com, streamtadpe.com, streadmtape.com)
-    url = re.sub(r"https?://(?:stdreamtape|streamtadpe|streadmtape|streamtapde)\.com", f"https://{default_domain}", url)
-    url = url.replace("stdreamtape.com", default_domain).replace("streamtadpe.com", default_domain)
-    
+    # Fix duplicate domain prefixes across any TLD (e.g. streamtape.to/streamtape.to/get_video)
+    url = re.sub(
+        r"(?:https?://)?(?:[a-z0-9\-]+\.)*stream[a-z0-9\-]*\.[a-z]{2,10}/(?:[a-z0-9\-]+\.)*stream[a-z0-9\-]*\.[a-z]{2,10}/",
+        f"https://{default_domain}/",
+        url,
+        flags=re.IGNORECASE,
+    )
+    # Neutralize anti-scraper typo/decoy domains (stdreamtape.*, streamtadpe.*, streadmtape.*, streamtapde.*, streamdtape.*)
+    url = re.sub(
+        r"(?:https?://)?(?:[a-z0-9\-]+\.)*(?:stdreamtape|streamtadpe|streadmtape|streamtapde|streamdtape)\.[a-z]{2,10}",
+        f"https://{default_domain}",
+        url,
+        flags=re.IGNORECASE,
+    )
+    url = re.sub(
+        r"(?:https?://)?(?:[a-z0-9\-]+\.)*streamtape\.cdom\b",
+        f"https://{default_domain}",
+        url,
+        flags=re.IGNORECASE,
+    )
+
     if url.startswith("//"):
         url = "https:" + url
     elif not url.startswith("http"):

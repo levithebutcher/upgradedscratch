@@ -385,6 +385,9 @@ async def download_direct_stream(
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            if _is_permanent_download_error(e):
+                logger.warning(f"Permanent download error from aria2c RPC ({e}); aborting without retries.")
+                raise
             logger.info(f"aria2c RPC attempt failed ({e}); falling back to range/aiohttp.")
 
         if not rpc_attempted:
@@ -476,6 +479,9 @@ async def download_direct_stream(
                     return target_path
 
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            if _is_permanent_download_error(e):
+                logger.warning(f"Permanent download error ({e}); aborting without retries.")
+                raise
             logger.warning(f"Download attempt {attempt}/{max_retries} failed: {e}")
             if attempt == max_retries:
                 # Fallback: curl_cffi with Chrome TLS impersonation (bypasses Cloudflare 403, 521, 522 WAF blocks)
@@ -602,6 +608,7 @@ def _ffmpeg_supports_allowed_extensions() -> bool:
 
 
 _CURL_HLS_CONCURRENCY = 12
+_CURL_CF_HLS_CONCURRENCY = 4
 _CF_CDN_MARKERS = (
     "tnmr.org", "streambucket", "mystor", "lplaygo",
     "lulustream", "cdn1.site", "pondr.org", "luluvdo", "luluvideo",
@@ -610,12 +617,39 @@ _NRE_MISSING_WARNED = False
 _NRE_DISABLED = False
 
 
+def _is_permanent_download_error(exc: Exception) -> bool:
+    """Returns True for permanent 404/410, DNS resolution, or aria2 code 3/19 errors."""
+    if isinstance(exc, aiohttp.ClientResponseError) and exc.status in (404, 410):
+        return True
+    dns_cls = getattr(aiohttp, "ClientConnectorDNSError", None)
+    if dns_cls is not None and isinstance(exc, dns_cls):
+        return True
+    msg = str(exc).lower()
+    if any(marker in msg for marker in (
+        "name or service not known",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "getaddrinfo failed",
+        "code 3)",
+        "code 19)",
+        "code 3:",
+        "code 19:",
+    )):
+        return True
+    if any(code in msg for code in ("404,", "404 ", "410,", "410 ")) and any(
+        hint in msg for hint in ("not found", "gone", "http", "status")
+    ):
+        return True
+    return False
+
+
 async def _download_m3u8_via_curl_cffi(
     m3u8_url: str,
     target_path: Path,
     headers: dict = None,
     progress_callback = None,
-    cancel_event: asyncio.Event = None
+    cancel_event: asyncio.Event = None,
+    is_cf_cdn: bool = False,
 ) -> bool:
     """
     Downloads an HLS .m3u8 stream using curl_cffi with Chrome TLS impersonation.
@@ -700,8 +734,10 @@ async def _download_m3u8_via_curl_cffi(
             local_m3u8 = tmp_dir / "local.m3u8"
             local_m3u8.write_text("\n".join(local_lines), encoding="utf-8")
 
-            # Accelerated parallel chunk downloader (12 concurrent streams with gentle backoff on CDN rate limits)
-            sem = asyncio.Semaphore(_CURL_HLS_CONCURRENCY)
+            # Lower concurrency on Cloudflare/Lulu CDNs to avoid HTTP 503/429 rate-limiting
+            effective_cf = is_cf_cdn or any(cdn in m3u8_url.lower() for cdn in _CF_CDN_MARKERS)
+            hls_concurrency = _CURL_CF_HLS_CONCURRENCY if effective_cf else _CURL_HLS_CONCURRENCY
+            sem = asyncio.Semaphore(hls_concurrency)
             downloaded_bytes = 0
 
             async def dl_segment(idx, seg_u, dest):
@@ -721,7 +757,8 @@ async def _download_m3u8_via_curl_cffi(
                                     await progress_callback(downloaded_bytes, 0)
                                 return
                             elif r_s.status_code in (429, 403, 500, 502, 503, 504, 520, 521, 522):
-                                wait_s = min(6.0, 1.5 * (attempt + 1))
+                                base_wait = 2.5 if (effective_cf and r_s.status_code in (429, 503)) else 1.5
+                                wait_s = min(10.0, base_wait * (attempt + 1))
                                 logger.debug(
                                     f"HLS segment {idx} HTTP {r_s.status_code}, backing off {wait_s:.1f}s (attempt {attempt+1}/3)..."
                                 )
@@ -780,7 +817,8 @@ async def _download_m3u8_via_ytdlp(
     target_path: Path,
     headers: dict = None,
     progress_callback = None,
-    cancel_event: asyncio.Event = None
+    cancel_event: asyncio.Event = None,
+    is_cf_cdn: bool = False,
 ) -> bool:
     """
     Resilient yt-dlp HLS downloader with Chrome TLS impersonation and native AES-128 decryption.
@@ -820,6 +858,7 @@ async def _download_m3u8_via_ytdlp(
                         except Exception:
                             pass
 
+        effective_cf = is_cf_cdn or any(cdn in m3u8_url.lower() for cdn in _CF_CDN_MARKERS)
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
@@ -831,9 +870,10 @@ async def _download_m3u8_via_ytdlp(
             "hls_prefer_native": True,
             "impersonate": impersonate_opt,
             "socket_timeout": 20,
-            "concurrent_fragment_downloads": 16,
+            "concurrent_fragment_downloads": 4 if effective_cf else 16,
             "retries": 4,
-            "fragment_retries": 4,
+            "fragment_retries": 6 if effective_cf else 4,
+            "file_access_retries": 4,
             "buffersize": 2 * 1024 * 1024,
             "http_chunk_size": 10485760,
         }
@@ -1020,7 +1060,7 @@ async def download_m3u8_stream(
         return target_path
 
     if is_cf_cdn:
-        raise RuntimeError("Access forbidden by host CDN (Cloudflare WAF). Stream server blocked download attempts.")
+        raise RuntimeError("Host CDN rate-limited or blocked download (HTTP 503/403). Stream server rejected requests.")
 
     extra_hls_opts = ["-protocol_whitelist", "file,http,https,tcp,tls,crypto,data"]
     if _ffmpeg_supports_allowed_extensions():

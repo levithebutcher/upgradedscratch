@@ -219,10 +219,6 @@ STREAMING_PROVIDERS = {
     "streamruby": [
         "streamruby",
     ],
-    "cloudfam": [
-        "cloudfam.io",
-        "cloudfam",
-    ],
 }
 
 # Paid filelockers (CAPTCHA / premium paywall / timers) — completely ignored
@@ -264,6 +260,7 @@ FILELOCKER_DOMAINS = (
     "dropapk.to",
     "hexupload.net",
     "icerbox.com",
+    "cloudfam.io",
 )
 
 # Ad / tracker / filelocker domains jo ignore kiye jayenge
@@ -292,7 +289,6 @@ DEFAULT_PRIORITY = [
     "dropload",
     "mixdrop",
     "streamruby",
-    "cloudfam",
     "direct_mp4",
 ]
 
