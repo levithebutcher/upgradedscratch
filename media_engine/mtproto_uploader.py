@@ -59,6 +59,12 @@ _TRANSIENT_BOT_ERRORS: tuple[type[BaseException], ...] = (PtbTimedOut, PtbNetwor
 if httpx is not None:
     _TRANSIENT_BOT_ERRORS = _TRANSIENT_BOT_ERRORS + (httpx.HTTPError,)
 
+try:
+    import warpcrypto as _warpcrypto  # noqa: F401
+    _HAS_WARPCRYPTO = True
+except ImportError:
+    _HAS_WARPCRYPTO = False
+
 _mtproto_client = None
 _mtproto_loop = None
 _mtproto_lock: asyncio.Lock | None = None
@@ -257,8 +263,9 @@ async def get_mtproto_client():
 
         _mtproto_client = client
         _mtproto_loop = loop
+        crypto_lbl = "warpcrypto" if _HAS_WARPCRYPTO else "tgcrypto/fallback"
         logger.info(
-            f"Kurigram MTProto upload client started (local session, WAIT_TIMEOUT={MTPROTO_WAIT_TIMEOUT}s, max_tx=10, pool={_MTPROTO_POOL_SIZE})."
+            f"MTProto upload client started ({crypto_lbl}, WAIT_TIMEOUT={MTPROTO_WAIT_TIMEOUT}s, max_tx=10, pool={_MTPROTO_POOL_SIZE})."
         )
         return client
 
@@ -574,6 +581,9 @@ async def _acquire_media_sessions(
     global _media_pool_owner, _media_pool_dc
     desired = max(2, int(count or 2))
 
+    if not callable(getattr(client, "get_session", None)):
+        return [], True
+
     if _mtproto_client is not None and client is _mtproto_client:
         async with _get_media_pool_lock():
             if _media_pool_owner is not client or _media_pool_dc != dc_id:
@@ -635,7 +645,7 @@ async def _fast_save_file_kurigram(
     if file_size <= 0:
         raise FileNotFoundError(f"Empty or missing file: {file_path}")
 
-    if file_size < _FAST_UPLOAD_MIN_BYTES or not _is_real_pyro_client(client):
+    if _HAS_WARPCRYPTO or file_size < _FAST_UPLOAD_MIN_BYTES or not _is_real_pyro_client(client):
         return await client.save_file(str(file_path), progress=progress)
 
     is_big = file_size > 10 * 1024 * 1024
