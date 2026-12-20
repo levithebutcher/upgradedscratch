@@ -896,7 +896,11 @@ async def _upload_via_mtproto(
             if progress_callback is not None:
                 res = progress_callback(current, total)
                 if asyncio.iscoroutine(res):
-                    if asyncio.get_running_loop() is loop:
+                    try:
+                        cur_loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        cur_loop = None
+                    if cur_loop is loop:
                         loop.create_task(res)
                     else:
                         asyncio.run_coroutine_threadsafe(res, loop)

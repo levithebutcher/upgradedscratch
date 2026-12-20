@@ -9,9 +9,25 @@ import string
 import logging
 from urllib.parse import urlparse, urlunparse
 import aiohttp
-from media_engine.config_bridge import DEFAULT_USER_AGENT, STREAMTAPE_LOGIN, STREAMTAPE_KEY, LPLAYGO_KEY, STREAMFILE_KEY
+from media_engine.config_bridge import (
+    DEFAULT_USER_AGENT,
+    STREAMTAPE_LOGIN,
+    STREAMTAPE_KEY,
+    STREAMTAPE_LOGIN_2,
+    STREAMTAPE_KEY_2,
+    LPLAYGO_KEY,
+    STREAMFILE_KEY,
+)
 
 logger = logging.getLogger(__name__)
+
+_STREAMTAPE_ACCOUNTS: list[tuple[str, str]] = []
+for _st_l, _st_k in ((STREAMTAPE_LOGIN, STREAMTAPE_KEY), (STREAMTAPE_LOGIN_2, STREAMTAPE_KEY_2)):
+    if _st_l and _st_k and (_st_l, _st_k) not in _STREAMTAPE_ACCOUNTS:
+        _STREAMTAPE_ACCOUNTS.append((_st_l, _st_k))
+_st_api_idx = 0
+_st_api_cooldown_until = 0.0
+_ST_API_COOLDOWN_SEC = 90.0
 
 _VISITED_VIDEO_HOSTS: ContextVar[set[str] | None] = ContextVar("_VISITED_VIDEO_HOSTS", default=None)
 
@@ -402,56 +418,105 @@ async def resolve_streamtape(url: str) -> dict:
         msg = str(payload.get("msg", "")).lower()
         return st in (404, "404") or any(w in msg for w in ("not found", "deleted", "invalid file"))
 
-    if STREAMTAPE_LOGIN and STREAMTAPE_KEY:
-        dead_reason: str | None = None
-        try:
-            api_ticket_url = f"https://api.strtape.tech/file/dlticket?file={file_id}&login={STREAMTAPE_LOGIN}&key={STREAMTAPE_KEY}"
-            async with aiohttp.ClientSession() as session:
-                async with session.get(api_ticket_url) as resp:
-                    data = await resp.json(content_type=None) if resp.status in (200, 404, 410) else None
-                    if _is_st_dead(data, resp.status):
-                        msg = (data or {}).get("msg") if isinstance(data, dict) else f"HTTP {resp.status}"
-                        logger.warning(f"Streamtape file {file_id} not found / deleted via API (ticket): {msg}")
-                        dead_reason = f"Streamtape file {file_id} not found / deleted ({msg})"
-                    elif resp.status == 200 and isinstance(data, dict):
-                        result = data.get("result") or {}
-                        ticket = result.get("ticket")
-                        wait_time = int(result.get("wait_time", 5))
-                        if not ticket:
-                            api_st = data.get("status")
-                            api_msg = data.get("msg") or "no ticket"
-                            logger.warning(
-                                f"Streamtape API ticket unavailable for {file_id} (status={api_st}, msg={api_msg}); falling back to scraper."
-                            )
-                        if ticket:
-                            # Respect wait_time + 1s buffer for ticket activation
-                            await asyncio.sleep(wait_time + 1)
-                            api_dl_url = f"https://api.strtape.tech/file/dl?file={file_id}&ticket={ticket}&login={STREAMTAPE_LOGIN}&key={STREAMTAPE_KEY}"
-                            async with session.get(api_dl_url) as dl_resp:
-                                dl_data = await dl_resp.json(content_type=None) if dl_resp.status in (200, 404, 410) else None
-                                if _is_st_dead(dl_data, dl_resp.status):
-                                    dl_msg = (dl_data or {}).get("msg") if isinstance(dl_data, dict) else f"HTTP {dl_resp.status}"
-                                    logger.warning(f"Streamtape file {file_id} not found / deleted via API (dl): {dl_msg}")
-                                    dead_reason = f"Streamtape file {file_id} not found / deleted ({dl_msg})"
-                                elif isinstance(dl_data, dict):
-                                    res_obj = dl_data.get("result") or {}
-                                    direct_url = res_obj.get("url")
-                                    file_name = res_obj.get("name") or original_filename
-                                    if direct_url:
-                                        logger.info(f"Streamtape stream resolved via official API: {file_name}")
-                                        return {
-                                            "type": "direct",
-                                            "url": direct_url,
-                                            "title": file_name,
-                                            "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://streamtape.com/v/{file_id}"}
-                                        }
-        except MediaUnavailableError:
-            raise
-        except Exception as e:
-            logger.warning(f"Streamtape API extraction error: {e}")
+    if _STREAMTAPE_ACCOUNTS:
+        global _st_api_idx, _st_api_cooldown_until
+        if time.monotonic() < _st_api_cooldown_until:
+            logger.debug(f"Streamtape API on load cooldown; using scraper directly for {file_id}.")
+        else:
+            dead_reason: str | None = None
+            n_accts = len(_STREAMTAPE_ACCOUNTS)
+            start_idx = _st_api_idx % n_accts
+            _st_api_idx = (start_idx + 1) % n_accts
+            ordered_accts = [
+                _STREAMTAPE_ACCOUNTS[(start_idx + off) % n_accts] for off in range(n_accts)
+            ]
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                    for acct_pos, (st_login, st_key) in enumerate(ordered_accts, 1):
+                        api_ticket_url = (
+                            f"https://api.strtape.tech/file/dlticket?file={file_id}"
+                            f"&login={st_login}&key={st_key}"
+                        )
+                        async with session.get(api_ticket_url) as resp:
+                            data = await resp.json(content_type=None) if resp.status in (200, 404, 410) else None
+                            if _is_st_dead(data, resp.status):
+                                msg = (data or {}).get("msg") if isinstance(data, dict) else f"HTTP {resp.status}"
+                                logger.warning(f"Streamtape file {file_id} not found / deleted via API (ticket): {msg}")
+                                dead_reason = f"Streamtape file {file_id} not found / deleted ({msg})"
+                                break
+                            if resp.status == 200 and isinstance(data, dict):
+                                result = data.get("result") or {}
+                                ticket = result.get("ticket")
+                                wait_time = int(result.get("wait_time", 5))
+                                if not ticket:
+                                    api_st = data.get("status")
+                                    api_msg = str(data.get("msg") or "no ticket")
+                                    is_server_load = (
+                                        api_st in (500, "500", 503, "503")
+                                        or "server load" in api_msg.lower()
+                                    )
+                                    if is_server_load:
+                                        _st_api_cooldown_until = time.monotonic() + _ST_API_COOLDOWN_SEC
+                                        logger.warning(
+                                            f"Streamtape API overloaded (status={api_st}, msg={api_msg}); "
+                                            f"cooling down API for {int(_ST_API_COOLDOWN_SEC)}s and using scraper."
+                                        )
+                                        break
+                                    if acct_pos < n_accts:
+                                        logger.warning(
+                                            f"Streamtape API acct {acct_pos}/{n_accts} unavailable for {file_id} "
+                                            f"(status={api_st}, msg={api_msg}); rotating to backup API account."
+                                        )
+                                        continue
+                                    logger.warning(
+                                        f"Streamtape API ticket unavailable for {file_id} "
+                                        f"(status={api_st}, msg={api_msg}); falling back to scraper."
+                                    )
+                                    break
 
-        if dead_reason:
-            raise MediaUnavailableError(dead_reason)
+                                # Respect wait_time + 1s buffer for ticket activation
+                                await asyncio.sleep(wait_time + 1)
+                                api_dl_url = (
+                                    f"https://api.strtape.tech/file/dl?file={file_id}"
+                                    f"&ticket={ticket}&login={st_login}&key={st_key}"
+                                )
+                                async with session.get(api_dl_url) as dl_resp:
+                                    dl_data = await dl_resp.json(content_type=None) if dl_resp.status in (200, 404, 410) else None
+                                    if _is_st_dead(dl_data, dl_resp.status):
+                                        dl_msg = (dl_data or {}).get("msg") if isinstance(dl_data, dict) else f"HTTP {dl_resp.status}"
+                                        logger.warning(f"Streamtape file {file_id} not found / deleted via API (dl): {dl_msg}")
+                                        dead_reason = f"Streamtape file {file_id} not found / deleted ({dl_msg})"
+                                        break
+                                    elif isinstance(dl_data, dict):
+                                        res_obj = dl_data.get("result") or {}
+                                        direct_url = res_obj.get("url")
+                                        file_name = res_obj.get("name") or original_filename
+                                        if direct_url:
+                                            logger.info(
+                                                f"Streamtape stream resolved via official API (acct {acct_pos}/{n_accts}): {file_name}"
+                                            )
+                                            return {
+                                                "type": "direct",
+                                                "url": direct_url,
+                                                "title": file_name,
+                                                "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://streamtape.com/v/{file_id}"}
+                                            }
+                                        dl_st = dl_data.get("status")
+                                        dl_msg = str(dl_data.get("msg") or "")
+                                        if dl_st in (500, "500", 503, "503") or "server load" in dl_msg.lower():
+                                            _st_api_cooldown_until = time.monotonic() + _ST_API_COOLDOWN_SEC
+                                            logger.warning(
+                                                f"Streamtape API dl overloaded (status={dl_st}, msg={dl_msg}); "
+                                                f"cooling down API for {int(_ST_API_COOLDOWN_SEC)}s."
+                                            )
+                                            break
+            except MediaUnavailableError:
+                raise
+            except Exception as e:
+                logger.warning(f"Streamtape API extraction error: {e}")
+
+            if dead_reason:
+                raise MediaUnavailableError(dead_reason)
 
     # 2. Zero-Config Web Scraper across Streamtape domain mirrors
     input_domain = parsed.netloc.lower().split(":")[0]
@@ -476,6 +541,15 @@ async def resolve_streamtape(url: str) -> dict:
         "videolink", "ideoooolink", "cphdlk", "linko"
     ]
 
+    _DEAD_HTML_MARKERS = (
+        "video not found",
+        "file not found",
+        "was deleted",
+        "been deleted",
+        "no longer available",
+        "file doesn't exist",
+    )
+
     try:
         timeout = aiohttp.ClientTimeout(total=15)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
@@ -483,9 +557,22 @@ async def resolve_streamtape(url: str) -> dict:
                 for target_url in [f"https://{domain}/e/{file_id}", f"https://{domain}/v/{file_id}"]:
                     try:
                         async with session.get(target_url, allow_redirects=True) as response:
+                            if response.status in (404, 410):
+                                logger.warning(f"Streamtape file {file_id} not found / deleted via scraper ({domain}, HTTP {response.status}).")
+                                raise MediaUnavailableError(
+                                    f"Streamtape file {file_id} not found / deleted (HTTP {response.status})"
+                                )
                             if response.status != 200:
                                 continue
                             html = await response.text()
+                            low_html = html.lower()
+                            if "/get_video" not in low_html and any(mk in low_html for mk in _DEAD_HTML_MARKERS):
+                                logger.warning(f"Streamtape file {file_id} marked deleted/missing on {domain}.")
+                                raise MediaUnavailableError(
+                                    f"Streamtape file {file_id} not found / deleted"
+                                )
+                    except MediaUnavailableError:
+                        raise
                     except Exception:
                         continue
 
@@ -544,6 +631,8 @@ async def resolve_streamtape(url: str) -> dict:
                             "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://{domain}/"}
                         }
 
+    except MediaUnavailableError:
+        raise
     except Exception as e:
         logger.debug(f"Streamtape scraper failed for {url}: {e}")
 

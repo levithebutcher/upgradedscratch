@@ -393,6 +393,8 @@ elif PROXIES:
 # ===============================================================
 STREAMTAPE_LOGIN = os.environ.get("STREAMTAPE_LOGIN", "").strip()
 STREAMTAPE_KEY = os.environ.get("STREAMTAPE_KEY", "").strip()
+STREAMTAPE_LOGIN_2 = os.environ.get("STREAMTAPE_LOGIN_2", "").strip()
+STREAMTAPE_KEY_2 = os.environ.get("STREAMTAPE_KEY_2", "").strip()
 LPLAYGO_KEY = os.environ.get("LPLAYGO_KEY", "").strip()
 STREAMFILE_KEY = os.environ.get("STREAMFILE_KEY", "").strip()
 
