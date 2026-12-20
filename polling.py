@@ -519,44 +519,62 @@ async def prefetch_post_details_batch(
     return details_list, errors
 
 
-async def _send_poll_completion_notice(
+def _format_combined_poll_line(res: dict) -> str:
+    label = html.escape(str(res.get("site_label") or res.get("site_key") or "Site"))
+    sent = int(res.get("sent_count") or 0)
+    tot = int(res.get("total_found") or sent)
+    dups = int(res.get("dups_skipped") or 0)
+    d_vids = res.get("direct_videos")
+    d_skip = int(res.get("direct_skipped") or 0)
+    failed = bool(res.get("failed"))
+
+    parts: list[str] = []
+    if sent > 0:
+        parts.append(f"<code>{sent}/{tot}</code> post(s)")
+        if d_vids is not None:
+            skip_txt = f" ({d_skip} skipped)" if d_skip else ""
+            parts.append(f"<code>{d_vids}</code> video(s){skip_txt}")
+    elif failed:
+        parts.append("<code>Error</code>")
+    else:
+        parts.append("<code>0</code> new")
+
+    if dups > 0:
+        parts.append(f"<code>{dups}</code> dup skipped")
+    return f"• {label}: " + " • ".join(parts)
+
+
+async def _send_combined_poll_completion_notice(
     bot: Bot,
     target_chat_id: int | str,
+    site_results: list[dict],
     *,
-    sent_count: int,
-    total_found: int,
-    is_catchup: bool,
-    last_poll_dt,
     run_start,
-    site_label: str = "",
-    dups_skipped: int = 0,
-    direct_videos: int | None = None,
-    direct_skipped: int = 0,
 ) -> None:
-    """New posts deliver hone ke baad minimal quoted summary card General mein bhejein."""
+    """Cycle complete hone par General mein sirf 1 combined summary card bhejein."""
+    if not site_results:
+        return
+    if not any(int(r.get("sent_count") or 0) > 0 or int(r.get("dups_skipped") or 0) > 0 for r in site_results):
+        return
+
+    has_direct = any(r.get("direct_videos") is not None for r in site_results)
+    is_catchup = any(bool(r.get("is_catchup")) for r in site_results)
     tags = []
-    if site_label:
-        tags.append(site_label)
-    if direct_videos is not None:
+    if has_direct:
         tags.append("Direct Mode")
     if is_catchup:
         tags.append("Catch-Up")
     suffix = f" • {' • '.join(tags)}" if tags else ""
-    header = f"✅ <b>Poll Complete{suffix}</b>"
+    lines = [f"✅ <b>Poll Complete{suffix}</b>"]
+    for res in site_results:
+        lines.append(_format_combined_poll_line(res))
 
-    if direct_videos is not None:
-        skip_txt = f" ({direct_skipped} skipped)" if direct_skipped else ""
-        stat_line = f"• Sent: <code>{sent_count}/{total_found}</code> post(s) • <code>{direct_videos}</code> video(s){skip_txt}"
-    else:
-        stat_line = f"• Sent: <code>{sent_count}/{total_found}</code> new post(s)"
-
-    lines = [header, stat_line]
-    if dups_skipped > 0:
-        lines.append(f"• Duplicates skipped: <code>{dups_skipped}</code>")
-    if is_catchup and last_poll_dt is not None:
-        win_start = last_poll_dt.strftime("%d %b %I:%M %p").lstrip("0")
+    catchup_dts = [r.get("last_poll_dt") for r in site_results if r.get("is_catchup") and r.get("last_poll_dt") is not None]
+    if catchup_dts:
+        win_start = min(catchup_dts).strftime("%d %b %I:%M %p").lstrip("0")
         win_end = run_start.strftime("%I:%M %p").lstrip("0")
         lines.append(f"• Window: <code>{win_start} → {win_end} IST</code>")
+
     next_dt = now_ist() + timedelta(seconds=POLL_INTERVAL_SECONDS)
     next_str = next_dt.strftime("%I:%M %p").lstrip("0") + " IST"
     lines.append(f"• Next check: <code>{next_str}</code>")
@@ -573,6 +591,35 @@ async def _send_poll_completion_notice(
 # MAIN POLLING FUNCTION (Single 30-min cycle: DropMMS -> VideMMS24)
 # ===============================================================
 
+def _make_site_poll_result(
+    site_key: str,
+    site_label: str,
+    *,
+    sent_count: int = 0,
+    total_found: int = 0,
+    dups_skipped: int = 0,
+    direct_videos: int | None = None,
+    direct_skipped: int = 0,
+    is_catchup: bool = False,
+    last_poll_dt=None,
+    cancelled: bool = False,
+    failed: bool = False,
+) -> dict:
+    return {
+        "site_key": site_key,
+        "site_label": site_label,
+        "sent_count": int(sent_count),
+        "total_found": int(total_found),
+        "dups_skipped": int(dups_skipped),
+        "direct_videos": direct_videos,
+        "direct_skipped": int(direct_skipped),
+        "is_catchup": bool(is_catchup),
+        "last_poll_dt": last_poll_dt,
+        "cancelled": bool(cancelled),
+        "failed": bool(failed),
+    }
+
+
 async def _poll_single_site(
     bot: Bot,
     target_chat_id: int | str,
@@ -581,13 +628,12 @@ async def _poll_single_site(
     poll_scope: str,
     state: dict,
     run_start,
-) -> tuple[bool, int]:
+) -> dict:
     """
     Poll one site ('dropmms' or 'videmms'):
       - Posts go to that site's Telegram Forum Topic (393 / 391)
-      - Progress & completion notices stay in General (message_thread_id=None)
+      - Progress & combined completion notice stay in General (message_thread_id=None)
       - 2-layer cross-site duplicate filter skips already-sent titles & media IDs
-    Returns: (was_cancelled, dups_skipped)
     """
     site_label = SITE_LABELS.get(site_key, site_key)
     thread_id = _resolve_site_thread_id(target_chat_id, site_key)
@@ -651,7 +697,13 @@ async def _poll_single_site(
                 dups_skipped=dups_skipped,
             )
             logger.info(f"Polling [{site_key}]: no new posts (dups_skipped={dups_skipped}).")
-            return False, dups_skipped
+            return _make_site_poll_result(
+                site_key,
+                site_label,
+                dups_skipped=dups_skipped,
+                is_catchup=is_catchup,
+                last_poll_dt=last_poll_dt,
+            )
 
         logger.info(
             f"Polling [{site_key}]: found {len(new_posts)} new post(s) "
@@ -697,6 +749,7 @@ async def _poll_single_site(
             direct_videos = 0
             direct_skipped = 0
             was_cancelled = False
+            direct_dups = 0
             url_meta: dict[str, tuple[str, list[str]]] = {}
             batches = [
                 new_posts[i : i + _POLL_DIRECT_CHUNK]
@@ -741,6 +794,7 @@ async def _poll_single_site(
                             media_urls = _collect_detail_media_urls(det)
                             if is_duplicate_media_ids(media_urls):
                                 dups_skipped += 1
+                                direct_dups += 1
                                 if d_url:
                                     mark_post_sent(d_url)
                                 logger.info(f"Polling [{site_key}]: skipped cross-site duplicate (media ID) '{d_title}' ({d_url})")
@@ -811,7 +865,7 @@ async def _poll_single_site(
                         pass
 
             duration_s = time.monotonic() - t0
-            actionable_total = max(sent_count, len(new_posts) - ignored_count)
+            actionable_total = max(sent_count, len(new_posts) - ignored_count - direct_dups)
             if was_cancelled:
                 record_poll_result(
                     status="error",
@@ -834,7 +888,18 @@ async def _poll_single_site(
                     )
                 except TelegramError:
                     pass
-                return True, dups_skipped
+                return _make_site_poll_result(
+                    site_key,
+                    site_label,
+                    sent_count=sent_count,
+                    total_found=actionable_total,
+                    dups_skipped=dups_skipped,
+                    direct_videos=direct_videos,
+                    direct_skipped=direct_skipped,
+                    is_catchup=is_catchup,
+                    last_poll_dt=last_poll_dt,
+                    cancelled=True,
+                )
 
             if sent_count == 0 and failed_count > 0:
                 record_poll_result(
@@ -845,7 +910,16 @@ async def _poll_single_site(
                     site_key=site_key,
                     dups_skipped=dups_skipped,
                 )
-                return False, dups_skipped
+                return _make_site_poll_result(
+                    site_key,
+                    site_label,
+                    dups_skipped=dups_skipped,
+                    direct_videos=direct_videos,
+                    direct_skipped=direct_skipped,
+                    is_catchup=is_catchup,
+                    last_poll_dt=last_poll_dt,
+                    failed=True,
+                )
 
             record_poll_result(
                 status="ok",
@@ -855,23 +929,19 @@ async def _poll_single_site(
                 site_key=site_key,
                 dups_skipped=dups_skipped,
             )
-            if sent_count > 0:
-                await _send_poll_completion_notice(
-                    bot,
-                    target_chat_id,
-                    sent_count=sent_count,
-                    total_found=actionable_total,
-                    is_catchup=is_catchup,
-                    last_poll_dt=last_poll_dt,
-                    run_start=run_start,
-                    site_label=site_label,
-                    dups_skipped=dups_skipped,
-                    direct_videos=direct_videos,
-                    direct_skipped=direct_skipped,
-                )
-            elif ignored_count or dups_skipped:
+            if sent_count == 0 and (ignored_count or dups_skipped):
                 logger.info(f"Polling [{site_key}]: ignored={ignored_count}, dups_skipped={dups_skipped}.")
-            return False, dups_skipped
+            return _make_site_poll_result(
+                site_key,
+                site_label,
+                sent_count=sent_count,
+                total_found=actionable_total,
+                dups_skipped=dups_skipped,
+                direct_videos=direct_videos,
+                direct_skipped=direct_skipped,
+                is_catchup=is_catchup,
+                last_poll_dt=last_poll_dt,
+            )
 
         # Mode 1 (Poster)
         update_poll_runtime(stage=f"[{site_label}] Mode-1 posts", total_posts=len(new_posts))
@@ -895,7 +965,14 @@ async def _poll_single_site(
                 site_key=site_key,
                 dups_skipped=dups_skipped,
             )
-            return False, dups_skipped
+            return _make_site_poll_result(
+                site_key,
+                site_label,
+                dups_skipped=dups_skipped,
+                is_catchup=is_catchup,
+                last_poll_dt=last_poll_dt,
+                failed=True,
+            )
 
         record_poll_result(
             status="ok",
@@ -905,21 +982,17 @@ async def _poll_single_site(
             site_key=site_key,
             dups_skipped=dups_skipped,
         )
-        if sent_count > 0:
-            await _send_poll_completion_notice(
-                bot,
-                target_chat_id,
-                sent_count=sent_count,
-                total_found=actionable_total,
-                is_catchup=is_catchup,
-                last_poll_dt=last_poll_dt,
-                run_start=run_start,
-                site_label=site_label,
-                dups_skipped=dups_skipped,
-            )
-        elif ignored_count or dups_skipped:
+        if sent_count == 0 and (ignored_count or dups_skipped):
             logger.info(f"Polling [{site_key}]: ignored={ignored_count}, dups_skipped={dups_skipped}.")
-        return False, dups_skipped
+        return _make_site_poll_result(
+            site_key,
+            site_label,
+            sent_count=sent_count,
+            total_found=actionable_total,
+            dups_skipped=dups_skipped,
+            is_catchup=is_catchup,
+            last_poll_dt=last_poll_dt,
+        )
 
     except Exception as e:
         duration_s = time.monotonic() - t0
@@ -943,7 +1016,14 @@ async def _poll_single_site(
             )
         except TelegramError:
             pass
-        return False, dups_skipped
+        return _make_site_poll_result(
+            site_key,
+            site_label,
+            dups_skipped=dups_skipped,
+            is_catchup=is_catchup,
+            last_poll_dt=last_poll_dt,
+            failed=True,
+        )
 
 
 async def poll_new_posts(context) -> None:
@@ -968,8 +1048,9 @@ async def poll_new_posts(context) -> None:
 
     logger.info("Polling started: checking DropMMS & VideMMS24 sequentially...")
     start_poll_runtime("Checking posts", target_chat_id=target_chat_id)
+    site_results: list[dict] = []
     try:
-        cancelled, _ = await _poll_single_site(
+        dm_res = await _poll_single_site(
             bot,
             target_chat_id,
             site_key="dropmms",
@@ -977,13 +1058,22 @@ async def poll_new_posts(context) -> None:
             state=state,
             run_start=run_start,
         )
-        if not cancelled and VIDEMMS_ENABLED:
-            await _poll_single_site(
+        site_results.append(dm_res)
+        if not dm_res.get("cancelled") and VIDEMMS_ENABLED:
+            vm_res = await _poll_single_site(
                 bot,
                 target_chat_id,
                 site_key="videmms",
                 poll_scope="site",
                 state=state,
+                run_start=run_start,
+            )
+            site_results.append(vm_res)
+        if not any(r.get("cancelled") for r in site_results):
+            await _send_combined_poll_completion_notice(
+                bot,
+                target_chat_id,
+                site_results,
                 run_start=run_start,
             )
     finally:
