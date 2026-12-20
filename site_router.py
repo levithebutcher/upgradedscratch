@@ -1,14 +1,14 @@
 # site_router.py
 # ---------------------------------------------------------------
 # Lightweight multi-site dispatcher routing between:
-#   - "dropmms" -> scraper.py
+#   - "dropmms" -> dropmms_scraper.py
 #   - "videmms" -> videmms_scraper.py
 # ---------------------------------------------------------------
 
 from datetime import datetime
 
 from config import VIDEMMS_ENABLED
-import scraper as _dropmms
+import dropmms_scraper as _dropmms
 import videmms_scraper as _videmms
 from time_filters import FilterSpec
 

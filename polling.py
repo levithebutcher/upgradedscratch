@@ -33,9 +33,11 @@ from config import (
     VIDEMMS_ENABLED,
 )
 from keyboards import build_stop_keyboard
-from scraper import (
+from dropmms_scraper import (
     get_filtered_forum_posts,
     get_post_links_from_forum,
+)
+from scraper_common import (
     download_image_bytes,
     has_post_actionable_content,
 )

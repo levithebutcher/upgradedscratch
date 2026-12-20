@@ -35,7 +35,7 @@ from media_engine.staging import (
     create_staging_job,
     update_staging_post,
 )
-from scraper import download_image_bytes
+from scraper_common import download_image_bytes
 
 logger = logging.getLogger(__name__)
 

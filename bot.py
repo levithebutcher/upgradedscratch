@@ -37,11 +37,11 @@ from config import (
     LOG_LEVEL,
     is_admin,
 )
-from scraper import (
-    has_post_actionable_content,
-    is_topic_url,
+from dropmms_scraper import (
     is_forum_url,
+    is_topic_url,
 )
+from scraper_common import has_post_actionable_content
 from site_router import (
     detect_site_key,
     get_post_details_for_site,

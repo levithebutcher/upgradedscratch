@@ -4,7 +4,7 @@
 #   - Uses /index.php?/ query-style IPS URLs (forums, topics, search)
 #   - Own retry/backoff fetcher (handles transient TLS/curl 35 resets)
 #   - Low default concurrency (2-3 workers) to avoid origin resets
-#   - Reuses shared extraction helpers from scraper.py (no duplicate logic)
+#   - Reuses shared extraction helpers from scraper_common.py (no duplicate logic)
 # ---------------------------------------------------------------
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,7 +26,7 @@ from config import (
     VIDEMMS_BASE_URL,
     VIDEMMS_MIRROR_DOMAINS,
 )
-import scraper as _base
+import scraper_common as _base
 from time_filters import FilterSpec, parse_iso_to_ist, parse_relative_to_ist
 
 logger = logging.getLogger(__name__)

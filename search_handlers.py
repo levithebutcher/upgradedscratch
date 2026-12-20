@@ -49,7 +49,7 @@ from polling import (
     prefetch_post_thumbnail,
     send_formatted_post,
 )
-from scraper import has_post_actionable_content
+from scraper_common import has_post_actionable_content
 from site_router import (
     SITE_LABELS,
     SUPPORTED_SITES,
