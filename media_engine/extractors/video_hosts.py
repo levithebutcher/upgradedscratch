@@ -334,13 +334,22 @@ def sanitize_streamtape_url(raw_url: str, default_domain: str = "streamtape.com"
 
     url = url.replace("\\/", "/").replace("&amp;", "&")
 
-    # Permanent cure for random Streamtape anti-scraper typos on /get_video URLs
-    # (e.g. streamtape.codm, streamtape.comd, strdeamtape.com, streamtaped.com, streamtdape.com)
+    # Permanent cure for random Streamtape anti-scraper typos or leaked path-domains on /get_video URLs
+    # (e.g. streamtape.codm, strdeamtape.com, /strtcdbape.tech/get_video)
     try:
         parsed = urlparse(url)
         host_low = (parsed.hostname or "").lower()
-        if "/get_video" in (parsed.path or "").lower() and host_low and not is_matching_host(host_low, STREAMTAPE_DOMAINS):
-            url = urlunparse(("https", default_domain, parsed.path, parsed.params, parsed.query, parsed.fragment))
+        path_val = parsed.path or ""
+        if "/get_video" in path_val.lower():
+            clean_path = re.sub(
+                r"^/(?:[a-z0-9\-]+\.)+[a-z]{2,10}(?=/get_video\b)",
+                "",
+                path_val,
+                flags=re.IGNORECASE,
+            )
+            if (host_low and not is_matching_host(host_low, STREAMTAPE_DOMAINS)) or clean_path != path_val:
+                target_host = default_domain if (not host_low or not is_matching_host(host_low, STREAMTAPE_DOMAINS)) else host_low
+                url = urlunparse(("https", target_host, clean_path, parsed.params, parsed.query, parsed.fragment))
     except Exception:
         pass
 
@@ -348,16 +357,18 @@ def sanitize_streamtape_url(raw_url: str, default_domain: str = "streamtape.com"
 
 
 def evaluate_streamtape_js(expr: str) -> str:
-    """Evaluates Streamtape string concatenation and .substring() offsets."""
-    pattern = r"['\"]([^'\"]*)['\"](?:\s*\))?(?:\.substring\((\d+)(?:,\s*(\d+))?\))?"
+    """Evaluates Streamtape string concatenation and single or chained .substring() offsets."""
+    token_re = re.compile(
+        r"['\"]([^'\"]*)['\"](?:\s*\))?((?:\s*\.substring\(\s*\d+(?:\s*,\s*\d+)?\s*\))*)"
+    )
+    sub_re = re.compile(r"\.substring\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\)")
     result = []
-    for m in re.finditer(pattern, expr):
+    for m in token_re.finditer(expr):
         s = m.group(1)
-        sub1 = m.group(2)
-        sub2 = m.group(3)
-        if sub1 is not None:
-            start = int(sub1)
-            end = int(sub2) if sub2 is not None else None
+        chain = m.group(2) or ""
+        for sm in sub_re.finditer(chain):
+            start = int(sm.group(1))
+            end = int(sm.group(2)) if sm.group(2) is not None else None
             s = s[start:end] if end is not None else s[start:]
         result.append(s)
     return "".join(result)
@@ -406,6 +417,12 @@ async def resolve_streamtape(url: str) -> dict:
                         result = data.get("result") or {}
                         ticket = result.get("ticket")
                         wait_time = int(result.get("wait_time", 5))
+                        if not ticket:
+                            api_st = data.get("status")
+                            api_msg = data.get("msg") or "no ticket"
+                            logger.warning(
+                                f"Streamtape API ticket unavailable for {file_id} (status={api_st}, msg={api_msg}); falling back to scraper."
+                            )
                         if ticket:
                             # Respect wait_time + 1s buffer for ticket activation
                             await asyncio.sleep(wait_time + 1)
@@ -455,8 +472,8 @@ async def resolve_streamtape(url: str) -> dict:
     }
 
     elem_ids = [
-        "robotlink", "ideoolink", "norobotlink", "videolink",
-        "ideoooolink", "cphdlk", "linko", "botlink"
+        "robotlink", "botlink", "ideoolink", "norobotlink",
+        "videolink", "ideoooolink", "cphdlk", "linko"
     ]
 
     try:
@@ -485,7 +502,7 @@ async def resolve_streamtape(url: str) -> dict:
                                 "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://{domain}/"}
                             }
 
-                    # B. Check script innerHTML assignments for known element IDs
+                    # B. Prefer dynamic JS innerHTML assignments first (static <div> values hold decoy "...cde" tokens)
                     stream_url = None
                     for eid in elem_ids:
                         assign_match = re.search(
@@ -495,23 +512,27 @@ async def resolve_streamtape(url: str) -> dict:
                         if assign_match:
                             expr = assign_match.group(1)
                             evaluated = evaluate_streamtape_js(expr)
-                            if "/get_video" in evaluated:
-                                stream_url = evaluated
-                                break
+                            if "/get_video?" in evaluated:
+                                cand_url = sanitize_streamtape_url(evaluated, default_domain=domain)
+                                if urlparse(cand_url).path.rstrip("/") == "/get_video":
+                                    stream_url = cand_url
+                                    break
 
-                        # Check static div contents <div id="videolink">...</div>
-                        tag_match = re.search(r"id=['\"]" + eid + r"['\"][^>]*>([^<]+)</div>", html)
-                        if tag_match:
-                            text = tag_match.group(1).strip()
-                            if "/get_video" in text:
-                                stream_url = text
-                                break
+                    if not stream_url:
+                        # Static div fallback (only if dynamic JS expressions were absent/invalid)
+                        for eid in elem_ids:
+                            tag_match = re.search(r"id=['\"]" + eid + r"['\"][^>]*>([^<]+)</div>", html)
+                            if tag_match:
+                                text = tag_match.group(1).strip()
+                                if "/get_video?" in text:
+                                    stream_url = sanitize_streamtape_url(text, default_domain=domain)
+                                    break
 
                     if not stream_url:
                         # C. Broad /get_video regex fallback
                         match = re.search(r"['\"]((?:https?:)?//[^\s'\"]+/get_video\?[^'\"]+)['\"]", html)
                         if match:
-                            stream_url = match.group(1)
+                            stream_url = sanitize_streamtape_url(match.group(1), default_domain=domain)
 
                     if stream_url:
                         clean_direct = sanitize_streamtape_url(stream_url, default_domain=domain)
