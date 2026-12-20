@@ -1366,7 +1366,7 @@ def _extract_card_timestamp_ist(container):
 
 
 def _extract_card_thumb_url(card, resolved_url: str) -> str | None:
-    """Extract forum grid card poster (.tthumbGridview_img data-background-src or inline style) as fallback."""
+    """Extract forum grid card poster (.tthumbGridview_img or VideMMS .tthumb_gal_item_img img) as fallback."""
     if not card:
         return None
     thumb_div = card.select_one(".tthumbGridview_img")
@@ -1376,6 +1376,11 @@ def _extract_card_thumb_url(card, resolved_url: str) -> str | None:
             style = str(thumb_div.get("style") or "")
             m = re.search(r"url\(['\"]?([^'\")]+)", style)
             raw = m.group(1).strip() if m else ""
+        if raw and _is_valid_thumb_url(raw):
+            return _clean_highres_image_url(urljoin(resolved_url, raw))
+    gal_img = card.select_one(".tthumb_gal_item_img img")
+    if gal_img:
+        raw = (gal_img.get("data-src") or gal_img.get("src") or "").strip()
         if raw and _is_valid_thumb_url(raw):
             return _clean_highres_image_url(urljoin(resolved_url, raw))
     return None

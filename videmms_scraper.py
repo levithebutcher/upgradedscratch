@@ -166,7 +166,11 @@ def _extract_videmms_forum_items(soup: BeautifulSoup, resolved_url: str) -> list
     items: list[dict] = []
     seen: set[str] = set()
 
-    cards = soup.select("div.tthumb_grid_item")
+    cards = (
+        soup.select("div.tthumb_gal_item")
+        or soup.select("div.tthumb_gal_border")
+        or soup.select("div.tthumb_grid_item")
+    )
     if not cards:
         cards = soup.find_all(
             ["li", "div", "article", "tr"],
@@ -227,7 +231,14 @@ def _extract_videmms_forum_items(soup: BeautifulSoup, resolved_url: str) -> list
         ckey = _videmms_cache_key(clean_url)
         cand_title = _base._extract_candidate_title(a)
         if ckey not in by_key:
-            parent_card = a.find_parent(["li", "div", "article", "tr"])
+            parent_card = a.find_parent(class_=re.compile(r"tthumb_gal_item|tthumb_gal_border|tthumb_grid_item|ipsDataItem", re.I))
+            if parent_card is None:
+                cur = a.parent
+                while cur is not None and getattr(cur, "name", "") not in ("ol", "ul", "main", "body", "[document]"):
+                    if cur.find("time"):
+                        parent_card = cur
+                        break
+                    cur = cur.parent
             by_key[ckey] = {
                 "title": cand_title or "Untitled Post",
                 "url": clean_url,
@@ -566,13 +577,61 @@ def get_videmms_filtered_forum_posts(
         return {"posts": [], "pages_scanned": pages_fetched, "truncated": False, "cancelled": False}
 
     total_pages = _base._extract_total_pages(p1_soup)
-    end_scan_page = min(total_pages, max_pages) if total_pages is not None else max_pages
+    start_page = 1
 
-    for page in range(1, end_scan_page + 1):
+    # Binary search jump when page 1's non-pinned posts are all newer than end_dt
+    p1_oldest = _base._page_oldest_dt(p1_items)
+    if (
+        filter_spec.kind not in ("latest_n", "search")
+        and filter_spec.end_dt is not None
+        and total_pages is not None
+        and total_pages > 1
+        and p1_oldest is not None
+        and p1_oldest > filter_spec.end_dt
+    ):
+        for item in p1_items:
+            ckey = _videmms_cache_key(item["url"])
+            if item["is_pinned"] and ckey not in seen and filter_spec.matches(item["dt_ist"], title=item.get("title")):
+                seen.add(ckey)
+                matched.append(item)
+
+        lo, hi = 2, total_pages
+        best_page = total_pages
+        while lo <= hi:
+            if cancel_check and cancel_check():
+                cancelled = True
+                break
+            mid = (lo + hi) // 2
+            _report(mid, total_pages)
+            mid_items, _ = _get_page(mid)
+            mid_oldest = _base._page_oldest_dt(mid_items)
+            if mid_oldest is None:
+                hi = mid - 1
+                continue
+            if mid_oldest > filter_spec.end_dt:
+                lo = mid + 1
+            else:
+                best_page = mid
+                hi = mid - 1
+
+        if cancelled:
+            return {"posts": matched, "pages_scanned": pages_fetched, "truncated": False, "cancelled": True}
+
+        last_oldest = _base._page_oldest_dt(page_cache.get(best_page, []))
+        if best_page == total_pages and last_oldest is not None and last_oldest > filter_spec.end_dt:
+            return {"posts": matched, "pages_scanned": pages_fetched, "truncated": False, "cancelled": False}
+
+        start_page = best_page
+
+    end_scan_page = start_page + max_pages - 1
+    if total_pages is not None:
+        end_scan_page = min(total_pages, end_scan_page)
+
+    for page in range(start_page, end_scan_page + 1):
         if cancel_check and cancel_check():
             cancelled = True
             break
-        if page > 1:
+        if page != start_page or start_page > 1:
             _report(page, end_scan_page)
         items, _ = _get_page(page)
         if not items:
