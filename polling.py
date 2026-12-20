@@ -840,6 +840,8 @@ async def _poll_single_site(
                             on_post_done=_on_done,
                             on_post_ignore=lambda u: mark_post_sent(u),
                             on_status_update=on_poll_stage,
+                            skip_related_fn=is_post_sent,
+                            on_related_done=mark_post_sent,
                             post_offset=dispatched_offset,
                             overall_total=batch_overall,
                             inter_video_delay=_adaptive_post_delay(batch_overall),

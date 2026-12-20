@@ -639,10 +639,38 @@ def _normalize_related_topic_url(candidate_url: str, post_url: str) -> tuple[str
     return tid, live_url
 
 
+def _extract_related_topics_from_node(
+    clean_node: BeautifulSoup,
+    post_url: str,
+    seen_topic_ids: set[str],
+    related_topics: list[dict],
+) -> None:
+    """Append deduplicated site topic links (<a> or raw text) from a blockquote-stripped node."""
+    for a in clean_node.find_all("a", href=True):
+        tid, norm_url = _normalize_related_topic_url(a.get("href", ""), post_url)
+        if tid and norm_url and tid not in seen_topic_ids:
+            seen_topic_ids.add(tid)
+            related_topics.append({"id": tid, "url": norm_url, "label": f"Topic #{tid}"})
+
+    plain_chunks = [
+        str(txt_node)
+        for txt_node in clean_node.find_all(string=True)
+        if not txt_node.find_parent(("a", "script", "style"))
+    ]
+    for match in _URL_TEXT_RE.findall(" ".join(plain_chunks)):
+        tid, norm_url = _normalize_related_topic_url(match, post_url)
+        if tid and norm_url and tid not in seen_topic_ids:
+            seen_topic_ids.add(tid)
+            related_topics.append({"id": tid, "url": norm_url, "label": f"Topic #{tid}"})
+
+
 def _extract_comment_extras(
     reply_nodes: list,
     post_url: str,
     main_seen_keys: set[str],
+    *,
+    seen_topic_ids: set[str] | None = None,
+    related_topics: list[dict] | None = None,
 ) -> tuple[dict, list[dict]]:
     """
     Page-1 non-quoted reply comments se:
@@ -651,8 +679,8 @@ def _extract_comment_extras(
     """
     comment_grouped: dict[str, list[str]] = {}
     seen_stream_keys: set[str] = set(main_seen_keys or ())
-    related_topics: list[dict] = []
-    seen_topic_ids: set[str] = set()
+    rel_out: list[dict] = related_topics if related_topics is not None else []
+    seen_tids: set[str] = seen_topic_ids if seen_topic_ids is not None else set()
 
     for node in (reply_nodes or [])[:25]:
         clean_node = BeautifulSoup(str(node), "lxml")
@@ -668,40 +696,39 @@ def _extract_comment_extras(
                 if u not in comment_grouped[prov]:
                     comment_grouped[prov].append(u)
 
-        for a in clean_node.find_all("a", href=True):
-            tid, norm_url = _normalize_related_topic_url(a.get("href", ""), post_url)
-            if tid and norm_url and tid not in seen_topic_ids:
-                seen_topic_ids.add(tid)
-                related_topics.append({"id": tid, "url": norm_url, "label": f"Topic #{tid}"})
+        _extract_related_topics_from_node(clean_node, post_url, seen_tids, rel_out)
 
-        plain_chunks = [
-            str(txt_node)
-            for txt_node in clean_node.find_all(string=True)
-            if not txt_node.find_parent(("a", "script", "style"))
-        ]
-        for match in _URL_TEXT_RE.findall(" ".join(plain_chunks)):
-            tid, norm_url = _normalize_related_topic_url(match, post_url)
-            if tid and norm_url and tid not in seen_topic_ids:
-                seen_topic_ids.add(tid)
-                related_topics.append({"id": tid, "url": norm_url, "label": f"Topic #{tid}"})
-
-    return comment_grouped, related_topics
+    return comment_grouped, rel_out
 
 
 def _extract_streaming_links(soup: BeautifulSoup, post_url: str) -> tuple[dict, list[dict], dict, list[dict]]:
     """
-    Post page se main streaming links + multi-section groups + page-1 comment extras nikaalein.
+    Post page se main streaming links + multi-section groups + main/comment related topics nikaalein.
     Returns: (all_grouped, video_sections, comment_all_grouped, related_topics)
     """
     comments = soup.find_all("div", attrs={"data-role": "commentContent"})
     if comments:
         grouped, sections, main_seen_keys = _extract_links_from_scope(comments[0], post_url)
-        comment_grouped, related_topics = _extract_comment_extras(comments[1:], post_url, main_seen_keys)
+        related_topics: list[dict] = []
+        seen_topic_ids: set[str] = set()
+        first_clean = BeautifulSoup(str(comments[0]), "lxml")
+        for bq in first_clean.find_all("blockquote"):
+            bq.decompose()
+        _extract_related_topics_from_node(first_clean, post_url, seen_topic_ids, related_topics)
+        comment_grouped, related_topics = _extract_comment_extras(
+            comments[1:],
+            post_url,
+            main_seen_keys,
+            seen_topic_ids=seen_topic_ids,
+            related_topics=related_topics,
+        )
         return grouped, sections, comment_grouped, related_topics
 
     main_scope = soup.find("main") or soup.find("div", id="ipsLayout_mainArea") or soup
     grouped, sections, _ = _extract_links_from_scope(main_scope, post_url)
-    return grouped, sections, {}, []
+    related_topics = []
+    _extract_related_topics_from_node(main_scope, post_url, set(), related_topics)
+    return grouped, sections, {}, related_topics
 
 
 def has_post_actionable_content(details: dict | None) -> bool:

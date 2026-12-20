@@ -53,13 +53,26 @@ def build_direct_caption(
     skipped_notes: list[tuple[int, str]] | None = None,
     caption_badge: str = "",
 ) -> str:
-    """Build minimal clean quoted caption for delivered video (with optional badge, related links, and missing note)."""
-    rel_line = format_related_topics_block(post.get("related_topics") or [], compact=True)
+    """Build minimal clean quoted caption for delivered video (with optional badge, related/attached links, and missing note)."""
+    attached_from_id = str(post.get("attached_from_id") or "").strip()
+    attached_from_url = str(post.get("attached_from_url") or "").strip()
+    rel_line = (
+        ""
+        if attached_from_id
+        else format_related_topics_block(post.get("related_topics") or [], compact=True)
+    )
+    attached_line = (
+        f"📎 <b>Attached Topic</b> (from #{html.escape(attached_from_id)})"
+        if attached_from_id
+        else ""
+    )
     extra_reserve = 0
     if skipped_notes:
         extra_reserve += 110
     if caption_badge:
         extra_reserve += len(caption_badge) + 8
+    if attached_line:
+        extra_reserve += len(attached_line) + 24
     if rel_line:
         extra_reserve += len(rel_line) + 8
     max_hdr = max(180, 880 - extra_reserve)
@@ -67,10 +80,17 @@ def build_direct_caption(
     lines = [header]
     if caption_badge:
         lines.append(f"\n{caption_badge}")
+    if attached_line:
+        lines.append(f"\n{attached_line}")
     if total_parts > 1:
         lines.append(f"\n🎬 <b>Part {part_idx}/{total_parts}</b>")
     post_url = post.get("post_url") or ""
-    if post_url:
+    if attached_from_url and post_url:
+        lines.append(
+            f'\n🔗 <a href="{html.escape(attached_from_url)}">Related Topic</a>'
+            f' • <a href="{html.escape(post_url)}">Original Post</a>'
+        )
+    elif post_url:
         lines.append(f'\n🔗 <a href="{html.escape(post_url)}">Original Post</a>')
     if rel_line:
         lines.append(f"\n{rel_line}")

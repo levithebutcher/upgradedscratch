@@ -11,6 +11,7 @@ import asyncio
 import html
 import logging
 from pathlib import Path
+import re
 import time
 from typing import Callable
 
@@ -31,8 +32,10 @@ from media_engine.media_prep import (
 from media_engine.mtproto_uploader import upload_video_group_hybrid
 from media_engine.splitter import SAFE_SPLIT_LIMIT_BYTES, split_video_file
 from media_engine.staging import (
+    build_video_slots,
     cleanup_staging_job,
     create_staging_job,
+    order_priority_groups,
     update_staging_post,
 )
 from scraper_common import download_image_bytes
@@ -44,6 +47,26 @@ _LINK_CONCURRENCY = 4
 _EXTRACT_CONCURRENCY = 8
 _PIPELINE_LOOKAHEAD = 2
 _ALBUM_HEARTBEAT_INTERVAL = 6.0
+_MAX_RELATED_TOPICS_PER_POST = 5
+_TOPIC_ID_RE = re.compile(r"/topic/(\d+)")
+
+
+def _extract_topic_id(url: str) -> str:
+    m = _TOPIC_ID_RE.search(str(url or ""))
+    return m.group(1) if m else ""
+
+
+def _is_smaller_fallback_blocked(base_ok: int, base_total: int, cand_total: int) -> bool:
+    """
+    Prevent a shorter-count fallback (e.g. 1-link merged video) from replacing a mostly
+    healthy multi-part provider (e.g. 8/9 alive Streamtape clips).
+    """
+    return (
+        base_total >= 2
+        and cand_total < base_total
+        and base_ok >= 2
+        and (base_ok / base_total) >= 0.7
+    )
 
 
 def _fmt_bytes(n: int | float) -> str:
@@ -911,6 +934,12 @@ async def _prepare_first_post_chunk(
             cand_slice = list(enumerate(cand_grp["links"][:10], 1))
             if not cand_slice:
                 continue
+            if _is_smaller_fallback_blocked(best_ok, len(best_slice), len(cand_slice)):
+                logger.info(
+                    f"Skipping shorter fallback {cand_grp['provider']} ({len(cand_slice)} link(s)) "
+                    f"because {groups[best_g_idx]['provider']} is mostly alive ({best_ok}/{len(best_slice)})."
+                )
+                continue
 
             if ui_enabled[0]:
                 await card.set_text(
@@ -1046,6 +1075,8 @@ async def run_direct_job(
     on_post_ignore: Callable[[str], None] | None = None,
     on_status_update: Callable[[str, str, int, int], None] | None = None,
     should_yield_fn: Callable[[], bool] | None = None,
+    skip_related_fn: Callable[[str], bool] | None = None,
+    on_related_done: Callable[[str], None] | None = None,
     post_offset: int = 0,
     overall_total: int | None = None,
     inter_video_delay: float = 0.5,
@@ -1053,13 +1084,17 @@ async def run_direct_job(
 ) -> dict:
     """
     Execute Mode 2 server-side pipeline using local temp staging (zero link cards in chat).
-    Features multi-link concurrency, 6s album heartbeats, lookahead pipelining, and polling yield.
+    Features multi-link concurrency, 6s album heartbeats, lookahead pipelining, 1-hop related
+    topic downloads, and polling yield.
     """
     job = create_staging_job(chat_id, post_details_list, priority, label=label)
     posts = job["posts"]
     job_dir = Path(job["job_dir"])
     total_posts = len(posts)
     disp_total = int(overall_total) if overall_total is not None else total_posts
+    job_seen_topic_ids: set[str] = {
+        tid for tid in (_extract_topic_id(p.get("post_url", "")) for p in posts) if tid
+    }
 
     card = ProgressCard(
         bot,
@@ -1161,30 +1196,19 @@ async def run_direct_job(
             comment_groups = post.get("comment_priority_groups") or []
             related_topics = post.get("related_topics") or []
 
-            if not prep.get("has_groups") and not comment_groups:
-                if related_topics:
-                    update_staging_post(job, p_idx, "done")
-                    posts_succeeded += 1
-                    p_url = post.get("post_url", "")
-                    succeeded_urls.append(p_url)
-                    await _send_notice(bot, chat_id, format_related_topics_card(post), message_thread_id=message_thread_id)
-                    if on_post_done:
-                        res_cb = on_post_done(p_url, 0, 0)
-                        if asyncio.iscoroutine(res_cb):
-                            await res_cb
-                else:
-                    update_staging_post(job, p_idx, "ignored")
-                    posts_ignored += 1
-                    p_url = post.get("post_url", "")
-                    logger.info(f"Silently ignoring post without supported links: {p_url}")
-                    if on_post_ignore:
-                        res_ign = on_post_ignore(p_url)
-                        if asyncio.iscoroutine(res_ign):
-                            await res_ign
-                    elif on_post_skip:
-                        res_skip = on_post_skip(p_url)
-                        if asyncio.iscoroutine(res_skip):
-                            await res_skip
+            if not prep.get("has_groups") and not comment_groups and not related_topics:
+                update_staging_post(job, p_idx, "ignored")
+                posts_ignored += 1
+                p_url = post.get("post_url", "")
+                logger.info(f"Silently ignoring post without supported links: {p_url}")
+                if on_post_ignore:
+                    res_ign = on_post_ignore(p_url)
+                    if asyncio.iscoroutine(res_ign):
+                        await res_ign
+                elif on_post_skip:
+                    res_skip = on_post_skip(p_url)
+                    if asyncio.iscoroutine(res_skip):
+                        await res_skip
                 remove_path(post_dir)
                 if _should_yield_now(p_idx):
                     yielded = True
@@ -1448,7 +1472,7 @@ async def run_direct_job(
                     prep,
                     post_dir,
                     caption_badge="",
-                    allow_lookahead=(not comment_groups),
+                    allow_lookahead=(not comment_groups and not related_topics),
                 )
                 post_uploaded_count += main_up
                 if main_err:
@@ -1479,12 +1503,112 @@ async def run_direct_job(
                         c_prep,
                         c_dir,
                         caption_badge="💬 <b>Commented Videos</b>",
-                        allow_lookahead=True,
+                        allow_lookahead=(not related_topics),
                     )
                     post_uploaded_count += c_up
                     if c_up == 0 and c_err and post_uploaded_count == 0:
                         last_group_error = c_err
                 remove_path(c_dir)
+
+            if related_topics and not post_cancelled:
+                from site_router import get_post_details_for_site
+
+                parent_url = post.get("post_url") or ""
+                parent_tid = _extract_topic_id(parent_url) or "post"
+                skipped_attached_notes: list[str] = []
+                for rt in related_topics[:_MAX_RELATED_TOPICS_PER_POST]:
+                    if cancel_check and cancel_check():
+                        cancel_event.set()
+                        post_cancelled = True
+                        break
+                    rt_url = str(rt.get("url") or "").strip()
+                    rt_id = str(rt.get("id") or _extract_topic_id(rt_url) or "").strip()
+                    if not rt_url or not rt_id or rt_id in job_seen_topic_ids:
+                        continue
+                    if skip_related_fn and skip_related_fn(rt_url):
+                        logger.info(f"Skipping already-sent attached topic #{rt_id}: {rt_url}")
+                        job_seen_topic_ids.add(rt_id)
+                        continue
+                    job_seen_topic_ids.add(rt_id)
+                    try:
+                        rt_det = await asyncio.to_thread(
+                            get_post_details_for_site,
+                            rt_url,
+                            priority=priority,
+                        )
+                    except Exception as rte:
+                        reason = _short_reason(rte)
+                        logger.info(f"Attached topic #{rt_id} skipped ({reason}): {rt_url}")
+                        skipped_attached_notes.append(
+                            f"⚠️ Attached Topic #{html.escape(rt_id)} skipped (<code>{html.escape(reason[:80])}</code>)"
+                        )
+                        continue
+
+                    rt_groups = order_priority_groups(rt_det.get("all_grouped") or {}, priority)
+                    if not rt_groups:
+                        logger.info(f"Attached topic #{rt_id} has no supported links: {rt_url}")
+                        skipped_attached_notes.append(
+                            f"⚠️ Attached Topic #{html.escape(rt_id)} skipped (no supported links)"
+                        )
+                        continue
+
+                    rt_dt = rt_det.get("dt_ist")
+                    rt_post = {
+                        "title": rt_det.get("title") or f"Topic #{rt_id}",
+                        "post_url": rt_det.get("post_url") or rt_url,
+                        "forum_name": rt_det.get("forum_name") or post.get("forum_name"),
+                        "date_str": rt_det.get("date_str") or (rt_dt.strftime("%d %b %Y") if rt_dt else None),
+                        "time_str": rt_det.get("time_str") or ((rt_dt.strftime("%I:%M %p").lstrip("0") + " IST") if rt_dt else None),
+                        "thumbnail": rt_det.get("thumbnail"),
+                        "thumbnail_candidates": list(rt_det.get("thumbnail_candidates") or []),
+                        "priority_groups": rt_groups,
+                        "video_slots": build_video_slots(rt_det, priority),
+                        "comment_priority_groups": [],
+                        "related_topics": [],
+                        "attached_from_id": parent_tid,
+                        "attached_from_url": parent_url,
+                    }
+                    rt_dir = post_dir / f"rel_{rt_id}"
+                    rt_prep = await _prepare_first_post_chunk(
+                        card,
+                        rt_post,
+                        rt_dir,
+                        post_num=post_num,
+                        total_posts=disp_total,
+                        cancel_event=cancel_event,
+                        ui_enabled=[True],
+                    )
+                    if rt_prep.get("cancelled") or cancel_event.is_set():
+                        remove_path(rt_dir)
+                        post_cancelled = True
+                        break
+                    if rt_prep.get("has_groups"):
+                        rt_up, rt_err = await _deliver_and_finish_prep(
+                            rt_post,
+                            rt_prep,
+                            rt_dir,
+                            caption_badge="",
+                            allow_lookahead=False,
+                        )
+                        if rt_up > 0:
+                            post_uploaded_count += rt_up
+                            if on_related_done:
+                                res_rd = on_related_done(rt_post["post_url"])
+                                if asyncio.iscoroutine(res_rd):
+                                    await res_rd
+                        elif rt_err:
+                            skipped_attached_notes.append(
+                                f"⚠️ Attached Topic #{html.escape(rt_id)} skipped (<code>{html.escape(_short_reason(Exception(rt_err))[:80])}</code>)"
+                            )
+                    remove_path(rt_dir)
+
+                if skipped_attached_notes and not post_cancelled:
+                    await _send_notice(
+                        bot,
+                        chat_id,
+                        "<blockquote>" + "\n".join(skipped_attached_notes) + "</blockquote>",
+                        message_thread_id=message_thread_id,
+                    )
 
             remove_path(post_dir)
 

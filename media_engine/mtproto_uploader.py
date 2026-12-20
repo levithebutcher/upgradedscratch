@@ -122,6 +122,31 @@ def _configure_pyrogram_timeouts() -> None:
         pass
 
 
+_pyrogram_shadow_checked = False
+
+
+def _warn_if_pyrogram_shadowed() -> None:
+    """Detect stale kurigram pyrogram/utils/ package directory shadowing wzgram's pyrogram/utils.py."""
+    global _pyrogram_shadow_checked
+    if _pyrogram_shadow_checked:
+        return
+    _pyrogram_shadow_checked = True
+    try:
+        import pyrogram.utils as _pu
+
+        mod_file = Path(getattr(_pu, "__file__", "") or "")
+        if mod_file.name == "__init__.py":
+            logger.error(
+                "STALE KURIGRAM DETECTED: '%s' is shadowing wzgram's pyrogram/utils.py! "
+                "This causes BufferedReader upload crashes and slow Telethon fallback. "
+                "Run: pip uninstall -y kurigram tgcrypto wzgram && delete site-packages/pyrogram && "
+                "pip install -r requirements.txt && restart runtime.",
+                mod_file,
+            )
+    except Exception:
+        pass
+
+
 def _patch_pyrogram_initial_dc(app, target_dc: int = TELEGRAM_DC_ID) -> None:
     """Initialize empty MTProto session directly on target DC (avoids DC2->DC5 churn)."""
     orig_load_session = app.load_session
@@ -152,6 +177,11 @@ def _patch_pyrogram_initial_dc(app, target_dc: int = TELEGRAM_DC_ID) -> None:
             await app.storage.user_id(None)
             await app.storage.is_bot(None)
         else:
+            # Close first so orig_load_session()'s own storage.open() does not double-lock .session.lock
+            try:
+                await app.storage.close()
+            except Exception:
+                pass
             await orig_load_session()
 
     app.load_session = custom_load_session
@@ -232,6 +262,7 @@ async def get_mtproto_client():
 
         from pyrogram import Client, enums
 
+        _warn_if_pyrogram_shadowed()
         sdir = _session_dir()
         raw_kwargs = dict(
             name="butcher_mtproto",
