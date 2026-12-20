@@ -613,8 +613,6 @@ _CF_CDN_MARKERS = (
     "tnmr.org", "streambucket", "mystor", "lplaygo",
     "lulustream", "cdn1.site", "pondr.org", "luluvdo", "luluvideo",
 )
-_NRE_MISSING_WARNED = False
-_NRE_DISABLED = False
 
 
 def _is_permanent_download_error(exc: Exception) -> bool:
@@ -896,115 +894,6 @@ async def _download_m3u8_via_ytdlp(
         return False
 
 
-async def _download_m3u8_via_n_m3u8dl_re(
-    m3u8_url: str,
-    target_path: Path,
-    headers: dict = None,
-    progress_callback=None,
-    cancel_event: asyncio.Event = None,
-) -> bool:
-    """Blazing-fast C#/.NET HLS downloader via N_m3u8DL-RE CLI when installed on system PATH."""
-    global _NRE_MISSING_WARNED, _NRE_DISABLED
-    if _NRE_DISABLED:
-        return False
-
-    exe = shutil.which("N_m3u8DL-RE")
-    if not exe:
-        if not _NRE_MISSING_WARNED:
-            _NRE_MISSING_WARNED = True
-            logger.info("N_m3u8DL-RE binary not found on PATH; using yt-dlp native HLS engine.")
-        return False
-
-    work_dir = target_path.parent / f".nre_{target_path.stem}_{int(time.time() * 1000) % 10000}"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    save_name = target_path.stem
-
-    cmd = [
-        exe,
-        m3u8_url,
-        "--save-dir", str(work_dir),
-        "--tmp-dir", str(work_dir),
-        "--save-name", save_name,
-        "--thread-count", "16",
-        "--download-retry-count", "2",
-        "--auto-select",
-        "--no-log",
-        "-M", "format=mp4",
-    ]
-    for k, v in (headers or {}).items():
-        if k and v:
-            cmd.extend(["-H", f"{k}: {v}"])
-
-    proc = None
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        while proc.returncode is None:
-            if cancel_event and cancel_event.is_set():
-                proc.kill()
-                raise asyncio.CancelledError("N_m3u8DL-RE cancelled by user")
-            if progress_callback:
-                cur_bytes = sum(
-                    f.stat().st_size for f in work_dir.rglob("*") if f.is_file()
-                )
-                if cur_bytes > 0:
-                    try:
-                        res = progress_callback(cur_bytes, 0)
-                        if asyncio.iscoroutine(res):
-                            await res
-                    except Exception:
-                        pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                pass
-
-        if proc.returncode != 0:
-            err_b = await proc.stderr.read() if proc.stderr else b""
-            err_txt = err_b.decode("utf-8", errors="ignore")[-250:].strip()
-            if proc.returncode < 0 or proc.returncode >= 126:
-                _NRE_DISABLED = True
-                logger.warning(
-                    f"N_m3u8DL-RE crashed fatally (exit {proc.returncode}) on {target_path.name}; "
-                    "disabling N_m3u8DL-RE for this session and using yt-dlp native HLS."
-                )
-            else:
-                logger.warning(
-                    f"N_m3u8DL-RE exited {proc.returncode} ({target_path.name})"
-                    + (f": {err_txt}" if err_txt else "")
-                    + "; falling back to yt-dlp."
-                )
-            return False
-
-        candidates = sorted(
-            [f for f in work_dir.glob("*.mp4") if f.is_file() and f.stat().st_size > 0],
-            key=lambda p: p.stat().st_size,
-            reverse=True,
-        )
-        if not candidates:
-            logger.warning(f"N_m3u8DL-RE produced no MP4 output ({target_path.name}); falling back to yt-dlp.")
-            return False
-        shutil.move(str(candidates[0]), str(target_path))
-        return target_path.exists() and target_path.stat().st_size > 0
-    except asyncio.CancelledError:
-        if proc is not None and proc.returncode is None:
-            proc.kill()
-        target_path.unlink(missing_ok=True)
-        raise
-    except OSError as e:
-        _NRE_DISABLED = True
-        logger.warning(f"N_m3u8DL-RE binary failed to launch ({e}); disabling for this session.")
-        return False
-    except Exception as e:
-        logger.warning(f"N_m3u8DL-RE failed ({target_path.name}): {e}; falling back to yt-dlp.")
-        return False
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
-
-
 async def download_m3u8_stream(
     m3u8_url: str,
     target_path: Path,
@@ -1013,7 +902,7 @@ async def download_m3u8_stream(
     cancel_event: asyncio.Event = None
 ) -> Path:
     """
-    Downloads and remuxes an HLS .m3u8 stream into an MP4 file using N_m3u8DL-RE / yt-dlp / curl_cffi / ffmpeg.
+    Downloads and remuxes an HLS .m3u8 stream into an MP4 file using yt-dlp / curl_cffi / ffmpeg.
     """
     if not check_free_disk_space():
         raise RuntimeError("Insufficient disk space on host machine.")
@@ -1033,15 +922,6 @@ async def download_m3u8_stream(
     header_str = "\r\n".join(header_lines) + "\r\n"
 
     is_cf_cdn = any(cdn in m3u8_url.lower() for cdn in _CF_CDN_MARKERS)
-
-    # 0. Blazing-Fast N_m3u8DL-RE HLS Engine (skip TLS-strict Cloudflare WAF CDNs; go straight to Chrome TLS yt-dlp)
-    if not is_cf_cdn:
-        nre_success = await _download_m3u8_via_n_m3u8dl_re(
-            m3u8_url, target_path, clean_headers, progress_callback, cancel_event
-        )
-        if nre_success and target_path.exists() and target_path.stat().st_size > 0:
-            logger.info(f"HLS stream downloaded via N_m3u8DL-RE (16 threads): {target_path.name}")
-            return target_path
 
     # 1. Primary HLS Strategy (fast concurrent Chrome TLS impersonation + native AES-128 + disguised segment support)
     yt_success = await _download_m3u8_via_ytdlp(
