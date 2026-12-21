@@ -114,8 +114,16 @@ VIDEMMS_MIRROR_DOMAINS = [
     "videmms24.com",
 ]
 VIDEMMS_BASE_URL = (os.environ.get("VIDEMMS_BASE_URL") or "https://videmms24.com").strip().rstrip("/")
-ALL_SITE_DOMAINS = SITE_DOMAINS + VIDEMMS_MIRROR_DOMAINS
 VIDEMMS_ENABLED = os.environ.get("VIDEMMS_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+# Third IPS site: MMSTown
+MMSTOWN_MIRROR_DOMAINS = [
+    "mmstown.com",
+]
+MMSTOWN_BASE_URL = (os.environ.get("MMSTOWN_BASE_URL") or "https://mmstown.com").strip().rstrip("/")
+MMSTOWN_ENABLED = os.environ.get("MMSTOWN_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+ALL_SITE_DOMAINS = SITE_DOMAINS + VIDEMMS_MIRROR_DOMAINS + MMSTOWN_MIRROR_DOMAINS
 
 # Forum page / post page ke URL patterns
 TOPIC_URL_PATTERN = "/topic/"        # Post ka URL isme hota hai
@@ -345,6 +353,7 @@ POLL_TARGET_CHAT_ID = ENV_POLL_TARGET_CHAT_ID or (
 POLL_FORUM_CHAT_ID = os.environ.get("POLL_FORUM_CHAT_ID", "-1005987527187").strip()
 POLL_DROPMMS_THREAD_ID = _parse_int(os.environ.get("POLL_DROPMMS_THREAD_ID"), 393)
 POLL_VIDEMMS_THREAD_ID = _parse_int(os.environ.get("POLL_VIDEMMS_THREAD_ID"), 391)
+POLL_MMSTOWN_THREAD_ID = _parse_int(os.environ.get("POLL_MMSTOWN_THREAD_ID"), 891)
 
 
 # ===============================================================

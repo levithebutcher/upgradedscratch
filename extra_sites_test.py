@@ -53,12 +53,6 @@ TEST_SITES: dict[str, dict[str, str]] = {
         "kind": "next_direct",
         "note": "Direct MP4 + imgs",
     },
-    "mmstown": {
-        "label": "MMSTown",
-        "url": "https://mmstown.com/",
-        "kind": "ips",
-        "note": "IPS forum (Colab)",
-    },
     "erome": {
         "label": "Erome",
         "url": "https://www.erome.com/explore",
@@ -1077,7 +1071,7 @@ async def handle_testsite_callback(update: Update, context: ContextTypes.DEFAULT
         card = (
             f"🧪 <b>{html.escape(label)}</b> — fetch failed.\n"
             f"<code>{html.escape(str(exc)[:300])}</code>\n\n"
-            f"<i>Note: MMSTown / Erome may be blocked on local ISP and work on Colab.</i>"
+            f"<i>Note: Erome or blocked sites may work better on Colab.</i>"
         )
 
     try:

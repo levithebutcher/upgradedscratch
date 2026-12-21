@@ -27,6 +27,7 @@ from config import (
     DEFAULT_MODE,
     DEFAULT_PRIORITY,
     POLL_SCOPE,
+    MMSTOWN_MIRROR_DOMAINS,
     VIDEMMS_MIRROR_DOMAINS,
 )
 
@@ -50,7 +51,7 @@ _TITLE_TAG_NOISE_RE = re.compile(
 )
 _MEDIA_ID_RULES = (
     ("streamtape", (
-        "streamtape", "strtape", "streamta.pe", "streamta.site", "tapecontent",
+        "streamtape", "strtape", "shavetape", "streamta.pe", "streamta.site", "tapecontent",
         "strcloud", "strtpe", "adblockstrtape", "stape", "tpead.net", "advertape",
         "gettapeads.com", "advtpe.com", "streamtapeadblock",
     ),
@@ -59,7 +60,7 @@ _MEDIA_ID_RULES = (
      re.compile(r"/(?:v|e|d)/([A-Za-z0-9_-]{6,})")),
     ("streamfiles", ("streamfiles", "streamfile"),
      re.compile(r"/([A-Za-z0-9_-]{6,})(?:\.html?)?(?:$|[/?#])")),
-    ("lplaygo", ("lplaygo", "luluvid", "luluvdo", "luluvideo", "lulustream", "lulust.com", "732eg54de642sa.sbs", "d00ds.site"),
+    ("lplaygo", ("lplaygo", "luplaylu", "iplaygo", "luluvid", "luluvdo", "luluvideo", "lulustream", "lulust.com", "732eg54de642sa.sbs", "d00ds.site"),
      re.compile(r"/(?:e|d|v)?/?([A-Za-z0-9_-]{6,})(?:$|[/?#])")),
     ("doodstream", ("dood", "ds2play", "d000d", "d0000d", "do0od", "doodstream", "myvidplay"),
      re.compile(r"/(?:d|e)/([A-Za-z0-9_-]{6,})")),
@@ -176,10 +177,18 @@ def _is_videmms_url(url: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in VIDEMMS_MIRROR_DOMAINS)
 
 
+def _is_mmstown_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    return any(host == d or host.endswith("." + d) for d in MMSTOWN_MIRROR_DOMAINS)
+
+
 def _canonical_post_key(post_url: str) -> str:
-    """Mirror-independent key banayein (DropMMS: topic:<id>, VideMMS24: videmms:topic:<id>)."""
+    """Mirror-independent key banayein (DropMMS: topic:<id>, VideMMS24: videmms:topic:<id>, MMSTown: mmstown:topic:<id>)."""
     raw = str(post_url or "").strip()
-    if raw.startswith("topic:") or raw.startswith("videmms:topic:"):
+    if raw.startswith(("topic:", "videmms:topic:", "mmstown:topic:")):
         return raw
     try:
         parsed = urlparse(raw)
@@ -191,13 +200,15 @@ def _canonical_post_key(post_url: str) -> str:
         query = ""
 
     is_videmms = _is_videmms_url(raw)
+    is_mmstown = _is_mmstown_url(raw)
+    prefix = "videmms:" if is_videmms else ("mmstown:" if is_mmstown else "")
     target_str = f"{path}?{query}" if query else path
     match = _TOPIC_ID_RE.search(target_str) or _TOPIC_ID_RE.search(path)
     if match:
-        return f"videmms:topic:{match.group(1)}" if is_videmms else f"topic:{match.group(1)}"
+        return f"{prefix}topic:{match.group(1)}"
 
     norm = (target_str.rstrip("/") or raw).lower()
-    return f"videmms:{norm}" if is_videmms else norm
+    return f"{prefix}{norm}"
 
 
 # ===============================================================
@@ -580,6 +591,17 @@ def _normalize_polling_dict(polling) -> dict:
     except (ValueError, TypeError):
         base["last_dups_skipped"] = 0
     base["last_error_videmms"] = str(polling.get("last_error_videmms", "") or "")
+    base["last_poll_at_mmstown"] = str(polling.get("last_poll_at_mmstown", "") or "")
+    base["last_success_at_mmstown"] = str(polling.get("last_success_at_mmstown", "") or "")
+    try:
+        base["last_new_count_mmstown"] = int(polling.get("last_new_count_mmstown", 0) or 0)
+    except (ValueError, TypeError):
+        base["last_new_count_mmstown"] = 0
+    try:
+        base["last_dups_skipped_mmstown"] = int(polling.get("last_dups_skipped_mmstown", 0) or 0)
+    except (ValueError, TypeError):
+        base["last_dups_skipped_mmstown"] = 0
+    base["last_error_mmstown"] = str(polling.get("last_error_mmstown", "") or "")
     return base
 
 
@@ -661,6 +683,16 @@ def record_poll_result(
                 polling["last_error_videmms"] = str(error or "")[:250]
             if dups_skipped:
                 polling["last_dups_skipped"] = int(dups_skipped)
+        elif site_key == "mmstown":
+            if status == "ok":
+                polling["last_poll_at_mmstown"] = poll_started_iso
+                polling["last_success_at_mmstown"] = now_iso
+                polling["last_new_count_mmstown"] = int(new_count)
+                polling["last_error_mmstown"] = ""
+                polling["total_sent"] = int(polling["total_sent"]) + max(0, int(new_count))
+            else:
+                polling["last_error_mmstown"] = str(error or "")[:250]
+            polling["last_dups_skipped_mmstown"] = int(dups_skipped)
         else:
             polling["last_status"] = status
             polling["last_duration_s"] = round(max(0.0, float(duration_s)), 2)
@@ -693,8 +725,10 @@ def _canonical_forum_key(forum_url: str) -> str:
         query = ""
     if query and "index.php" in path.lower():
         q_clean = re.sub(r"/page/\d+/?", "/", query).split("&")[0].rstrip("/").lower()
-        return f"videmms:{q_clean}"
+        return f"mmstown:{q_clean}" if _is_mmstown_url(raw) else f"videmms:{q_clean}"
     path = re.sub(r"/page/\d+/?$", "/", path).rstrip("/").lower()
+    if _is_mmstown_url(raw):
+        return f"mmstown:{path or raw.lower()}"
     return path or raw.lower()
 
 

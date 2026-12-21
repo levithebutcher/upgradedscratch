@@ -116,7 +116,7 @@ def _default_state() -> dict:
     return {
         "awaiting_query": False,
         "menu_msg_id": None,
-        "site_key": "dropmms",   # "dropmms" | "videmms"
+        "site_key": "dropmms",   # "dropmms" | "videmms" | "mmstown"
         "search_in": "titles",   # "titles" | "all"
         "match_mode": "and",     # "and" | "or" | "exact"
         "sortby": "newest",      # "newest" | "relevancy"
@@ -596,7 +596,7 @@ async def _execute_search_delivery(
                         priority=priority,
                         site_key=sk,
                         cancel_check=cancel_fn,
-                        concurrency=2 if sk == "videmms" else _DIRECT_PREFETCH_CONCURRENCY,
+                        concurrency=2 if sk in ("videmms", "mmstown") else _DIRECT_PREFETCH_CONCURRENCY,
                     )
                     for err_url, err in detail_errs:
                         logger.error(f"Search scrape failed for {err_url}: {err}")

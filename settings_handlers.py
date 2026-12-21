@@ -362,6 +362,16 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         dup_txt = f" • {dups} dup skipped" if dups else ""
         lines.append(f"• VideMMS24: <code>✅ {vm_cnt} new sent{dup_txt}</code>")
 
+    mt_ok_dt = parse_iso_to_ist(state.get("last_success_at_mmstown"))
+    mt_err = state.get("last_error_mmstown") or ""
+    if mt_err:
+        lines.append(f"• MMSTown: <code>❌ {html.escape(mt_err[:120])}</code>")
+    elif mt_ok_dt is not None:
+        mt_cnt = int(state.get("last_new_count_mmstown") or 0)
+        mt_dups = int(state.get("last_dups_skipped_mmstown") or 0)
+        mt_dup_txt = f" • {mt_dups} dup skipped" if mt_dups else ""
+        lines.append(f"• MMSTown: <code>✅ {mt_cnt} new sent{mt_dup_txt}</code>")
+
     if checkpoint_dt is not None:
         lines.append(f"• Resume From: <code>{_fmt_dt_short(checkpoint_dt)}</code>")
 
@@ -399,6 +409,13 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         vm_cnt = int(state.get("last_new_count_videmms") or 0)
         dups = int(state.get("last_dups_skipped") or 0)
         vm_cell = f"✅ {vm_cnt} new" + (f" • {dups} dup" if dups else "")
+    mt_cell = "Not run yet"
+    if mt_err:
+        mt_cell = f"❌ {mt_err[:80]}"
+    elif mt_ok_dt is not None:
+        mt_cnt = int(state.get("last_new_count_mmstown") or 0)
+        mt_dups = int(state.get("last_dups_skipped_mmstown") or 0)
+        mt_cell = f"✅ {mt_cnt} new" + (f" • {mt_dups} dup" if mt_dups else "")
     last_run_str = (
         f"`{_fmt_dt_short(last_success_dt)}` ({_fmt_duration_short((now - last_success_dt).total_seconds())} ago)"
         if last_success_dt is not None
@@ -431,6 +448,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         next_check_str=next_check_str,
         dropmms_cell=drop_cell,
         videmms_cell=vm_cell,
+        mmstown_cell=mt_cell,
         today_sent=today_sent,
         total_tracked=total_tracked,
         extra_bullets=extra_bullets or None,

@@ -21,12 +21,14 @@ from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TelegramError
 
 from config import (
+    MMSTOWN_ENABLED,
     OWNER_ID,
     POLL_DROPMMS_THREAD_ID,
     POLL_FORUM_CHAT_ID,
     POLL_FORUM_URL,
     POLL_INTERVAL_SECONDS,
     POLL_MAX_POSTS,
+    POLL_MMSTOWN_THREAD_ID,
     POLL_SCOPE,
     POLL_TARGET_CHAT_ID,
     POLL_VIDEMMS_THREAD_ID,
@@ -111,6 +113,8 @@ def _resolve_site_thread_id(target_chat_id: int | str, site_key: str) -> int | N
         return None
     if site_key == "videmms":
         return POLL_VIDEMMS_THREAD_ID
+    if site_key == "mmstown":
+        return POLL_MMSTOWN_THREAD_ID
     return POLL_DROPMMS_THREAD_ID
 
 
@@ -379,7 +383,7 @@ async def _deliver_poll_batch(
     mode = settings.get("mode", "poster")
     priority = settings.get("priority")
 
-    conc = 2 if site_key == "videmms" else _POLL_PREFETCH_CONCURRENCY
+    conc = 2 if site_key in ("videmms", "mmstown") else _POLL_PREFETCH_CONCURRENCY
     sem = asyncio.Semaphore(conc)
     tasks = [
         asyncio.create_task(_prefetch_poll_item(sem, post, priority=priority, site_key=site_key))
@@ -630,15 +634,20 @@ async def _poll_single_site(
     run_start,
 ) -> dict:
     """
-    Poll one site ('dropmms' or 'videmms'):
-      - Posts go to that site's Telegram Forum Topic (393 / 391)
+    Poll one site ('dropmms', 'videmms', or 'mmstown'):
+      - Posts go to that site's Telegram Forum Topic (393 / 391 / 891)
       - Progress & combined completion notice stay in General (message_thread_id=None)
       - 2-layer cross-site duplicate filter skips already-sent titles & media IDs
     """
     site_label = SITE_LABELS.get(site_key, site_key)
     thread_id = _resolve_site_thread_id(target_chat_id, site_key)
     t0 = time.monotonic()
-    last_iso = state.get("last_poll_at_videmms") if site_key == "videmms" else state.get("last_poll_at")
+    if site_key == "videmms":
+        last_iso = state.get("last_poll_at_videmms")
+    elif site_key == "mmstown":
+        last_iso = state.get("last_poll_at_mmstown")
+    else:
+        last_iso = state.get("last_poll_at")
     last_poll_dt = parse_iso_to_ist(last_iso)
     is_catchup = False
     dups_skipped = 0
@@ -649,7 +658,7 @@ async def _poll_single_site(
             is_catchup = gap_s > (POLL_INTERVAL_SECONDS * 1.5)
             catchup_start = last_poll_dt - timedelta(minutes=2)
             filter_spec = make_catchup_filter(catchup_start, run_start + timedelta(minutes=1))
-            if poll_scope == "site" or site_key == "videmms":
+            if poll_scope == "site" or site_key in ("videmms", "mmstown"):
                 res = await asyncio.to_thread(
                     get_site_filtered_posts_for_site,
                     site_key,
@@ -662,7 +671,7 @@ async def _poll_single_site(
             raw_new = [p for p in posts if not is_post_sent(p["url"])]
             raw_new.reverse()  # Oldest -> newest chronological order
         else:
-            if poll_scope == "site" or site_key == "videmms":
+            if poll_scope == "site" or site_key in ("videmms", "mmstown"):
                 posts = await asyncio.to_thread(
                     get_site_recent_posts_for_site,
                     site_key,
@@ -767,7 +776,7 @@ async def _poll_single_site(
                         if cancel_ev.is_set():
                             was_cancelled = True
                             break
-                        prefetch_conc = 2 if site_key == "videmms" else _DIRECT_PREFETCH_CONCURRENCY
+                        prefetch_conc = 2 if site_key in ("videmms", "mmstown") else _DIRECT_PREFETCH_CONCURRENCY
                         details_list, detail_errs = await prefetch_post_details_batch(
                             batch,
                             priority=poll_priority,
@@ -1030,8 +1039,8 @@ async def _poll_single_site(
 
 async def poll_new_posts(context) -> None:
     """
-    Single 30-min JobQueue cycle: sequentially polls DropMMS -> VideMMS24 (zero clash).
-    DropMMS posts -> topic 393, VideMMS24 posts -> topic 391, progress/notices -> General.
+    Single 30-min JobQueue cycle: sequentially polls DropMMS -> VideMMS24 -> MMSTown (zero clash).
+    DropMMS -> topic 393, VideMMS24 -> topic 391, MMSTown -> topic 891, progress/notices -> General.
     """
     global _poll_running
     target_chat_id = resolve_polling_chat_id()
@@ -1048,7 +1057,7 @@ async def poll_new_posts(context) -> None:
     bot: Bot = context.bot
     poll_scope = str(state.get("scope") or POLL_SCOPE or "site").lower()
 
-    logger.info("Polling started: checking DropMMS & VideMMS24 sequentially...")
+    logger.info("Polling started: checking DropMMS, VideMMS24 & MMSTown sequentially...")
     start_poll_runtime("Checking posts", target_chat_id=target_chat_id)
     site_results: list[dict] = []
     try:
@@ -1071,6 +1080,16 @@ async def poll_new_posts(context) -> None:
                 run_start=run_start,
             )
             site_results.append(vm_res)
+        if not any(r.get("cancelled") for r in site_results) and MMSTOWN_ENABLED:
+            mt_res = await _poll_single_site(
+                bot,
+                target_chat_id,
+                site_key="mmstown",
+                poll_scope="site",
+                state=state,
+                run_start=run_start,
+            )
+            site_results.append(mt_res)
         if not any(r.get("cancelled") for r in site_results):
             await _send_combined_poll_completion_notice(
                 bot,
@@ -1089,7 +1108,7 @@ async def poll_new_posts(context) -> None:
 
 def mark_existing_posts_as_sent(limit: int = 20) -> None:
     """
-    Bot ke pehli baar chalne par DropMMS aur VideMMS24 ke existing posts ko 'sent' mark kar dein.
+    Bot ke pehli baar chalne par DropMMS, VideMMS24 aur MMSTown ke existing posts ko 'sent' mark kar dein.
     Isse polling pehli baar mein hi purane posts ka backlog nahi bhejegi.
     """
     logger.info("Marking existing posts as sent (first-run setup)...")
@@ -1099,6 +1118,8 @@ def mark_existing_posts_as_sent(limit: int = 20) -> None:
         sites_to_seed = [("dropmms", scope)]
         if VIDEMMS_ENABLED:
             sites_to_seed.append(("videmms", "site"))
+        if MMSTOWN_ENABLED:
+            sites_to_seed.append(("mmstown", "site"))
 
         total_marked = 0
         for site_key, s_scope in sites_to_seed:
