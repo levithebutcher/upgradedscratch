@@ -42,7 +42,7 @@ from scraper_common import download_image_bytes
 
 logger = logging.getLogger(__name__)
 
-_PROGRESS_MIN_INTERVAL = 4.5
+_PROGRESS_MIN_INTERVAL = 1.8
 _LINK_CONCURRENCY = 4
 _EXTRACT_CONCURRENCY = 8
 _PIPELINE_LOOKAHEAD = 2
@@ -116,8 +116,10 @@ class ProgressCard:
         self.interval = interval
         self.on_stage = on_stage
         self._last_edit_ts = 0.0
+        self._retry_after_until = 0.0
         self._last_text = ""
         self._stage_start_ts = time.monotonic()
+        self._stage_bar_shown = False
         self._lock = asyncio.Lock()
 
     def emit_stage(self, stage_label: str, title: str, post_idx: int, total_posts: int) -> None:
@@ -129,12 +131,15 @@ class ProgressCard:
 
     def reset_stage_clock(self) -> None:
         self._stage_start_ts = time.monotonic()
+        self._stage_bar_shown = False
 
     async def set_text(self, text: str, *, force: bool = False) -> None:
         if self.status_msg is None:
             return
         async with self._lock:
             now = time.monotonic()
+            if now < self._retry_after_until:
+                return
             if not force and (now - self._last_edit_ts) < self.interval:
                 return
             if text == self._last_text:
@@ -150,6 +155,7 @@ class ProgressCard:
                 self._last_edit_ts = now
             except RetryAfter as fw:
                 wait_s = int(getattr(fw, "retry_after", 3)) + 1
+                self._retry_after_until = now + wait_s
                 self._last_edit_ts = now + wait_s
             except BadRequest as e:
                 if "Message is not modified" in str(e):
@@ -174,8 +180,13 @@ class ProgressCard:
     ) -> None:
         self.emit_stage(stage_label, title, post_idx, total_posts)
         now = time.monotonic()
-        if (now - self._last_edit_ts) < self.interval:
+        if now < self._retry_after_until:
             return
+        is_first_bar = (not self._stage_bar_shown) and (current > 0)
+        if not is_first_bar and (now - self._last_edit_ts) < self.interval:
+            return
+        if is_first_bar:
+            self._stage_bar_shown = True
         elapsed = max(0.25, now - self._stage_start_ts)
         speed = current / elapsed
         short_title = html.escape((title or "Untitled")[:55])
@@ -198,7 +209,7 @@ class ProgressCard:
             f"<code>{html.escape(provider)}</code>\n\n"
             f"{stats}</blockquote>"
         )
-        await self.set_text(text, force=False)
+        await self.set_text(text, force=is_first_bar)
 
 
 async def _fetch_post_thumb_file(post: dict, dest_dir: Path) -> Path | None:
@@ -327,11 +338,14 @@ async def _flush_video_batch(
         card.reset_stage_clock()
         card.emit_stage("Uploading" if count == 1 else "Uploading Group", title, post_num, total_posts)
         if count == 1:
+            init_bar = _progress_bar(0, max(1, total_bytes))
             await card.set_text(
                 f"<blockquote>📤 <b>ButcherScraper • Uploading</b>\n"
                 f"🎬 {title_esc}\n"
-                f"📍 Post <code>{post_num}/{total_posts}</code> • "
-                f"<code>{html.escape(provider)}</code> • <code>{_fmt_bytes(total_bytes)}</code></blockquote>",
+                f"📍 Post <code>{post_num}/{total_posts}</code> • Video <code>1/{max(1, total_links)}</code> • "
+                f"<code>{html.escape(provider)}</code>\n\n"
+                f"[{init_bar}] <code>0.0%</code>\n"
+                f"📦 <code>0 B / {_fmt_bytes(total_bytes)}</code></blockquote>",
                 force=True,
             )
         else:

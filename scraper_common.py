@@ -617,9 +617,19 @@ def _extract_links_from_scope(
     return grouped, video_sections, seen_keys
 
 
+def _extract_topic_slug(path: str) -> str:
+    """Return normalized slug after /topic/<id>- for duplicate-repost filtering."""
+    clean_p = re.sub(r"/page/\d+/?$", "/", (path or "")).rstrip("/")
+    m = re.search(r"/topic/\d+-([^/?#]+)", clean_p, re.I)
+    return m.group(1).lower().strip("-") if m else ""
+
+
 def _normalize_related_topic_url(candidate_url: str, post_url: str) -> tuple[str | None, str | None]:
-    """Return (topic_id, normalized_live_mirror_url) for valid related site topics, excluding self-links."""
-    full_url = urljoin(post_url, _clean_extracted_text_url(candidate_url))
+    """Return (topic_id, normalized_live_mirror_url) for valid related site topics, excluding self/lightbox/same-slug."""
+    cleaned_raw = _clean_extracted_text_url(candidate_url)
+    if not cleaned_raw or cleaned_raw.rstrip().endswith("#"):
+        return None, None
+    full_url = urljoin(post_url, cleaned_raw)
     host = _extract_hostname(full_url)
     if not host or not any(_is_domain_match(host, d) for d in SITE_DOMAINS):
         return None, None
@@ -628,15 +638,37 @@ def _normalize_related_topic_url(candidate_url: str, post_url: str) -> tuple[str
     if not m:
         return None, None
     tid = m.group(1)
-    self_m = _TOPIC_ID_RE.search((urlparse(post_url).path or "") + "/")
+    base_parsed = urlparse(post_url)
+    self_m = _TOPIC_ID_RE.search((base_parsed.path or "") + "/")
     if self_m and self_m.group(1) == tid:
         return None, None
-    base_parsed = urlparse(post_url)
+    # Skip copy-pasted old repost anchors sharing the exact same title slug
+    cand_slug = _extract_topic_slug(parsed.path)
+    self_slug = _extract_topic_slug(base_parsed.path)
+    if cand_slug and self_slug and cand_slug == self_slug:
+        return None, None
     clean_path = re.sub(r"/page/\d+/?$", "/", parsed.path or "/")
     if not clean_path.endswith("/"):
         clean_path += "/"
     live_url = urlunparse((base_parsed.scheme or parsed.scheme or "https", base_parsed.netloc or parsed.netloc, clean_path, "", "", ""))
     return tid, live_url
+
+
+def _is_lightbox_or_hidden_topic_link(a_tag) -> bool:
+    """Return True for IPS image-lightbox wrappers or empty anchors masquerading as topic links."""
+    if a_tag.find("img") is not None:
+        return True
+    title_attr = str(a_tag.get("title") or "").lower()
+    if "enlarge image" in title_attr:
+        return True
+    if "data-ipslightbox" in a_tag.attrs or "data-fullurl" in a_tag.attrs:
+        return True
+    if not a_tag.get_text(strip=True):
+        return True
+    href = str(a_tag.get("href") or "").strip()
+    if not href or href.endswith("#"):
+        return True
+    return False
 
 
 def _extract_related_topics_from_node(
@@ -645,8 +677,10 @@ def _extract_related_topics_from_node(
     seen_topic_ids: set[str],
     related_topics: list[dict],
 ) -> None:
-    """Append deduplicated site topic links (<a> or raw text) from a blockquote-stripped node."""
+    """Append deduplicated visible site topic links (<a> or raw text) from a blockquote-stripped node."""
     for a in clean_node.find_all("a", href=True):
+        if _is_lightbox_or_hidden_topic_link(a):
+            continue
         tid, norm_url = _normalize_related_topic_url(a.get("href", ""), post_url)
         if tid and norm_url and tid not in seen_topic_ids:
             seen_topic_ids.add(tid)

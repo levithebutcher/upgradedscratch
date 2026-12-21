@@ -12,6 +12,7 @@ from hashlib import md5
 import inspect
 import logging
 import math
+import os
 from pathlib import Path
 import time
 
@@ -46,6 +47,9 @@ _MTPROTO_POOL_SIZE = 8
 _MAX_ALBUM_SIZE = 10
 MTPROTO_WAIT_TIMEOUT = 45
 _MTPROTO_STALL_TIMEOUT = 90.0
+
+# Keep wzgram bot upload rate below Telegram's SaveBigFilePart 420 FLOOD_WAIT burst threshold
+os.environ.setdefault("WZGRAM_UPLOAD_RATE_BOT", "18")
 
 _DC_ADDRESSES = {
     1: "149.154.175.53",
