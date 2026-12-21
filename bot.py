@@ -49,6 +49,7 @@ from site_router import (
 )
 from videmms_scraper import is_videmms_topic_url
 from mmstown_scraper import is_mmstown_forum_url, is_mmstown_topic_url
+from mmsbee_scraper import is_mmsbee_category_url, is_mmsbee_post_url
 from storage import (
     get_user_settings,
     has_sent_posts_file,
@@ -289,10 +290,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else None
     )
 
-    is_any_topic = is_topic_url(url) or is_videmms_topic_url(url) or is_mmstown_topic_url(url)
+    is_any_topic = (
+        is_topic_url(url)
+        or is_videmms_topic_url(url)
+        or is_mmstown_topic_url(url)
+        or is_mmsbee_post_url(url)
+    )
     is_any_forum = (
         is_forum_url(url)
         or is_mmstown_forum_url(url)
+        or is_mmsbee_category_url(url)
         or (detect_site_key(url) == "videmms" and "/forum/" in url.lower() and not is_any_topic)
     )
 

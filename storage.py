@@ -27,6 +27,7 @@ from config import (
     DEFAULT_MODE,
     DEFAULT_PRIORITY,
     POLL_SCOPE,
+    MMSBEE_MIRROR_DOMAINS,
     MMSTOWN_MIRROR_DOMAINS,
     VIDEMMS_MIRROR_DOMAINS,
 )
@@ -185,10 +186,18 @@ def _is_mmstown_url(url: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in MMSTOWN_MIRROR_DOMAINS)
 
 
+def _is_mmsbee_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    return any(host == d or host.endswith("." + d) for d in MMSBEE_MIRROR_DOMAINS)
+
+
 def _canonical_post_key(post_url: str) -> str:
-    """Mirror-independent key banayein (DropMMS: topic:<id>, VideMMS24: videmms:topic:<id>, MMSTown: mmstown:topic:<id>)."""
+    """Mirror-independent key banayein (DropMMS: topic:<id>, VideMMS24: videmms:topic:<id>, MMSTown: mmstown:topic:<id>, MmsBee: mmsbee:<slug>)."""
     raw = str(post_url or "").strip()
-    if raw.startswith(("topic:", "videmms:topic:", "mmstown:topic:")):
+    if raw.startswith(("topic:", "videmms:topic:", "mmstown:topic:", "mmsbee:")):
         return raw
     try:
         parsed = urlparse(raw)
@@ -198,6 +207,10 @@ def _canonical_post_key(post_url: str) -> str:
         parsed = None
         path = raw
         query = ""
+
+    if _is_mmsbee_url(raw):
+        slug = re.sub(r"/page/\d+/?$", "/", path).strip("/").lower()
+        return f"mmsbee:{slug or raw.lower()}"
 
     is_videmms = _is_videmms_url(raw)
     is_mmstown = _is_mmstown_url(raw)
@@ -602,7 +615,74 @@ def _normalize_polling_dict(polling) -> dict:
     except (ValueError, TypeError):
         base["last_dups_skipped_mmstown"] = 0
     base["last_error_mmstown"] = str(polling.get("last_error_mmstown", "") or "")
+    raw_stats = polling.get("site_stats")
+    site_stats: dict[str, dict] = {}
+    if isinstance(raw_stats, dict):
+        for sk, sv in raw_stats.items():
+            if not isinstance(sk, str) or not isinstance(sv, dict):
+                continue
+            try:
+                new_cnt = int(sv.get("last_new_count", 0) or 0)
+            except (ValueError, TypeError):
+                new_cnt = 0
+            try:
+                dup_cnt = int(sv.get("last_dups_skipped", 0) or 0)
+            except (ValueError, TypeError):
+                dup_cnt = 0
+            site_stats[sk] = {
+                "last_poll_at": str(sv.get("last_poll_at", "") or ""),
+                "last_success_at": str(sv.get("last_success_at", "") or ""),
+                "last_new_count": new_cnt,
+                "last_dups_skipped": dup_cnt,
+                "last_error": str(sv.get("last_error", "") or ""),
+            }
+    base["site_stats"] = site_stats
     return base
+
+
+def get_site_poll_stats(state: dict | None, site_key: str) -> dict:
+    """Return normalized telemetry dict for any site_key (with legacy flat-key fallback)."""
+    st = state if isinstance(state, dict) else {}
+    ss = (st.get("site_stats") or {}).get(site_key)
+    if isinstance(ss, dict):
+        return {
+            "last_poll_at": str(ss.get("last_poll_at") or ""),
+            "last_success_at": str(ss.get("last_success_at") or ""),
+            "last_new_count": int(ss.get("last_new_count") or 0),
+            "last_dups_skipped": int(ss.get("last_dups_skipped") or 0),
+            "last_error": str(ss.get("last_error") or ""),
+        }
+    if site_key == "dropmms":
+        return {
+            "last_poll_at": str(st.get("last_poll_at") or ""),
+            "last_success_at": str(st.get("last_success_at") or ""),
+            "last_new_count": int(st.get("last_new_count") or 0),
+            "last_dups_skipped": int(st.get("last_dups_skipped") or 0),
+            "last_error": str(st.get("last_error") or ""),
+        }
+    if site_key == "videmms":
+        return {
+            "last_poll_at": str(st.get("last_poll_at_videmms") or ""),
+            "last_success_at": str(st.get("last_success_at_videmms") or ""),
+            "last_new_count": int(st.get("last_new_count_videmms") or 0),
+            "last_dups_skipped": int(st.get("last_dups_skipped") or 0),
+            "last_error": str(st.get("last_error_videmms") or ""),
+        }
+    if site_key == "mmstown":
+        return {
+            "last_poll_at": str(st.get("last_poll_at_mmstown") or ""),
+            "last_success_at": str(st.get("last_success_at_mmstown") or ""),
+            "last_new_count": int(st.get("last_new_count_mmstown") or 0),
+            "last_dups_skipped": int(st.get("last_dups_skipped_mmstown") or 0),
+            "last_error": str(st.get("last_error_mmstown") or ""),
+        }
+    return {
+        "last_poll_at": "",
+        "last_success_at": "",
+        "last_new_count": 0,
+        "last_dups_skipped": 0,
+        "last_error": "",
+    }
 
 
 def set_polling_scope(scope: str) -> str:
@@ -672,6 +752,19 @@ def record_poll_result(
     with _lock:
         state = _load_json(BOT_STATE_FILE, {})
         polling = _normalize_polling_dict(state.get("polling"))
+        # Update generic site_stats dict for every site (future-proof for 4+ sites)
+        site_stats = polling.setdefault("site_stats", {})
+        cur_entry = dict(site_stats.get(site_key) or get_site_poll_stats(polling, site_key))
+        if status == "ok":
+            cur_entry["last_poll_at"] = poll_started_iso
+            cur_entry["last_success_at"] = now_iso
+            cur_entry["last_new_count"] = int(new_count)
+            cur_entry["last_error"] = ""
+        else:
+            cur_entry["last_error"] = str(error or "")[:250]
+        cur_entry["last_dups_skipped"] = int(dups_skipped)
+        site_stats[site_key] = cur_entry
+
         if site_key == "videmms":
             if status == "ok":
                 polling["last_poll_at_videmms"] = poll_started_iso
@@ -693,7 +786,7 @@ def record_poll_result(
             else:
                 polling["last_error_mmstown"] = str(error or "")[:250]
             polling["last_dups_skipped_mmstown"] = int(dups_skipped)
-        else:
+        elif site_key == "dropmms":
             polling["last_status"] = status
             polling["last_duration_s"] = round(max(0.0, float(duration_s)), 2)
             polling["last_dups_skipped"] = int(dups_skipped)
@@ -705,6 +798,9 @@ def record_poll_result(
                 polling["total_sent"] = int(polling["total_sent"]) + max(0, int(new_count))
             else:
                 polling["last_error"] = str(error or "")[:250]
+        else:
+            if status == "ok":
+                polling["total_sent"] = int(polling["total_sent"]) + max(0, int(new_count))
         state["polling"] = polling
         _save_json(BOT_STATE_FILE, state)
         return dict(polling)
@@ -727,6 +823,8 @@ def _canonical_forum_key(forum_url: str) -> str:
         q_clean = re.sub(r"/page/\d+/?", "/", query).split("&")[0].rstrip("/").lower()
         return f"mmstown:{q_clean}" if _is_mmstown_url(raw) else f"videmms:{q_clean}"
     path = re.sub(r"/page/\d+/?$", "/", path).rstrip("/").lower()
+    if _is_mmsbee_url(raw):
+        return f"mmsbee:{path or raw.lower()}"
     if _is_mmstown_url(raw):
         return f"mmstown:{path or raw.lower()}"
     return path or raw.lower()

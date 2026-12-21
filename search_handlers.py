@@ -116,7 +116,7 @@ def _default_state() -> dict:
     return {
         "awaiting_query": False,
         "menu_msg_id": None,
-        "site_key": "dropmms",   # "dropmms" | "videmms" | "mmstown"
+        "site_key": "dropmms",   # "dropmms" | "videmms" | "mmstown" | "mmsbee"
         "search_in": "titles",   # "titles" | "all"
         "match_mode": "and",     # "and" | "or" | "exact"
         "sortby": "newest",      # "newest" | "relevancy"

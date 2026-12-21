@@ -21,6 +21,7 @@ from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TelegramError
 
 from config import (
+    MMSBEE_ENABLED,
     MMSTOWN_ENABLED,
     OWNER_ID,
     POLL_DROPMMS_THREAD_ID,
@@ -28,6 +29,7 @@ from config import (
     POLL_FORUM_URL,
     POLL_INTERVAL_SECONDS,
     POLL_MAX_POSTS,
+    POLL_MMSBEE_THREAD_ID,
     POLL_MMSTOWN_THREAD_ID,
     POLL_SCOPE,
     POLL_TARGET_CHAT_ID,
@@ -50,6 +52,7 @@ from site_router import (
     get_site_recent_posts_for_site,
 )
 from storage import (
+    get_site_poll_stats,
     is_duplicate_media_ids,
     is_duplicate_title,
     is_post_sent,
@@ -115,6 +118,8 @@ def _resolve_site_thread_id(target_chat_id: int | str, site_key: str) -> int | N
         return POLL_VIDEMMS_THREAD_ID
     if site_key == "mmstown":
         return POLL_MMSTOWN_THREAD_ID
+    if site_key == "mmsbee":
+        return POLL_MMSBEE_THREAD_ID
     return POLL_DROPMMS_THREAD_ID
 
 
@@ -634,26 +639,36 @@ async def _poll_single_site(
     run_start,
 ) -> dict:
     """
-    Poll one site ('dropmms', 'videmms', or 'mmstown'):
-      - Posts go to that site's Telegram Forum Topic (393 / 391 / 891)
+    Poll one site ('dropmms', 'videmms', 'mmstown', or 'mmsbee'):
+      - Posts go to that site's Telegram Forum Topic (393 / 391 / 891 / 899)
       - Progress & combined completion notice stay in General (message_thread_id=None)
       - 2-layer cross-site duplicate filter skips already-sent titles & media IDs
     """
     site_label = SITE_LABELS.get(site_key, site_key)
     thread_id = _resolve_site_thread_id(target_chat_id, site_key)
     t0 = time.monotonic()
-    if site_key == "videmms":
-        last_iso = state.get("last_poll_at_videmms")
-    elif site_key == "mmstown":
-        last_iso = state.get("last_poll_at_mmstown")
-    else:
-        last_iso = state.get("last_poll_at")
+    site_stats = get_site_poll_stats(state, site_key)
+    last_iso = site_stats.get("last_poll_at") or ""
     last_poll_dt = parse_iso_to_ist(last_iso)
     is_catchup = False
     dups_skipped = 0
 
     try:
-        if last_poll_dt is not None:
+        if site_key == "mmsbee":
+            # MmsBee homepage lists newest 32 videos in 1 HTTP request (no timestamps on cards).
+            # Avoid 32 extra post-page fetches when 0 new posts exist.
+            gap_s = (run_start - last_poll_dt).total_seconds() if last_poll_dt is not None else 0.0
+            is_catchup = last_poll_dt is not None and gap_s > (POLL_INTERVAL_SECONDS * 1.5)
+            posts = await asyncio.to_thread(
+                get_site_recent_posts_for_site,
+                site_key,
+                limit=32 if last_poll_dt is not None else POLL_MAX_POSTS * 2,
+                per_forum_limit=32,
+            )
+            unseen = [p for p in (posts or []) if not is_post_sent(p["url"])]
+            raw_new = unseen if last_poll_dt is not None else unseen[:POLL_MAX_POSTS]
+            raw_new.reverse()
+        elif last_poll_dt is not None:
             gap_s = (run_start - last_poll_dt).total_seconds()
             is_catchup = gap_s > (POLL_INTERVAL_SECONDS * 1.5)
             catchup_start = last_poll_dt - timedelta(minutes=2)
@@ -1039,8 +1054,8 @@ async def _poll_single_site(
 
 async def poll_new_posts(context) -> None:
     """
-    Single 30-min JobQueue cycle: sequentially polls DropMMS -> VideMMS24 -> MMSTown (zero clash).
-    DropMMS -> topic 393, VideMMS24 -> topic 391, MMSTown -> topic 891, progress/notices -> General.
+    Single 30-min JobQueue cycle: sequentially polls DropMMS -> VideMMS24 -> MMSTown -> MmsBee (zero clash).
+    Topics: DropMMS 393, VideMMS24 391, MMSTown 891, MmsBee 899, progress/notices -> General.
     """
     global _poll_running
     target_chat_id = resolve_polling_chat_id()
@@ -1057,7 +1072,7 @@ async def poll_new_posts(context) -> None:
     bot: Bot = context.bot
     poll_scope = str(state.get("scope") or POLL_SCOPE or "site").lower()
 
-    logger.info("Polling started: checking DropMMS, VideMMS24 & MMSTown sequentially...")
+    logger.info("Polling started: checking DropMMS, VideMMS24, MMSTown & MmsBee sequentially...")
     start_poll_runtime("Checking posts", target_chat_id=target_chat_id)
     site_results: list[dict] = []
     try:
@@ -1090,6 +1105,16 @@ async def poll_new_posts(context) -> None:
                 run_start=run_start,
             )
             site_results.append(mt_res)
+        if not any(r.get("cancelled") for r in site_results) and MMSBEE_ENABLED:
+            mb_res = await _poll_single_site(
+                bot,
+                target_chat_id,
+                site_key="mmsbee",
+                poll_scope="site",
+                state=state,
+                run_start=run_start,
+            )
+            site_results.append(mb_res)
         if not any(r.get("cancelled") for r in site_results):
             await _send_combined_poll_completion_notice(
                 bot,
@@ -1108,7 +1133,7 @@ async def poll_new_posts(context) -> None:
 
 def mark_existing_posts_as_sent(limit: int = 20) -> None:
     """
-    Bot ke pehli baar chalne par DropMMS, VideMMS24 aur MMSTown ke existing posts ko 'sent' mark kar dein.
+    Bot ke pehli baar chalne par sabhi enabled sites ke existing posts ko 'sent' mark kar dein.
     Isse polling pehli baar mein hi purane posts ka backlog nahi bhejegi.
     """
     logger.info("Marking existing posts as sent (first-run setup)...")
@@ -1120,6 +1145,8 @@ def mark_existing_posts_as_sent(limit: int = 20) -> None:
             sites_to_seed.append(("videmms", "site"))
         if MMSTOWN_ENABLED:
             sites_to_seed.append(("mmstown", "site"))
+        if MMSBEE_ENABLED:
+            sites_to_seed.append(("mmsbee", "site"))
 
         total_marked = 0
         for site_key, s_scope in sites_to_seed:

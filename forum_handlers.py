@@ -283,6 +283,8 @@ def _site_forum_cb_id(raw_id: str, site_key: str) -> str:
         return f"v{rid}"
     if site_key == "mmstown" and not rid.startswith("m"):
         return f"m{rid}"
+    if site_key == "mmsbee" and not rid.startswith("b"):
+        return f"b{rid}"
     return rid
 
 
@@ -304,13 +306,16 @@ def register_forums(
 
 
 def register_custom_forum_url(context: ContextTypes.DEFAULT_TYPE, forum_url: str) -> dict:
-    """Register manually pasted /forum/ URL (DropMMS, VideMMS24, or MMSTown) under a short callback ID."""
+    """Register manually pasted /forum/ or /category/ URL under a short callback ID."""
     site_key = detect_site_key(forum_url) or "dropmms"
     m = re.search(r"/forum/(\d+)(?:-|/|$)", forum_url, re.I)
     if m:
         fid = _site_forum_cb_id(m.group(1), site_key)
     else:
-        prefix = "vc" if site_key == "videmms" else ("mc" if site_key == "mmstown" else "c")
+        prefix = (
+            "vc" if site_key == "videmms"
+            else ("mc" if site_key == "mmstown" else ("bc" if site_key == "mmsbee" else "c"))
+        )
         fid = prefix + hashlib.md5(forum_url.encode("utf-8")).hexdigest()[:8]
 
     store = _forum_store(context)
@@ -1426,7 +1431,10 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await _answer_query_safe(query)
         forum = get_registered_forum(context, fid)
         if not forum:
-            sk_guess = "videmms" if fid.startswith("v") else ("mmstown" if fid.startswith("m") else "dropmms")
+            sk_guess = (
+                "videmms" if fid.startswith("v")
+                else ("mmstown" if fid.startswith("m") else ("mmsbee" if fid.startswith("b") else "dropmms"))
+            )
             try:
                 raw_forums = await asyncio.to_thread(get_usable_forums_for_site, sk_guess)
                 register_forums(context, raw_forums, site_key=sk_guess)

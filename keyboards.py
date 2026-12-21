@@ -15,12 +15,16 @@ def _short_label(text: str, max_len: int = 24) -> str:
 
 
 def build_site_picker_keyboard(sites: tuple[tuple[str, str], ...]) -> InlineKeyboardMarkup:
-    """Site picker shown on /forums (e.g. DropMMS | VideMMS24)."""
-    row = [
+    """Site picker shown on /forums (single row for <=3 sites, balanced 2-col grid for 4+)."""
+    buttons = [
         InlineKeyboardButton(f"🌐 {label}", callback_data=f"fsite:{key}:0")
         for key, label in sites
     ]
-    rows = [row, [InlineKeyboardButton("❌ Cancel", callback_data="fcancel")]]
+    if len(buttons) >= 4:
+        rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    else:
+        rows = [buttons]
+    rows.append([InlineKeyboardButton("❌ Cancel", callback_data="fcancel")])
     return InlineKeyboardMarkup(rows)
 
 

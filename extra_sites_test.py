@@ -35,12 +35,6 @@ _PROGRESS_MIN_INTERVAL = 2.0
 _MAX_TRY_LINKS = 5
 
 TEST_SITES: dict[str, dict[str, str]] = {
-    "mmsbee": {
-        "label": "MmsBee",
-        "url": "https://mmsbee42.run/",
-        "kind": "wp_video",
-        "note": "Streaming links",
-    },
     "desihub": {
         "label": "DesiHub",
         "url": "https://desihub.sh/",

@@ -62,6 +62,7 @@ def format_status_rich_markdown(
     dropmms_cell: str,
     videmms_cell: str,
     mmstown_cell: str | None = None,
+    extra_site_rows: list[tuple[str, str]] | None = None,
     today_sent: int,
     total_tracked: int,
     extra_bullets: list[str] | None = None,
@@ -88,6 +89,8 @@ def format_status_rich_markdown(
     ])
     if mmstown_cell is not None:
         parts.append(f"| **MMSTown** | {mmstown_cell} |")
+    for label, cell in (extra_site_rows or []):
+        parts.append(f"| **{label}** | {cell} |")
     if extra_bullets:
         parts.append("")
         for b in extra_bullets:

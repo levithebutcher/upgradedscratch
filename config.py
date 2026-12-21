@@ -123,7 +123,15 @@ MMSTOWN_MIRROR_DOMAINS = [
 MMSTOWN_BASE_URL = (os.environ.get("MMSTOWN_BASE_URL") or "https://mmstown.com").strip().rstrip("/")
 MMSTOWN_ENABLED = os.environ.get("MMSTOWN_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 
-ALL_SITE_DOMAINS = SITE_DOMAINS + VIDEMMS_MIRROR_DOMAINS + MMSTOWN_MIRROR_DOMAINS
+# Fourth site: MmsBee (WordPress RetroTube video blog)
+MMSBEE_MIRROR_DOMAINS = [
+    "mmsbee42.run",
+    "mmsbee42.autos",
+]
+MMSBEE_BASE_URL = (os.environ.get("MMSBEE_BASE_URL") or "https://mmsbee42.run").strip().rstrip("/")
+MMSBEE_ENABLED = os.environ.get("MMSBEE_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+ALL_SITE_DOMAINS = SITE_DOMAINS + VIDEMMS_MIRROR_DOMAINS + MMSTOWN_MIRROR_DOMAINS + MMSBEE_MIRROR_DOMAINS
 
 # Forum page / post page ke URL patterns
 TOPIC_URL_PATTERN = "/topic/"        # Post ka URL isme hota hai
@@ -300,6 +308,7 @@ FILELOCKER_DOMAINS = (
 # Ad / tracker / filelocker domains jo ignore kiye jayenge
 EXCLUDED_STREAMING_DOMAINS = (
     "frdl.io",
+    "ottlinks.top",
     "a-ads.com",
     "tsyndicate.com",
     "doubleclick.net",
@@ -354,6 +363,7 @@ POLL_FORUM_CHAT_ID = os.environ.get("POLL_FORUM_CHAT_ID", "-1005987527187").stri
 POLL_DROPMMS_THREAD_ID = _parse_int(os.environ.get("POLL_DROPMMS_THREAD_ID"), 393)
 POLL_VIDEMMS_THREAD_ID = _parse_int(os.environ.get("POLL_VIDEMMS_THREAD_ID"), 391)
 POLL_MMSTOWN_THREAD_ID = _parse_int(os.environ.get("POLL_MMSTOWN_THREAD_ID"), 891)
+POLL_MMSBEE_THREAD_ID = _parse_int(os.environ.get("POLL_MMSBEE_THREAD_ID"), 899)
 
 
 # ===============================================================
