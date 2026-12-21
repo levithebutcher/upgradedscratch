@@ -92,6 +92,7 @@ from search_handlers import (
     handle_search_callback,
     try_handle_search_text,
 )
+from extra_sites_test import cmd_testsite, handle_testsite_callback
 from media_engine.aria2_manager import aria2_manager
 from media_engine.mtproto_uploader import close_mtproto_client
 from media_engine.staging import clean_stale_direct_jobs
@@ -630,10 +631,12 @@ def main():
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("priority", cmd_priority))
     app.add_handler(CommandHandler("polling", cmd_polling))
+    app.add_handler(CommandHandler("testsite", cmd_testsite))
 
-    # Inline button callbacks (settings, advanced search, then forum/filter)
+    # Inline button callbacks (settings, advanced search, testsite sandbox, then forum/filter)
     app.add_handler(CallbackQueryHandler(handle_settings_callback, pattern=r"^stg:"))
     app.add_handler(CallbackQueryHandler(handle_search_callback, pattern=r"^srch:"))
+    app.add_handler(CallbackQueryHandler(handle_testsite_callback, pattern=r"^ts:"))
     app.add_handler(CallbackQueryHandler(handle_forum_callback))
 
     # Message handler (text, URLs, or forwarded channel/group messages; ignore edited messages)
