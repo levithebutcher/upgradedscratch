@@ -858,3 +858,85 @@ def clear_manual_job(chat_id: int | str) -> bool:
         state["manual_jobs"] = jobs
         _save_json(BOT_STATE_FILE, state)
         return True
+
+
+# ===============================================================
+# 5. BETA FEATURES (ALL DEFAULT OFF — 1-TAP ROLLBACK SAFE)
+# ===============================================================
+
+BETA_FEATURE_KEYS = (
+    "dm_topics",
+    "rich_messages",
+    "streaming_drafts",
+    "ephemeral_replies",
+)
+
+
+def get_beta_features() -> dict[str, bool]:
+    """Return all Beta Feature flags (all default False)."""
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        raw = state.get("beta_features")
+        raw = raw if isinstance(raw, dict) else {}
+        return {k: bool(raw.get(k, False)) for k in BETA_FEATURE_KEYS}
+
+
+def set_beta_feature(key: str, enabled: bool) -> dict[str, bool]:
+    """Persist one Beta Feature toggle inside bot_state.json."""
+    if key not in BETA_FEATURE_KEYS:
+        raise ValueError(f"Unknown beta feature key: {key}")
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        raw = state.get("beta_features")
+        if not isinstance(raw, dict):
+            raw = {}
+        raw[key] = bool(enabled)
+        state["beta_features"] = raw
+        _save_json(BOT_STATE_FILE, state)
+        return {k: bool(raw.get(k, False)) for k in BETA_FEATURE_KEYS}
+
+
+def get_dm_topic_id(chat_id: int | str, slot: str) -> int | None:
+    ckey = str(chat_id)
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        dm_map = state.get("dm_topics_map")
+        if not isinstance(dm_map, dict):
+            return None
+        slot_map = dm_map.get(ckey)
+        if not isinstance(slot_map, dict):
+            return None
+        try:
+            tid = int(slot_map.get(slot) or 0)
+            return tid if tid > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+
+def set_dm_topic_id(chat_id: int | str, slot: str, thread_id: int) -> None:
+    ckey = str(chat_id)
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        dm_map = state.get("dm_topics_map")
+        if not isinstance(dm_map, dict):
+            dm_map = {}
+        slot_map = dm_map.get(ckey)
+        if not isinstance(slot_map, dict):
+            slot_map = {}
+        slot_map[slot] = int(thread_id)
+        dm_map[ckey] = slot_map
+        state["dm_topics_map"] = dm_map
+        _save_json(BOT_STATE_FILE, state)
+
+
+def clear_dm_topics_for_chat(chat_id: int | str) -> bool:
+    ckey = str(chat_id)
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        dm_map = state.get("dm_topics_map")
+        if not isinstance(dm_map, dict) or ckey not in dm_map:
+            return False
+        dm_map.pop(ckey, None)
+        state["dm_topics_map"] = dm_map
+        _save_json(BOT_STATE_FILE, state)
+        return True

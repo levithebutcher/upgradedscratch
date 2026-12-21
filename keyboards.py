@@ -180,7 +180,29 @@ def build_settings_keyboard(
             InlineKeyboardButton("📍 This Chat", callback_data="stg:poll_here"),
             InlineKeyboardButton("📣 Set Channel/Group", callback_data="stg:poll_set_target"),
         ])
+    if is_admin_user:
+        rows.append([InlineKeyboardButton("🧪 Beta Features", callback_data="stg:beta")])
     rows.append([InlineKeyboardButton("❌ Close", callback_data="stg:close")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_beta_features_keyboard(flags: dict[str, bool]) -> InlineKeyboardMarkup:
+    """Admin-only ON/OFF toggle panel for optional Bot API 10.5 Beta Features."""
+    labels = (
+        ("dm_topics", "🗂 DM Topics"),
+        ("rich_messages", "📊 Rich Messages"),
+        ("streaming_drafts", "⚡ Streaming Drafts"),
+        ("ephemeral_replies", "👁 Ephemeral Replies"),
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    for key, title in labels:
+        state_lbl = "ON" if flags.get(key) else "OFF"
+        icon = "🟢" if flags.get(key) else "⚪"
+        rows.append([InlineKeyboardButton(f"{icon} {title}: {state_lbl}", callback_data=f"stg:beta:{key}")])
+    rows.append([
+        InlineKeyboardButton("🧹 Reset DM Topics", callback_data="stg:beta_reset_topics"),
+        InlineKeyboardButton("⬅️ Back", callback_data="stg:main"),
+    ])
     return InlineKeyboardMarkup(rows)
 
 

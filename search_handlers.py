@@ -17,10 +17,18 @@ from datetime import datetime, time as dt_time, timedelta
 import html
 import logging
 import re
+import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
+from telegram.constants import ChatType, ParseMode
 from telegram.ext import ContextTypes
+
+from beta_features import (
+    ensure_dm_topic,
+    is_beta_enabled,
+    make_draft_id,
+    stream_search_draft_safe,
+)
 
 from config import (
     ADMIN_MAX_RANGE_PAGES,
@@ -455,15 +463,88 @@ async def _run_search_query(
     start_dt, end_dt, _ = _resolve_date_bounds(st)
 
     loading_txt = f"<blockquote>⏳ Searching <code>{html.escape(query_str[:50])}</code>...</blockquote>"
-    if is_new_text:
+    loop = asyncio.get_running_loop()
+    eff_chat = getattr(message_or_query, "chat", None)
+    is_private = bool(eff_chat and getattr(eff_chat, "type", None) == ChatType.PRIVATE)
+    if not eff_chat and getattr(message_or_query, "message", None):
+        mc = getattr(message_or_query.message, "chat", None)
+        is_private = bool(mc and getattr(mc, "type", None) == ChatType.PRIVATE)
+
+    existing_tid = getattr(message_or_query, "message_thread_id", None)
+    if existing_tid is None and getattr(message_or_query, "message", None):
+        existing_tid = getattr(message_or_query.message, "message_thread_id", None)
+
+    dm_search_tid = None
+    if is_private and is_beta_enabled("dm_topics"):
+        dm_search_tid = await ensure_dm_topic(
+            context.bot,
+            chat_id,
+            "search",
+            chat_type=ChatType.PRIVATE,
+            existing_thread_id=existing_tid,
+        )
+
+    use_draft = is_new_text and is_private and is_beta_enabled("streaming_drafts")
+    draft_id = make_draft_id() if use_draft else 0
+    draft_state = {"last_ts": 0.0, "ok": False}
+
+    if use_draft:
         if not is_chat_busy(chat_id):
             await cleanup_ephemeral_msg(context, chat_id)
-        status_msg = await message_or_query.reply_text(loading_txt, parse_mode=ParseMode.HTML)
-        st["menu_msg_id"] = getattr(status_msg, "message_id", None)
-        track_ephemeral_msg(context, chat_id, st["menu_msg_id"])
-    else:
-        status_msg = message_or_query
-        await _edit_message_safe(status_msg, loading_txt)
+        draft_state["ok"] = await stream_search_draft_safe(
+            context.bot,
+            chat_id,
+            draft_id,
+            loading_txt,
+            message_thread_id=dm_search_tid,
+        )
+        draft_state["last_ts"] = time.monotonic()
+
+    status_msg = None
+    if not draft_state["ok"]:
+        if is_new_text:
+            if not is_chat_busy(chat_id):
+                await cleanup_ephemeral_msg(context, chat_id)
+            if dm_search_tid and dm_search_tid != existing_tid:
+                status_msg = await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=loading_txt,
+                    parse_mode=ParseMode.HTML,
+                    message_thread_id=dm_search_tid,
+                )
+            else:
+                status_msg = await message_or_query.reply_text(loading_txt, parse_mode=ParseMode.HTML)
+            st["menu_msg_id"] = getattr(status_msg, "message_id", None)
+            track_ephemeral_msg(context, chat_id, st["menu_msg_id"])
+        else:
+            status_msg = message_or_query
+            await _edit_message_safe(status_msg, loading_txt)
+
+    def _search_progress(page_num: int, matched_n: int, tot_p: int) -> None:
+        if not draft_state["ok"]:
+            return
+        now_ts = time.monotonic()
+        if (now_ts - draft_state["last_ts"]) < 1.2:
+            return
+        draft_state["last_ts"] = now_ts
+        draft_txt = (
+            f"<blockquote>🔎 Searching <code>{html.escape(query_str[:45])}</code>...\n"
+            f"📄 Page <code>{page_num}/{max(page_num, tot_p)}</code> • "
+            f"<code>{matched_n}</code> match(es) so far</blockquote>"
+        )
+        try:
+            asyncio.run_coroutine_threadsafe(
+                stream_search_draft_safe(
+                    context.bot,
+                    chat_id,
+                    draft_id,
+                    draft_txt,
+                    message_thread_id=dm_search_tid,
+                ),
+                loop,
+            )
+        except Exception:
+            pass
 
     exclude_fn = is_post_sent if st.get("new_only") else None
     sk = st.get("site_key") if st.get("site_key") in SUPPORTED_SITES else "dropmms"
@@ -481,16 +562,26 @@ async def _run_search_query(
             limit=eff_limit,
             max_pages=eff_pages,
             exclude_url_fn=exclude_fn,
+            on_progress=_search_progress if draft_state["ok"] else None,
         )
     except Exception as e:
         logger.warning(f"Advanced search failed for {query_str!r}: {e}")
-        await _edit_message_safe(
-            status_msg,
-            f"<blockquote>⚠️ Search failed: <code>{html.escape(str(e)[:200])}</code></blockquote>",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("✏️ Edit Filters", callback_data="srch:edit"), InlineKeyboardButton("❌ Cancel", callback_data="srch:cancel")]
-            ]),
-        )
+        fail_txt = f"<blockquote>⚠️ Search failed: <code>{html.escape(str(e)[:200])}</code></blockquote>"
+        fail_kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✏️ Edit Filters", callback_data="srch:edit"), InlineKeyboardButton("❌ Cancel", callback_data="srch:cancel")]
+        ])
+        if status_msg is not None:
+            await _edit_message_safe(status_msg, fail_txt, reply_markup=fail_kb)
+        else:
+            sent_err = await context.bot.send_message(
+                chat_id=chat_id,
+                text=fail_txt,
+                parse_mode=ParseMode.HTML,
+                reply_markup=fail_kb,
+                message_thread_id=dm_search_tid,
+            )
+            st["menu_msg_id"] = getattr(sent_err, "message_id", None)
+            track_ephemeral_msg(context, chat_id, st["menu_msg_id"])
         return
 
     st["results"] = res.get("posts") or []
@@ -498,7 +589,18 @@ async def _run_search_query(
     st["page"] = 0
     st["search_done"] = True
     prev_txt, prev_kb = _build_preview_card(st)
-    await _edit_message_safe(status_msg, prev_txt, reply_markup=prev_kb)
+    if status_msg is not None:
+        await _edit_message_safe(status_msg, prev_txt, reply_markup=prev_kb)
+    else:
+        final_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=prev_txt,
+            parse_mode=ParseMode.HTML,
+            reply_markup=prev_kb,
+            message_thread_id=dm_search_tid,
+        )
+        st["menu_msg_id"] = getattr(final_msg, "message_id", None)
+        track_ephemeral_msg(context, chat_id, st["menu_msg_id"])
 
 
 def _matches_host_filter(details: dict, host_filter: str) -> bool:
