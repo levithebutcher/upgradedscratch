@@ -11,18 +11,28 @@
 import asyncio
 import html
 import logging
+from pathlib import Path
 import re
+import time
 from urllib.parse import urljoin, urlsplit
+import uuid
 
 from bs4 import BeautifulSoup
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType, ParseMode
-from telegram.error import Forbidden
+from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram.ext import ContextTypes
 
-from config import EXCLUDED_STREAMING_DOMAINS, STREAMING_PROVIDERS, is_admin
+from config import DEFAULT_PRIORITY, EXCLUDED_STREAMING_DOMAINS, STREAMING_PROVIDERS, is_admin
 
 logger = logging.getLogger(__name__)
+
+# In-memory only cache (zero disk writes): (user_id, site_key) -> latest fetched posts
+_LAST_POSTS: dict[tuple[int, str], list[dict]] = {}
+# Active download cancel events keyed by user_id (1 sandbox download per admin at a time)
+_ACTIVE_CANCELS: dict[int, asyncio.Event] = {}
+_PROGRESS_MIN_INTERVAL = 2.0
+_MAX_TRY_LINKS = 5
 
 TEST_SITES: dict[str, dict[str, str]] = {
     "mmsbee": {
@@ -522,6 +532,315 @@ def build_testsite_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def build_preview_keyboard(site_key: str, posts: list[dict]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    dl_row: list[InlineKeyboardButton] = []
+    for idx, p in enumerate(posts, 1):
+        if p.get("error"):
+            continue
+        if p.get("supported_links"):
+            dl_row.append(InlineKeyboardButton(f"📥 DL #{idx}", callback_data=f"ts:dl:{site_key}:{idx}"))
+    if dl_row:
+        rows.append(dl_row)
+    rows.append([
+        InlineKeyboardButton("🔄 Refresh", callback_data=f"ts:site:{site_key}"),
+        InlineKeyboardButton("⬅️ Sites", callback_data="ts:menu"),
+        InlineKeyboardButton("❌ Close", callback_data="ts:close"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def _order_candidate_links(links: list[str]) -> list[tuple[str, str]]:
+    """Order candidate URLs by DEFAULT_PRIORITY (deduped), keeping host label."""
+    rank = {prov: i for i, prov in enumerate(DEFAULT_PRIORITY)}
+    ordered: list[tuple[int, int, str, str]] = []
+    for pos, u in enumerate(_dedupe(links)):
+        prov = _match_provider(u) or "other"
+        ordered.append((rank.get(prov, len(rank) + 1), pos, prov, u))
+    ordered.sort(key=lambda t: (t[0], t[1]))
+    return [(prov, u) for _, _, prov, u in ordered]
+
+
+def _inject_site_headers(extracted: dict, site_key: str, post_url: str) -> dict:
+    """Attach safe Referer header when missing for direct-CDN sites (e.g. erome, desihub)."""
+    hdrs = dict(extracted.get("headers") or {})
+    if not any(k.lower() == "referer" for k in hdrs):
+        if site_key == "erome":
+            hdrs["Referer"] = "https://www.erome.com/"
+        elif site_key in ("desihub", "desibabe"):
+            hdrs["Referer"] = post_url or TEST_SITES.get(site_key, {}).get("url", "")
+    return {**extracted, "headers": hdrs}
+
+
+def _fmt_bytes(n: int | float) -> str:
+    val = max(0.0, float(n or 0.0))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} GB"
+
+
+def _fmt_dur(seconds: int | float) -> str:
+    s = max(0, int(round(seconds or 0)))
+    m, sec = divmod(s, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}:{m:02d}:{sec:02d}"
+    return f"{m:02d}:{sec:02d}"
+
+
+def _progress_bar(current: int, total: int, width: int = 12) -> str:
+    if total <= 0:
+        return "░" * width
+    ratio = max(0.0, min(1.0, current / total))
+    filled = int(round(ratio * width))
+    return ("█" * filled) + ("░" * (width - filled))
+
+
+def _cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Cancel Test", callback_data="ts:cancel")]])
+
+
+async def _safe_edit(status_msg, text: str, state: dict, *, force: bool = False, reply_markup=None) -> None:
+    if status_msg is None:
+        return
+    now = time.monotonic()
+    if now < state.get("retry_after", 0.0):
+        return
+    if not force and (now - state.get("last_ts", 0.0)) < _PROGRESS_MIN_INTERVAL:
+        return
+    if text == state.get("last_text"):
+        return
+    try:
+        await status_msg.edit_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+        state["last_ts"] = now
+        state["last_text"] = text
+    except RetryAfter as fw:
+        wait_s = int(getattr(fw, "retry_after", 3)) + 1
+        state["retry_after"] = now + wait_s
+        state["last_ts"] = now + wait_s
+    except BadRequest:
+        pass
+    except Exception:
+        pass
+
+
+async def download_and_send_test_video(
+    bot,
+    user_id: int,
+    post: dict,
+    *,
+    post_idx: int,
+    status_msg=None,
+    cancel_event: asyncio.Event | None = None,
+) -> dict:
+    """
+    Isolated sandbox video download+upload test for ONE post (zero DB writes):
+    tries up to _MAX_TRY_LINKS priority-ordered links, downloads the first working video,
+    prepares metadata+frame thumbnail, uploads strictly to caller's DM, and wipes temp dir.
+    """
+    from media_engine.cleaner import remove_path
+    from media_engine.extractors.manager import extract_media_link
+    from media_engine.media_prep import download_extracted_media, prepare_video_for_upload
+    from media_engine.mtproto_uploader import upload_video_group_hybrid
+
+    ev = cancel_event or asyncio.Event()
+    site_key = post.get("site_key") or "test"
+    site_label = post.get("site_label") or site_key
+    title = (post.get("title") or "Untitled").strip()
+    title_esc = html.escape(title[:80])
+    post_url = post.get("post_url") or post.get("url") or ""
+    candidates = _order_candidate_links(post.get("supported_links") or [])[:_MAX_TRY_LINKS]
+    total_avail = len(post.get("supported_links") or [])
+    if not candidates:
+        return {"ok": False, "error": "No supported links in this post.", "attempts": []}
+
+    tmp_dir = Path(__file__).resolve().parent / "temp" / f"testsite_{uuid.uuid4().hex[:8]}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    ui_state: dict = {"last_ts": 0.0, "retry_after": 0.0, "last_text": ""}
+    cancel_kb = _cancel_keyboard()
+    attempts: list[tuple[str, str]] = []
+
+    try:
+        for try_i, (prov, link_url) in enumerate(candidates, 1):
+            if ev.is_set():
+                return {"ok": False, "cancelled": True, "error": "Cancelled by user", "attempts": attempts}
+
+            await _safe_edit(
+                status_msg,
+                f"<blockquote>🧪 <b>Sandbox Test • {html.escape(site_label)}</b>\n"
+                f"🎬 {title_esc}\n"
+                f"🔎 Trying <code>{try_i}/{len(candidates)}</code>: <code>{html.escape(prov)}</code>...</blockquote>",
+                ui_state,
+                force=True,
+                reply_markup=cancel_kb,
+            )
+
+            dl_path: Path | None = None
+            thumb_path: Path | None = None
+            try:
+                t_ext = time.monotonic()
+                extracted = await extract_media_link(link_url)
+                if not extracted or not extracted.get("url"):
+                    raise RuntimeError("Extractor returned no stream URL")
+                extracted = _inject_site_headers(extracted, site_key, post_url)
+                ext_s = time.monotonic() - t_ext
+
+                if ev.is_set():
+                    return {"ok": False, "cancelled": True, "error": "Cancelled by user", "attempts": attempts}
+
+                t_dl = time.monotonic()
+                await _safe_edit(
+                    status_msg,
+                    f"<blockquote>🧪 <b>Sandbox Download • {html.escape(site_label)}</b>\n"
+                    f"🎬 {title_esc}\n"
+                    f"Host: <code>{html.escape(prov)}</code> • Type: <code>{html.escape(str(extracted.get('type', 'direct')))}</code>\n"
+                    f"[{_progress_bar(0, 1)}] <code>0.0%</code>\n"
+                    f"⏳ <i>Starting download...</i></blockquote>",
+                    ui_state,
+                    force=True,
+                    reply_markup=cancel_kb,
+                )
+
+                async def _dl_prog(cur: int, tot: int):
+                    if tot and tot > 0:
+                        pct = min(100.0, (cur / tot) * 100.0)
+                        line = f"[{_progress_bar(cur, tot)}] <code>{pct:.1f}%</code>\n📦 <code>{_fmt_bytes(cur)} / {_fmt_bytes(tot)}</code>"
+                    else:
+                        line = f"📦 <code>{_fmt_bytes(cur)}</code> downloaded"
+                    await _safe_edit(
+                        status_msg,
+                        f"<blockquote>🧪 <b>Sandbox Download • {html.escape(site_label)}</b>\n"
+                        f"🎬 {title_esc}\n"
+                        f"Host: <code>{html.escape(prov)}</code>\n"
+                        f"{line}</blockquote>",
+                        ui_state,
+                        reply_markup=cancel_kb,
+                    )
+
+                dl_path = await download_extracted_media(
+                    extracted,
+                    tmp_dir,
+                    f"ts_{site_key}_{post_idx}_{try_i}",
+                    progress_callback=_dl_prog,
+                    cancel_event=ev,
+                )
+                dl_s = time.monotonic() - t_dl
+                size_bytes = dl_path.stat().st_size if dl_path.exists() else 0
+
+                if ev.is_set():
+                    return {"ok": False, "cancelled": True, "error": "Cancelled by user", "attempts": attempts}
+
+                await _safe_edit(
+                    status_msg,
+                    f"<blockquote>⚙️ <b>Sandbox Preparing • {html.escape(site_label)}</b>\n"
+                    f"🎬 {title_esc}\n"
+                    f"Host: <code>{html.escape(prov)}</code> • Size: <code>{_fmt_bytes(size_bytes)}</code>\n"
+                    f"⏳ <i>Running FFmpeg metadata + thumbnail...</i></blockquote>",
+                    ui_state,
+                    force=True,
+                    reply_markup=cancel_kb,
+                )
+                dl_path, duration, width, height, thumb_path = await prepare_video_for_upload(dl_path)
+                size_bytes = dl_path.stat().st_size if dl_path.exists() else size_bytes
+
+                if ev.is_set():
+                    return {"ok": False, "cancelled": True, "error": "Cancelled by user", "attempts": attempts}
+
+                t_up = time.monotonic()
+                await _safe_edit(
+                    status_msg,
+                    f"<blockquote>📤 <b>Sandbox Uploading • {html.escape(site_label)}</b>\n"
+                    f"🎬 {title_esc}\n"
+                    f"Host: <code>{html.escape(prov)}</code> • Size: <code>{_fmt_bytes(size_bytes)}</code>\n"
+                    f"[{_progress_bar(0, max(1, size_bytes))}] <code>0.0%</code></blockquote>",
+                    ui_state,
+                    force=True,
+                    reply_markup=cancel_kb,
+                )
+
+                async def _up_prog(cur: int, tot: int):
+                    denom = max(1, tot or size_bytes)
+                    pct = min(100.0, (cur / denom) * 100.0)
+                    await _safe_edit(
+                        status_msg,
+                        f"<blockquote>📤 <b>Sandbox Uploading • {html.escape(site_label)}</b>\n"
+                        f"🎬 {title_esc}\n"
+                        f"Host: <code>{html.escape(prov)}</code>\n"
+                        f"[{_progress_bar(cur, denom)}] <code>{pct:.1f}%</code>\n"
+                        f"📦 <code>{_fmt_bytes(cur)} / {_fmt_bytes(denom)}</code></blockquote>",
+                        ui_state,
+                        reply_markup=cancel_kb,
+                    )
+
+                cap_lines = [
+                    f"<blockquote>🧪 <b>Sandbox Test • {html.escape(site_label)}</b>",
+                    f"🎬 <b>{html.escape(title[:160])}</b>",
+                    f"✅ Host: <code>{html.escape(prov)}</code> • <code>{_fmt_bytes(size_bytes)}</code> • <code>{_fmt_dur(duration)}</code>",
+                    f"⏱️ Extract: <code>{ext_s:.1f}s</code> • DL: <code>{dl_s:.1f}s</code> • Videos in post: <code>{total_avail}</code>",
+                ]
+                if attempts:
+                    failed_str = ", ".join(f"{html.escape(fp)}" for fp, _ in attempts[:3])
+                    cap_lines.append(f"↩️ Fallback after: <code>{failed_str}</code>")
+                cap_lines.append("</blockquote>")
+                if post_url:
+                    cap_lines.append(f'🔗 <a href="{html.escape(post_url, quote=True)}">Original Post</a>')
+                caption = "\n".join(cap_lines)[:1020]
+
+                item = {
+                    "path": dl_path,
+                    "duration": duration,
+                    "width": width,
+                    "height": height,
+                    "thumb": thumb_path,
+                }
+                via = await upload_video_group_hybrid(
+                    bot,
+                    user_id,
+                    [item],
+                    caption=caption,
+                    progress_callback=_up_prog,
+                    cancel_event=ev,
+                )
+                up_s = time.monotonic() - t_up
+                return {
+                    "ok": True,
+                    "provider": prov,
+                    "via": via,
+                    "size_bytes": size_bytes,
+                    "duration": duration,
+                    "ext_s": ext_s,
+                    "dl_s": dl_s,
+                    "up_s": up_s,
+                    "attempts": attempts,
+                }
+            except asyncio.CancelledError:
+                return {"ok": False, "cancelled": True, "error": "Cancelled by user", "attempts": attempts}
+            except Exception as exc:
+                reason = (str(exc) or type(exc).__name__).strip()[:140]
+                logger.warning("testsite [%s] dl failed on %s (%s): %s", site_key, prov, link_url, reason)
+                attempts.append((prov, reason))
+            finally:
+                if dl_path is not None:
+                    remove_path(dl_path)
+                if thumb_path is not None:
+                    remove_path(thumb_path)
+
+        return {
+            "ok": False,
+            "error": attempts[-1][1] if attempts else "All links failed",
+            "attempts": attempts,
+        }
+    finally:
+        remove_path(tmp_dir)
+
+
 def _format_host_summary(urls: list[str]) -> str:
     hosts: list[str] = []
     seen: set[str] = set()
@@ -565,7 +884,7 @@ def format_test_preview_html(posts: list[dict], site_key: str) -> str:
             lines.append(f"   • <a href=\"{s_esc}\">{s_label}</a>")
         lines.append("")
 
-    lines.append("<i>Sandbox only — polling, /forums, /search & sent_posts untouched.</i>")
+    lines.append("<i>Tap DL #1/#2/#3 below to test real video download → DM upload (sandbox only, sent_posts untouched).</i>")
     text = "\n".join(lines)
     return text[:3950]
 
@@ -629,6 +948,113 @@ async def handle_testsite_callback(update: Update, context: ContextTypes.DEFAULT
                 pass
         return
 
+    if data == "ts:menu":
+        await query.answer()
+        menu_text = (
+            "🧪 <b>Extra Sites Test Sandbox</b>\n"
+            "Kisi site ko tap karo — latest 3 posts ka preview + <b>DL #1/#2/#3</b> buttons DM mein aayenge.\n"
+            "<i>(Polling, /forums, /search, aur sent_posts.json bilkul untouched rahenge.)</i>"
+        )
+        try:
+            await query.edit_message_text(
+                menu_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_testsite_keyboard(),
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            await context.bot.send_message(
+                chat_id=user.id,
+                text=menu_text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_testsite_keyboard(),
+                disable_web_page_preview=True,
+            )
+        return
+
+    if data == "ts:cancel":
+        ev = _ACTIVE_CANCELS.get(user.id)
+        if ev and not ev.is_set():
+            ev.set()
+            await query.answer("Cancelling test download...")
+        else:
+            await query.answer("No active test download.")
+        return
+
+    if data.startswith("ts:dl:"):
+        parts = data.split(":")
+        if len(parts) != 4:
+            await query.answer("Invalid download button.", show_alert=True)
+            return
+        site_key, idx_raw = parts[2], parts[3]
+        if site_key not in TEST_SITES or not idx_raw.isdigit():
+            await query.answer("Invalid site/post.", show_alert=True)
+            return
+        idx = int(idx_raw)
+        posts = _LAST_POSTS.get((user.id, site_key)) or []
+        if idx < 1 or idx > len(posts):
+            await query.answer("Preview expired — tap Refresh first.", show_alert=True)
+            return
+        if user.id in _ACTIVE_CANCELS:
+            await query.answer("Ek test download already chal raha hai — Cancel ya wait karo.", show_alert=True)
+            return
+
+        post = posts[idx - 1]
+        label = TEST_SITES[site_key]["label"]
+        await query.answer(f"Starting test DL #{idx} ({label})...")
+        ev = asyncio.Event()
+        _ACTIVE_CANCELS[user.id] = ev
+        status_msg = None
+        try:
+            status_msg = await context.bot.send_message(
+                chat_id=user.id,
+                text=f"<blockquote>🧪 <b>Sandbox Test • {html.escape(label)}</b>\n⏳ Preparing DL #{idx}...</blockquote>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=_cancel_keyboard(),
+                disable_web_page_preview=True,
+            )
+            res = await download_and_send_test_video(
+                context.bot,
+                user.id,
+                post,
+                post_idx=idx,
+                status_msg=status_msg,
+                cancel_event=ev,
+            )
+            if res.get("ok"):
+                summary = (
+                    f"<blockquote>✅ <b>Sandbox Test Passed • {html.escape(label)} (#{idx})</b>\n"
+                    f"Host: <code>{html.escape(res['provider'])}</code> • Via: <code>{html.escape(res['via'])}</code>\n"
+                    f"Size: <code>{_fmt_bytes(res['size_bytes'])}</code> • Dur: <code>{_fmt_dur(res['duration'])}</code>\n"
+                    f"Extract: <code>{res['ext_s']:.1f}s</code> • DL: <code>{res['dl_s']:.1f}s</code> • UP: <code>{res['up_s']:.1f}s</code>"
+                )
+                if res.get("attempts"):
+                    summary += "\n↩️ Failed first: " + ", ".join(
+                        f"<code>{html.escape(fp)}</code>" for fp, _ in res["attempts"][:3]
+                    )
+                summary += "</blockquote>"
+            elif res.get("cancelled"):
+                summary = f"<blockquote>🛑 <b>Sandbox Test Cancelled • {html.escape(label)} (#{idx})</b></blockquote>"
+            else:
+                att_lines = [
+                    f"• <code>{html.escape(fp)}</code>: <code>{html.escape(fr[:90])}</code>"
+                    for fp, fr in (res.get("attempts") or [])[:5]
+                ]
+                body = "\n".join(att_lines) or f"• <code>{html.escape(str(res.get('error', 'Failed')))}</code>"
+                summary = f"<blockquote>❌ <b>Sandbox Test Failed • {html.escape(label)} (#{idx})</b>\n{body}</blockquote>"
+
+            if status_msg is not None:
+                try:
+                    await status_msg.edit_text(summary, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+                except Exception:
+                    pass
+        except Forbidden:
+            if query.message:
+                await query.message.reply_text("⚠️ DM blocked — bot ko DM mein /start karo.")
+        finally:
+            _ACTIVE_CANCELS.pop(user.id, None)
+        return
+
     if not data.startswith("ts:site:"):
         await query.answer("Unknown action.", show_alert=True)
         return
@@ -640,9 +1066,12 @@ async def handle_testsite_callback(update: Update, context: ContextTypes.DEFAULT
 
     label = TEST_SITES[site_key]["label"]
     await query.answer(f"Fetching {label}...")
+    reply_markup = build_testsite_keyboard()
     try:
         posts = await asyncio.to_thread(fetch_test_site_latest, site_key, 3)
+        _LAST_POSTS[(user.id, site_key)] = posts
         card = format_test_preview_html(posts, site_key)
+        reply_markup = build_preview_keyboard(site_key, posts)
     except Exception as exc:
         logger.warning("testsite [%s] fetch failed: %s", site_key, exc)
         card = (
@@ -656,6 +1085,7 @@ async def handle_testsite_callback(update: Update, context: ContextTypes.DEFAULT
             chat_id=user.id,
             text=card,
             parse_mode=ParseMode.HTML,
+            reply_markup=reply_markup,
             disable_web_page_preview=True,
         )
     except Forbidden:
