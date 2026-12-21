@@ -21,9 +21,13 @@ from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TelegramError
 
 from config import (
+    DESIBABE_ENABLED,
+    DESIHUB_ENABLED,
     MMSBEE_ENABLED,
     MMSTOWN_ENABLED,
     OWNER_ID,
+    POLL_DESIBABE_THREAD_ID,
+    POLL_DESIHUB_THREAD_ID,
     POLL_DROPMMS_THREAD_ID,
     POLL_FORUM_CHAT_ID,
     POLL_FORUM_URL,
@@ -120,6 +124,10 @@ def _resolve_site_thread_id(target_chat_id: int | str, site_key: str) -> int | N
         return POLL_MMSTOWN_THREAD_ID
     if site_key == "mmsbee":
         return POLL_MMSBEE_THREAD_ID
+    if site_key == "desihub":
+        return POLL_DESIHUB_THREAD_ID
+    if site_key == "desibabe":
+        return POLL_DESIBABE_THREAD_ID
     return POLL_DROPMMS_THREAD_ID
 
 
@@ -654,16 +662,17 @@ async def _poll_single_site(
     dups_skipped = 0
 
     try:
-        if site_key == "mmsbee":
-            # MmsBee homepage lists newest 32 videos in 1 HTTP request (no timestamps on cards).
-            # Avoid 32 extra post-page fetches when 0 new posts exist.
+        if site_key in ("mmsbee", "desihub", "desibabe"):
+            # Single-feed sites list newest posts newest-first in 1 HTTP call (no card timestamps).
+            # Avoid extra post-page fetches when 0 new posts exist.
+            page_cap = 32 if site_key == "mmsbee" else 12
             gap_s = (run_start - last_poll_dt).total_seconds() if last_poll_dt is not None else 0.0
             is_catchup = last_poll_dt is not None and gap_s > (POLL_INTERVAL_SECONDS * 1.5)
             posts = await asyncio.to_thread(
                 get_site_recent_posts_for_site,
                 site_key,
-                limit=32 if last_poll_dt is not None else POLL_MAX_POSTS * 2,
-                per_forum_limit=32,
+                limit=page_cap if last_poll_dt is not None else POLL_MAX_POSTS * 2,
+                per_forum_limit=page_cap,
             )
             unseen = [p for p in (posts or []) if not is_post_sent(p["url"])]
             raw_new = unseen if last_poll_dt is not None else unseen[:POLL_MAX_POSTS]
@@ -1054,8 +1063,9 @@ async def _poll_single_site(
 
 async def poll_new_posts(context) -> None:
     """
-    Single 30-min JobQueue cycle: sequentially polls DropMMS -> VideMMS24 -> MMSTown -> MmsBee (zero clash).
-    Topics: DropMMS 393, VideMMS24 391, MMSTown 891, MmsBee 899, progress/notices -> General.
+    Single 30-min JobQueue cycle: sequentially polls all enabled sites (zero clash).
+    Topics: DropMMS 393, VideMMS24 391, MMSTown 891, MmsBee 899, DesiHub 907, DesiBabe 908.
+    Progress/notices -> General.
     """
     global _poll_running
     target_chat_id = resolve_polling_chat_id()
@@ -1072,49 +1082,34 @@ async def poll_new_posts(context) -> None:
     bot: Bot = context.bot
     poll_scope = str(state.get("scope") or POLL_SCOPE or "site").lower()
 
-    logger.info("Polling started: checking DropMMS, VideMMS24, MMSTown & MmsBee sequentially...")
+    logger.info("Polling started: checking enabled sites sequentially...")
     start_poll_runtime("Checking posts", target_chat_id=target_chat_id)
     site_results: list[dict] = []
+    poll_plan = [("dropmms", poll_scope)]
+    if VIDEMMS_ENABLED:
+        poll_plan.append(("videmms", "site"))
+    if MMSTOWN_ENABLED:
+        poll_plan.append(("mmstown", "site"))
+    if MMSBEE_ENABLED:
+        poll_plan.append(("mmsbee", "site"))
+    if DESIHUB_ENABLED:
+        poll_plan.append(("desihub", "site"))
+    if DESIBABE_ENABLED:
+        poll_plan.append(("desibabe", "site"))
+
     try:
-        dm_res = await _poll_single_site(
-            bot,
-            target_chat_id,
-            site_key="dropmms",
-            poll_scope=poll_scope,
-            state=state,
-            run_start=run_start,
-        )
-        site_results.append(dm_res)
-        if not dm_res.get("cancelled") and VIDEMMS_ENABLED:
-            vm_res = await _poll_single_site(
+        for sk, sk_scope in poll_plan:
+            res = await _poll_single_site(
                 bot,
                 target_chat_id,
-                site_key="videmms",
-                poll_scope="site",
+                site_key=sk,
+                poll_scope=sk_scope,
                 state=state,
                 run_start=run_start,
             )
-            site_results.append(vm_res)
-        if not any(r.get("cancelled") for r in site_results) and MMSTOWN_ENABLED:
-            mt_res = await _poll_single_site(
-                bot,
-                target_chat_id,
-                site_key="mmstown",
-                poll_scope="site",
-                state=state,
-                run_start=run_start,
-            )
-            site_results.append(mt_res)
-        if not any(r.get("cancelled") for r in site_results) and MMSBEE_ENABLED:
-            mb_res = await _poll_single_site(
-                bot,
-                target_chat_id,
-                site_key="mmsbee",
-                poll_scope="site",
-                state=state,
-                run_start=run_start,
-            )
-            site_results.append(mb_res)
+            site_results.append(res)
+            if res.get("cancelled"):
+                break
         if not any(r.get("cancelled") for r in site_results):
             await _send_combined_poll_completion_notice(
                 bot,
@@ -1147,6 +1142,10 @@ def mark_existing_posts_as_sent(limit: int = 20) -> None:
             sites_to_seed.append(("mmstown", "site"))
         if MMSBEE_ENABLED:
             sites_to_seed.append(("mmsbee", "site"))
+        if DESIHUB_ENABLED:
+            sites_to_seed.append(("desihub", "site"))
+        if DESIBABE_ENABLED:
+            sites_to_seed.append(("desibabe", "site"))
 
         total_marked = 0
         for site_key, s_scope in sites_to_seed:

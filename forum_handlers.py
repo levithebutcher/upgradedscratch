@@ -279,12 +279,10 @@ def _forum_store(context: ContextTypes.DEFAULT_TYPE) -> dict[str, dict]:
 
 def _site_forum_cb_id(raw_id: str, site_key: str) -> str:
     rid = str(raw_id)
-    if site_key == "videmms" and not rid.startswith("v"):
-        return f"v{rid}"
-    if site_key == "mmstown" and not rid.startswith("m"):
-        return f"m{rid}"
-    if site_key == "mmsbee" and not rid.startswith("b"):
-        return f"b{rid}"
+    prefixes = {"videmms": "v", "mmstown": "m", "mmsbee": "b", "desihub": "h", "desibabe": "d"}
+    pref = prefixes.get(site_key, "")
+    if pref and not rid.startswith(pref):
+        return f"{pref}{rid}"
     return rid
 
 
@@ -312,10 +310,13 @@ def register_custom_forum_url(context: ContextTypes.DEFAULT_TYPE, forum_url: str
     if m:
         fid = _site_forum_cb_id(m.group(1), site_key)
     else:
-        prefix = (
-            "vc" if site_key == "videmms"
-            else ("mc" if site_key == "mmstown" else ("bc" if site_key == "mmsbee" else "c"))
-        )
+        prefix = {
+            "videmms": "vc",
+            "mmstown": "mc",
+            "mmsbee": "bc",
+            "desihub": "hc",
+            "desibabe": "dc",
+        }.get(site_key, "c")
         fid = prefix + hashlib.md5(forum_url.encode("utf-8")).hexdigest()[:8]
 
     store = _forum_store(context)
@@ -478,6 +479,16 @@ async def _show_site_forums(
         )
         return
     forums = register_forums(context, raw_forums, site_key=sk)
+    if len(forums) == 1 and sk in ("desihub", "desibabe"):
+        sole = forums[0]
+        track_ephemeral_msg(context, chat_id, getattr(target_msg, "message_id", None) or getattr(getattr(target_msg, "message", None), "message_id", None))
+        _set_awaiting_filter(context, sole["id"], expected_kind=None, menu_msg_id=getattr(getattr(target_msg, "message", target_msg), "message_id", None))
+        await _edit_message_safe(
+            target_msg,
+            _filter_menu_text(sole),
+            reply_markup=build_filter_menu_keyboard(sole["id"], include_back=True),
+        )
+        return
     markup, page, total_pages = build_forum_picker_keyboard(
         forums,
         page=page,
@@ -1433,7 +1444,11 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         if not forum:
             sk_guess = (
                 "videmms" if fid.startswith("v")
-                else ("mmstown" if fid.startswith("m") else ("mmsbee" if fid.startswith("b") else "dropmms"))
+                else "mmstown" if fid.startswith("m")
+                else "mmsbee" if fid.startswith("b")
+                else "desihub" if fid.startswith("h")
+                else "desibabe" if fid.startswith("d")
+                else "dropmms"
             )
             try:
                 raw_forums = await asyncio.to_thread(get_usable_forums_for_site, sk_guess)

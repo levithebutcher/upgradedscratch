@@ -27,6 +27,8 @@ from config import (
     DEFAULT_MODE,
     DEFAULT_PRIORITY,
     POLL_SCOPE,
+    DESIBABE_MIRROR_DOMAINS,
+    DESIHUB_MIRROR_DOMAINS,
     MMSBEE_MIRROR_DOMAINS,
     MMSTOWN_MIRROR_DOMAINS,
     VIDEMMS_MIRROR_DOMAINS,
@@ -194,10 +196,22 @@ def _is_mmsbee_url(url: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in MMSBEE_MIRROR_DOMAINS)
 
 
+def _next_site_prefix(url: str) -> str:
+    try:
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
+    except Exception:
+        return ""
+    if any(host == d or host.endswith("." + d) for d in DESIHUB_MIRROR_DOMAINS):
+        return "desihub"
+    if any(host == d or host.endswith("." + d) for d in DESIBABE_MIRROR_DOMAINS):
+        return "desibabe"
+    return ""
+
+
 def _canonical_post_key(post_url: str) -> str:
-    """Mirror-independent key banayein (DropMMS: topic:<id>, VideMMS24: videmms:topic:<id>, MMSTown: mmstown:topic:<id>, MmsBee: mmsbee:<slug>)."""
+    """Mirror-independent canonical key for every supported site."""
     raw = str(post_url or "").strip()
-    if raw.startswith(("topic:", "videmms:topic:", "mmstown:topic:", "mmsbee:")):
+    if raw.startswith(("topic:", "videmms:topic:", "mmstown:topic:", "mmsbee:", "desihub:", "desibabe:")):
         return raw
     try:
         parsed = urlparse(raw)
@@ -207,6 +221,13 @@ def _canonical_post_key(post_url: str) -> str:
         parsed = None
         path = raw
         query = ""
+
+    next_pref = _next_site_prefix(raw)
+    if next_pref:
+        slug = path.strip("/").lower()
+        if slug.startswith("post/"):
+            slug = slug[5:]
+        return f"{next_pref}:{slug or raw.lower()}"
 
     if _is_mmsbee_url(raw):
         slug = re.sub(r"/page/\d+/?$", "/", path).strip("/").lower()
@@ -825,6 +846,9 @@ def _canonical_forum_key(forum_url: str) -> str:
     path = re.sub(r"/page/\d+/?$", "/", path).rstrip("/").lower()
     if _is_mmsbee_url(raw):
         return f"mmsbee:{path or raw.lower()}"
+    next_pref = _next_site_prefix(raw)
+    if next_pref:
+        return f"{next_pref}:{path or raw.lower()}"
     if _is_mmstown_url(raw):
         return f"mmstown:{path or raw.lower()}"
     return path or raw.lower()

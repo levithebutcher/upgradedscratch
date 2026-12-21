@@ -131,7 +131,27 @@ MMSBEE_MIRROR_DOMAINS = [
 MMSBEE_BASE_URL = (os.environ.get("MMSBEE_BASE_URL") or "https://mmsbee42.run").strip().rstrip("/")
 MMSBEE_ENABLED = os.environ.get("MMSBEE_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 
-ALL_SITE_DOMAINS = SITE_DOMAINS + VIDEMMS_MIRROR_DOMAINS + MMSTOWN_MIRROR_DOMAINS + MMSBEE_MIRROR_DOMAINS
+# Fifth & sixth sites: DesiHub & DesiBabe (shared Next.js direct-MP4 template)
+DESIHUB_MIRROR_DOMAINS = [
+    "desihub.sh",
+]
+DESIHUB_BASE_URL = (os.environ.get("DESIHUB_BASE_URL") or "https://desihub.sh").strip().rstrip("/")
+DESIHUB_ENABLED = os.environ.get("DESIHUB_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+DESIBABE_MIRROR_DOMAINS = [
+    "desibabe.co",
+]
+DESIBABE_BASE_URL = (os.environ.get("DESIBABE_BASE_URL") or "https://desibabe.co").strip().rstrip("/")
+DESIBABE_ENABLED = os.environ.get("DESIBABE_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+ALL_SITE_DOMAINS = (
+    SITE_DOMAINS
+    + VIDEMMS_MIRROR_DOMAINS
+    + MMSTOWN_MIRROR_DOMAINS
+    + MMSBEE_MIRROR_DOMAINS
+    + DESIHUB_MIRROR_DOMAINS
+    + DESIBABE_MIRROR_DOMAINS
+)
 
 # Forum page / post page ke URL patterns
 TOPIC_URL_PATTERN = "/topic/"        # Post ka URL isme hota hai
@@ -364,6 +384,8 @@ POLL_DROPMMS_THREAD_ID = _parse_int(os.environ.get("POLL_DROPMMS_THREAD_ID"), 39
 POLL_VIDEMMS_THREAD_ID = _parse_int(os.environ.get("POLL_VIDEMMS_THREAD_ID"), 391)
 POLL_MMSTOWN_THREAD_ID = _parse_int(os.environ.get("POLL_MMSTOWN_THREAD_ID"), 891)
 POLL_MMSBEE_THREAD_ID = _parse_int(os.environ.get("POLL_MMSBEE_THREAD_ID"), 899)
+POLL_DESIHUB_THREAD_ID = _parse_int(os.environ.get("POLL_DESIHUB_THREAD_ID"), 907)
+POLL_DESIBABE_THREAD_ID = _parse_int(os.environ.get("POLL_DESIBABE_THREAD_ID"), 908)
 
 
 # ===============================================================

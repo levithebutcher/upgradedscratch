@@ -35,18 +35,6 @@ _PROGRESS_MIN_INTERVAL = 2.0
 _MAX_TRY_LINKS = 5
 
 TEST_SITES: dict[str, dict[str, str]] = {
-    "desihub": {
-        "label": "DesiHub",
-        "url": "https://desihub.sh/",
-        "kind": "next_direct",
-        "note": "Direct MP4 + imgs",
-    },
-    "desibabe": {
-        "label": "DesiBabe",
-        "url": "https://desibabe.co/",
-        "kind": "next_direct",
-        "note": "Direct MP4 + imgs",
-    },
     "erome": {
         "label": "Erome",
         "url": "https://www.erome.com/explore",

@@ -373,16 +373,22 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         lines.append(f"• MMSTown: <code>✅ {mt_cnt} new sent{mt_dup_txt}</code>")
 
     from storage import get_site_poll_stats
-    mb_st = get_site_poll_stats(state, "mmsbee")
-    mb_ok_dt = parse_iso_to_ist(mb_st.get("last_success_at"))
-    mb_err = mb_st.get("last_error") or ""
-    if mb_err:
-        lines.append(f"• MmsBee: <code>❌ {html.escape(mb_err[:120])}</code>")
-    elif mb_ok_dt is not None:
-        mb_cnt = int(mb_st.get("last_new_count") or 0)
-        mb_dups = int(mb_st.get("last_dups_skipped") or 0)
-        mb_dup_txt = f" • {mb_dups} dup skipped" if mb_dups else ""
-        lines.append(f"• MmsBee: <code>✅ {mb_cnt} new sent{mb_dup_txt}</code>")
+    extra_site_rows: list[tuple[str, str]] = []
+    for _sk, _lbl in (("mmsbee", "MmsBee"), ("desihub", "DesiHub"), ("desibabe", "DesiBabe")):
+        _st = get_site_poll_stats(state, _sk)
+        _ok_dt = parse_iso_to_ist(_st.get("last_success_at"))
+        _err = _st.get("last_error") or ""
+        if _err:
+            lines.append(f"• {_lbl}: <code>❌ {html.escape(_err[:120])}</code>")
+            extra_site_rows.append((_lbl, f"❌ {_err[:80]}"))
+        elif _ok_dt is not None:
+            _cnt = int(_st.get("last_new_count") or 0)
+            _dups = int(_st.get("last_dups_skipped") or 0)
+            _dup_txt = f" • {_dups} dup skipped" if _dups else ""
+            lines.append(f"• {_lbl}: <code>✅ {_cnt} new sent{_dup_txt}</code>")
+            extra_site_rows.append((_lbl, f"✅ {_cnt} new" + (f" • {_dups} dup" if _dups else "")))
+        else:
+            extra_site_rows.append((_lbl, "Not run yet"))
 
     if checkpoint_dt is not None:
         lines.append(f"• Resume From: <code>{_fmt_dt_short(checkpoint_dt)}</code>")
@@ -428,13 +434,6 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         mt_cnt = int(state.get("last_new_count_mmstown") or 0)
         mt_dups = int(state.get("last_dups_skipped_mmstown") or 0)
         mt_cell = f"✅ {mt_cnt} new" + (f" • {mt_dups} dup" if mt_dups else "")
-    mb_cell = "Not run yet"
-    if mb_err:
-        mb_cell = f"❌ {mb_err[:80]}"
-    elif mb_ok_dt is not None:
-        mb_cnt = int(mb_st.get("last_new_count") or 0)
-        mb_dups = int(mb_st.get("last_dups_skipped") or 0)
-        mb_cell = f"✅ {mb_cnt} new" + (f" • {mb_dups} dup" if mb_dups else "")
     last_run_str = (
         f"`{_fmt_dt_short(last_success_dt)}` ({_fmt_duration_short((now - last_success_dt).total_seconds())} ago)"
         if last_success_dt is not None
@@ -468,7 +467,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         dropmms_cell=drop_cell,
         videmms_cell=vm_cell,
         mmstown_cell=mt_cell,
-        extra_site_rows=[("MmsBee", mb_cell)],
+        extra_site_rows=extra_site_rows,
         today_sent=today_sent,
         total_tracked=total_tracked,
         extra_bullets=extra_bullets or None,
