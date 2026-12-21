@@ -11,22 +11,13 @@ import re
 import time
 
 from telegram import Update
-from telegram.constants import ChatType, ParseMode
+from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
-from beta_features import (
-    BETA_FEATURE_META,
-    ensure_dm_topic,
-    format_status_rich_markdown,
-    is_beta_enabled,
-    send_ephemeral_html_safe,
-    send_rich_message_safe,
-    toggle_dm_topics_setting,
-)
 from config import DEFAULT_PRIORITY, POLL_INTERVAL_SECONDS, POLL_SCOPE, POLL_TARGET_CHAT_ID, is_admin
+from rich_messages import format_status_rich_markdown, send_rich_message_safe
 from forum_handlers import _answer_query_safe, _edit_message_safe, clear_awaiting_filter, delete_message_safe
 from keyboards import (
-    build_beta_features_keyboard,
     build_poll_target_prompt_keyboard,
     build_polling_keyboard,
     build_priority_keyboard,
@@ -35,13 +26,10 @@ from keyboards import (
 )
 from polling import poll_new_posts, resolve_polling_chat_id
 from storage import (
-    clear_dm_topics_for_chat,
-    get_beta_features,
     get_manual_job,
     get_polling_state,
     get_sent_stats,
     get_user_settings,
-    set_beta_feature,
     set_polling_scope,
     set_polling_state,
     set_user_mode,
@@ -181,43 +169,15 @@ def _disable_polling(context: ContextTypes.DEFAULT_TYPE) -> bool:
 # SLASH COMMANDS: /settings, /status, + /mode /priority /polling
 # ===============================================================
 
-def _format_beta_text(flags: dict[str, bool], note: str = "") -> str:
-    lines = [
-        "🧪 <b>Beta Features (Bot API 10.5)</b>",
-        "<i>All toggles default OFF — tap any row to enable or rollback immediately:</i>",
-        "",
-    ]
-    for key, title, desc in BETA_FEATURE_META:
-        st = "<b>ON</b>" if flags.get(key) else "OFF"
-        lines.append(f"• {title}: {st} — <i>{html.escape(desc)}</i>")
-    if note:
-        lines.append("")
-        lines.append(f"ℹ️ <i>{html.escape(note)}</i>")
-    return "<blockquote>" + "\n".join(lines) + "</blockquote>"
-
-
 async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     user = update.effective_user
     if not message or not user:
         return
-    txt = _format_settings_text(user.id, context)
-    mk = _settings_markup(user.id, context)
-    is_group = bool(update.effective_chat and update.effective_chat.type != ChatType.PRIVATE)
-    if is_group and is_beta_enabled("ephemeral_replies"):
-        if await send_ephemeral_html_safe(
-            context.bot,
-            message.chat_id,
-            txt,
-            user_id=user.id,
-            reply_markup=mk,
-            message_thread_id=getattr(message, "message_thread_id", None),
-        ):
-            return
     await message.reply_text(
-        txt,
+        _format_settings_text(user.id, context),
         parse_mode=ParseMode.HTML,
-        reply_markup=mk,
+        reply_markup=_settings_markup(user.id, context),
     )
 
 
@@ -426,104 +386,66 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     lines.append(f"• Tracked: <code>{today_sent} today • {total_tracked} total</code>")
 
     markup = _append_manual_status_lines(lines, message.chat_id, user.id)
-    html_text = "<blockquote>" + "\n".join(lines) + "</blockquote>"
 
-    chat_type = update.effective_chat.type if update.effective_chat else None
-    is_group = bool(chat_type and chat_type != ChatType.PRIVATE)
-    use_eph = is_group and is_beta_enabled("ephemeral_replies")
-    dm_tid = None
-    if chat_type == ChatType.PRIVATE and is_beta_enabled("dm_topics"):
-        dm_tid = await ensure_dm_topic(
-            context.bot,
-            message.chat_id,
-            "status",
-            chat_type=chat_type,
-            existing_thread_id=getattr(message, "message_thread_id", None),
-        )
-
-    if is_beta_enabled("rich_messages"):
-        drop_cell = "Not run yet"
-        if last_status == "ok":
-            drop_cell = f"✅ {state.get('last_new_count', 0)} new • {dur:.1f}s"
-        elif last_status == "error":
-            drop_cell = f"❌ Error • {dur:.1f}s"
-        vm_cell = "Not run yet"
-        if vm_err:
-            vm_cell = f"❌ {vm_err[:80]}"
-        elif vm_ok_dt is not None:
-            vm_cnt = int(state.get("last_new_count_videmms") or 0)
-            dups = int(state.get("last_dups_skipped") or 0)
-            vm_cell = f"✅ {vm_cnt} new" + (f" • {dups} dup" if dups else "")
-        last_run_str = (
-            f"`{_fmt_dt_short(last_success_dt)}` ({_fmt_duration_short((now - last_success_dt).total_seconds())} ago)"
-            if last_success_dt is not None
-            else ("Failed before first success" if state.get("last_status") == "error" else "Not run yet")
-        )
-        next_check_str = "Unavailable"
-        if jq_ok and poll_on:
-            jobs = context.application.job_queue.get_jobs_by_name("polling")
-            next_t = getattr(jobs[0], "next_t", None) if jobs else None
-            if next_t is not None:
-                if next_t.tzinfo is None:
-                    next_t = next_t.replace(tzinfo=timezone.utc)
-                next_ist = next_t.astimezone(IST)
-                rem = (next_ist - now).total_seconds()
-                next_check_str = f"`{_fmt_dt_short(next_ist)}` (" + (f"in {_fmt_duration_short(rem)}" if rem > 0 else "due now") + ")"
-            else:
-                next_check_str = "Scheduled"
-        elif jq_ok:
-            next_check_str = "Paused (Polling OFF)"
-        extra_bullets = [
-            re.sub(r"<[^>]+>", "", ln).lstrip("• ").strip()
-            for ln in lines
-            if any(k in ln for k in ("Active Poll:", "Manual Job:", "Paused Job:", "Last Manual:", "• Stage:", "• Progress:"))
-        ]
-        md_text = format_status_rich_markdown(
-            polling_status=polling_status,
-            poll_interval_min=POLL_INTERVAL_SECONDS // 60,
-            target_str=str(target or "Not set") if is_admin(user.id) else None,
-            last_run_str=last_run_str,
-            next_check_str=next_check_str,
-            dropmms_cell=drop_cell,
-            videmms_cell=vm_cell,
-            today_sent=today_sent,
-            total_tracked=total_tracked,
-            extra_bullets=extra_bullets or None,
-        )
-        target_tid = dm_tid if chat_type == ChatType.PRIVATE else getattr(message, "message_thread_id", None)
-        if await send_rich_message_safe(
-            context.bot,
-            message.chat_id,
-            md_text,
-            reply_markup=markup,
-            message_thread_id=target_tid,
-            ephemeral_user_id=user.id if use_eph else None,
-        ):
-            return
-
-    if use_eph:
-        if await send_ephemeral_html_safe(
-            context.bot,
-            message.chat_id,
-            html_text,
-            user_id=user.id,
-            reply_markup=markup,
-            message_thread_id=getattr(message, "message_thread_id", None),
-        ):
-            return
-
-    if dm_tid and dm_tid != getattr(message, "message_thread_id", None):
-        await context.bot.send_message(
-            chat_id=message.chat_id,
-            text=html_text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=markup,
-            message_thread_id=dm_tid,
-        )
+    drop_cell = "Not run yet"
+    if last_status == "ok":
+        drop_cell = f"✅ {state.get('last_new_count', 0)} new • {dur:.1f}s"
+    elif last_status == "error":
+        drop_cell = f"❌ Error • {dur:.1f}s"
+    vm_cell = "Not run yet"
+    if vm_err:
+        vm_cell = f"❌ {vm_err[:80]}"
+    elif vm_ok_dt is not None:
+        vm_cnt = int(state.get("last_new_count_videmms") or 0)
+        dups = int(state.get("last_dups_skipped") or 0)
+        vm_cell = f"✅ {vm_cnt} new" + (f" • {dups} dup" if dups else "")
+    last_run_str = (
+        f"`{_fmt_dt_short(last_success_dt)}` ({_fmt_duration_short((now - last_success_dt).total_seconds())} ago)"
+        if last_success_dt is not None
+        else ("Failed before first success" if state.get("last_status") == "error" else "Not run yet")
+    )
+    next_check_str = "Unavailable"
+    if jq_ok and poll_on:
+        jobs = context.application.job_queue.get_jobs_by_name("polling")
+        next_t = getattr(jobs[0], "next_t", None) if jobs else None
+        if next_t is not None:
+            if next_t.tzinfo is None:
+                next_t = next_t.replace(tzinfo=timezone.utc)
+            next_ist = next_t.astimezone(IST)
+            rem = (next_ist - now).total_seconds()
+            next_check_str = f"`{_fmt_dt_short(next_ist)}` (" + (f"in {_fmt_duration_short(rem)}" if rem > 0 else "due now") + ")"
+        else:
+            next_check_str = "Scheduled"
+    elif jq_ok:
+        next_check_str = "Paused (Polling OFF)"
+    extra_bullets = [
+        re.sub(r"<[^>]+>", "", ln).lstrip("• ").strip()
+        for ln in lines
+        if any(k in ln for k in ("Active Poll:", "Manual Job:", "Paused Job:", "Last Manual:", "• Stage:", "• Progress:"))
+    ]
+    md_text = format_status_rich_markdown(
+        polling_status=polling_status,
+        poll_interval_min=POLL_INTERVAL_SECONDS // 60,
+        target_str=str(target or "Not set") if is_admin(user.id) else None,
+        last_run_str=last_run_str,
+        next_check_str=next_check_str,
+        dropmms_cell=drop_cell,
+        videmms_cell=vm_cell,
+        today_sent=today_sent,
+        total_tracked=total_tracked,
+        extra_bullets=extra_bullets or None,
+    )
+    if await send_rich_message_safe(
+        context.bot,
+        message.chat_id,
+        md_text,
+        reply_markup=markup,
+        message_thread_id=getattr(message, "message_thread_id", None),
+    ):
         return
 
     await message.reply_text(
-        html_text,
+        "<blockquote>" + "\n".join(lines) + "</blockquote>",
         parse_mode=ParseMode.HTML,
         reply_markup=markup,
     )
@@ -653,74 +575,6 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
             query,
             _format_settings_text(user.id, context),
             reply_markup=_settings_markup(user.id, context),
-        )
-        return
-
-    if data == "stg:beta":
-        if not is_admin(user.id):
-            await _answer_query_safe(query, "Admin only", show_alert=True)
-            return
-        flags = get_beta_features()
-        await _answer_query_safe(query)
-        await _edit_message_safe(
-            query,
-            _format_beta_text(flags),
-            reply_markup=build_beta_features_keyboard(flags),
-        )
-        return
-
-    if data == "stg:beta_reset_topics":
-        if not is_admin(user.id):
-            await _answer_query_safe(query, "Admin only", show_alert=True)
-            return
-        clear_dm_topics_for_chat(user.id)
-        flags = get_beta_features()
-        await _answer_query_safe(query, "DM topic IDs reset")
-        await _edit_message_safe(
-            query,
-            _format_beta_text(flags, note="DM topic cache cleared; fresh topics will be created on next use."),
-            reply_markup=build_beta_features_keyboard(flags),
-        )
-        return
-
-    if data.startswith("stg:beta:"):
-        if not is_admin(user.id):
-            await _answer_query_safe(query, "Admin only", show_alert=True)
-            return
-        fkey = data.split(":", 2)[2].strip()
-        cur_flags = get_beta_features()
-        if fkey not in cur_flags:
-            await _answer_query_safe(query, "Unknown feature", show_alert=True)
-            return
-        new_val = not cur_flags[fkey]
-        note = ""
-        if fkey == "dm_topics":
-            ok, msg = await toggle_dm_topics_setting(context.bot, new_val)
-            if not ok:
-                note = f"setMySettings failed: {msg} (check BotFather Topics setting)"
-                new_val = False
-            elif new_val:
-                flags = set_beta_feature(fkey, True)
-                created = 0
-                for slot in ("search", "status", "manual"):
-                    if await ensure_dm_topic(context.bot, user.id, slot, chat_type=ChatType.PRIVATE):
-                        created += 1
-                note = f"DM Topics enabled ({created}/3 tabs ready). Restart chat if sidebar doesn't appear."
-                await _answer_query_safe(query, "DM Topics: ON")
-                await _edit_message_safe(
-                    query,
-                    _format_beta_text(flags, note=note),
-                    reply_markup=build_beta_features_keyboard(flags),
-                )
-                return
-            else:
-                note = "DM Topics disabled via setMySettings — back to normal DM."
-        flags = set_beta_feature(fkey, new_val)
-        await _answer_query_safe(query, f"{fkey}: {'ON' if new_val else 'OFF'}")
-        await _edit_message_safe(
-            query,
-            _format_beta_text(flags, note=note),
-            reply_markup=build_beta_features_keyboard(flags),
         )
         return
 

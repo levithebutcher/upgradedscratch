@@ -1,0 +1,92 @@
+# rich_messages.py
+# ---------------------------------------------------------------
+# Permanent Telegram Bot API 10.5 Rich Messages helper (GFM Markdown)
+# with clean fail-soft fallback to standard HTML sendMessage.
+# ---------------------------------------------------------------
+
+import html
+import json
+import logging
+from typing import Any
+
+from telegram import Bot
+
+logger = logging.getLogger(__name__)
+
+
+def _serialize_markup(reply_markup: Any) -> str | None:
+    if reply_markup is None:
+        return None
+    if hasattr(reply_markup, "to_dict"):
+        return json.dumps(reply_markup.to_dict(), ensure_ascii=False)
+    if isinstance(reply_markup, dict):
+        return json.dumps(reply_markup, ensure_ascii=False)
+    return None
+
+
+async def send_rich_message_safe(
+    bot: Bot,
+    chat_id: int | str,
+    markdown_text: str,
+    *,
+    reply_markup: Any = None,
+    message_thread_id: int | None = None,
+) -> bool:
+    """Send a Bot API 10.5 Rich Message (GFM Markdown). Returns False on error for HTML fallback."""
+    if not markdown_text:
+        return False
+    kwargs: dict[str, Any] = {
+        "chat_id": chat_id,
+        "rich_message": json.dumps({"markdown": markdown_text}, ensure_ascii=False),
+    }
+    if message_thread_id:
+        kwargs["message_thread_id"] = int(message_thread_id)
+    mk = _serialize_markup(reply_markup)
+    if mk:
+        kwargs["reply_markup"] = mk
+    try:
+        await bot.do_api_request("sendRichMessage", api_kwargs=kwargs)
+        return True
+    except Exception as e:
+        logger.warning(f"sendRichMessage failed (falling back to HTML): {e}")
+        return False
+
+
+def format_status_rich_markdown(
+    *,
+    polling_status: str,
+    poll_interval_min: int,
+    target_str: str | None,
+    last_run_str: str,
+    next_check_str: str,
+    dropmms_cell: str,
+    videmms_cell: str,
+    today_sent: int,
+    total_tracked: int,
+    extra_bullets: list[str] | None = None,
+) -> str:
+    """Render clean GFM Markdown report for Bot API 10.5 sendRichMessage."""
+    parts = [
+        "### 📡 ButcherScraper Status",
+        "",
+        "| Field | Value |",
+        "| --- | --- |",
+        f"| **Polling** | `{polling_status}` (every `{poll_interval_min}m`) |",
+    ]
+    if target_str:
+        parts.append(f"| **Target** | `{target_str}` |")
+    parts.extend([
+        f"| **Last Run** | {last_run_str} |",
+        f"| **Next Check** | {next_check_str} |",
+        f"| **Tracked** | `{today_sent}` today • `{total_tracked}` total |",
+        "",
+        "| Site | Last Result |",
+        "| --- | --- |",
+        f"| **DropMMS** | {dropmms_cell} |",
+        f"| **VideMMS24** | {videmms_cell} |",
+    ])
+    if extra_bullets:
+        parts.append("")
+        for b in extra_bullets:
+            parts.append(f"- {html.unescape(b)}")
+    return "\n".join(parts)

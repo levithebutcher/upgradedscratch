@@ -302,7 +302,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 return
 
-            from beta_features import ensure_dm_topic, is_beta_enabled
             from media_engine.direct_runner import run_direct_job
 
             await cleanup_ephemeral_msg(context, chat_id)
@@ -320,33 +319,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if (is_direct_busy() or is_polling_pending())
                 else "<blockquote>⏳ Extracting priority links on server...</blockquote>"
             )
-            dm_manual_tid = None
-            if (
-                update.effective_chat
-                and update.effective_chat.type == ChatType.PRIVATE
-                and is_beta_enabled("dm_topics")
-            ):
-                dm_manual_tid = await ensure_dm_topic(
-                    context.bot,
-                    chat_id,
-                    "manual",
-                    chat_type=update.effective_chat.type,
-                    existing_thread_id=getattr(message, "message_thread_id", None),
-                )
-            if dm_manual_tid and dm_manual_tid != getattr(message, "message_thread_id", None):
-                status_msg = await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=init_txt,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=build_stop_keyboard(),
-                    message_thread_id=dm_manual_tid,
-                )
-            else:
-                status_msg = await message.reply_text(
-                    init_txt,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=build_stop_keyboard(),
-                )
+            status_msg = await message.reply_text(
+                init_txt,
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_stop_keyboard(),
+            )
             cancel_fn = lambda cid=chat_id: is_scrape_cancelled(cid)
             topic_outcome = {"outcome": "done", "done_ok": 0, "skipped": 0, "videos_uploaded": 0, "error": ""}
             on_topic_stage = make_direct_stage_callback(chat_id, kind="manual")
@@ -370,7 +347,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         reply_markup=build_stop_keyboard(),
                         cancel_check=cancel_fn,
                         on_status_update=on_topic_stage,
-                        message_thread_id=dm_manual_tid,
                     )
                 topic_outcome["done_ok"] = int(run_res.get("posts_succeeded", 0))
                 topic_outcome["skipped"] = int(run_res.get("posts_failed", 0))
