@@ -165,6 +165,7 @@ STREAMING_PROVIDERS = {
     ],
     "streamfiles": [
         "streamfiles.net",
+        "streamfile.net",
         "streamfiles.com",
         "streamfiles.to",
         "streamfile",
@@ -174,6 +175,7 @@ STREAMING_PROVIDERS = {
         "vidara.so",
         "vidavra.com",
         "pioqthn.com",
+        "sufgbva.com",
         "vidara",
     ],
     "lplaygo": [

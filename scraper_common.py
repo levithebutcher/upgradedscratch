@@ -1055,8 +1055,34 @@ def optimize_image_for_telegram(data: bytes) -> bytes:
 
 
 def _resolve_image_viewer_url(viewer_url: str, html_text: str) -> str | None:
-    """Image-host viewer webpage se direct image URL extract karein."""
+    """Image-host viewer webpage se direct full-res image URL extract karein."""
     try:
+        v_low = (viewer_url or "").lower()
+        if "imagetwist.com" in v_low:
+            m = re.search(
+                r'(https?://img\w+\.imagetwist\.com/i/[^\s"\'<>]+\.(?:jpg|jpeg|png|webp|gif))',
+                html_text,
+                re.IGNORECASE,
+            )
+            if m and _is_valid_thumb_url(m.group(1)):
+                return m.group(1)
+        elif "imagenimage.com" in v_low:
+            m = re.search(
+                r'(https?://img\w+\.imagenimage\.com/i/[^\s"\'<>]+\.(?:jpg|jpeg|png|webp|gif))',
+                html_text,
+                re.IGNORECASE,
+            )
+            if m and _is_valid_thumb_url(m.group(1)):
+                return m.group(1)
+        elif "pixhost.to" in v_low:
+            m = re.search(
+                r'(https?://img\d*\.pixhost\.to/images/[^\s"\'<>]+)',
+                html_text,
+                re.IGNORECASE,
+            )
+            if m and _is_valid_thumb_url(m.group(1)):
+                return m.group(1)
+
         soup = BeautifulSoup(html_text, _BS_PARSER)
         for attrs in ({"property": "og:image"}, {"name": "og:image"}, {"name": "twitter:image"}):
             tag = soup.find("meta", attrs=attrs)

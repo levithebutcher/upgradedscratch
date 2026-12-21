@@ -135,7 +135,7 @@ STREAMFILES_DOMAINS = {
 
 VIDARA_DOMAINS = {
     "vidara.to", "vidara.so", "vidara.net", "vidara.org",
-    "gasobni.com", "pioqthn.com", "vidara.cc", "vidara.click", "vidara.xyz", "vidara.live", "vidara.co"
+    "gasobni.com", "pioqthn.com", "sufgbva.com", "vidara.cc", "vidara.click", "vidara.xyz", "vidara.live", "vidara.co"
 }
 
 FILEMOON_DOMAINS = {
