@@ -63,6 +63,7 @@ from site_router import (
 )
 from storage import (
     get_site_poll_stats,
+    get_watchlist,
     is_duplicate_media_ids,
     is_duplicate_title,
     is_post_sent,
@@ -1113,12 +1114,18 @@ async def poll_new_posts(context) -> None:
     if OMAAL63_ENABLED:
         candidates.append(("omaal63", "site"))
     poll_plan = [(sk, sk_scope) for sk, sk_scope in candidates if is_site_polling_enabled(sk, state)]
-    if not poll_plan:
-        logger.info("Polling skipped: all sites toggled OFF.")
+    watchlist_items = get_watchlist() if is_site_polling_enabled("watchlist", state) else []
+    watchlist_on = bool(watchlist_items)
+    if not poll_plan and not watchlist_on:
+        logger.info("Polling skipped: all sites and watchlist toggled OFF (or empty).")
         _poll_running = False
         return
 
-    logger.info("Polling started: checking enabled sites sequentially...")
+    logger.info(
+        "Polling started: checking %d site(s)%s...",
+        len(poll_plan),
+        f" + watchlist ({len(watchlist_items)} model(s))" if watchlist_on else "",
+    )
     start_poll_runtime("Checking posts", target_chat_id=target_chat_id)
     site_results: list[dict] = []
 
@@ -1135,36 +1142,39 @@ async def poll_new_posts(context) -> None:
             site_results.append(res)
             if res.get("cancelled"):
                 break
-        if not any(r.get("cancelled") for r in site_results):
+        if site_results and not any(r.get("cancelled") for r in site_results):
             await _send_combined_poll_completion_notice(
                 bot,
                 target_chat_id,
                 site_results,
                 run_start=run_start,
             )
-            if is_site_polling_enabled("watchlist", state):
-                wl_t0 = time.monotonic()
-                wl_started_iso = now_ist().isoformat()
-                try:
-                    from watchlist_handlers import poll_watchlist
-                    wl_sent = await poll_watchlist(bot, target_chat_id)
-                    record_poll_result(
-                        status="ok",
-                        poll_started_iso=wl_started_iso,
-                        new_count=int(wl_sent or 0),
-                        duration_s=time.monotonic() - wl_t0,
-                        site_key="watchlist",
-                    )
-                except Exception as wl_err:
-                    logger.debug(f"Watchlist poll error: {wl_err}")
-                    record_poll_result(
-                        status="error",
-                        poll_started_iso=wl_started_iso,
-                        new_count=0,
-                        duration_s=time.monotonic() - wl_t0,
-                        error=str(wl_err)[:180],
-                        site_key="watchlist",
-                    )
+        if watchlist_on and not any(r.get("cancelled") for r in site_results):
+            wl_t0 = time.monotonic()
+            wl_started_iso = now_ist().isoformat()
+            logger.info("Polling [watchlist]: checking %d followed model(s)...", len(watchlist_items))
+            try:
+                from watchlist_handlers import poll_watchlist
+                wl_sent = await poll_watchlist(bot, target_chat_id)
+                wl_dur = time.monotonic() - wl_t0
+                logger.info("Polling [watchlist]: done (sent=%d, %.1fs).", int(wl_sent or 0), wl_dur)
+                record_poll_result(
+                    status="ok",
+                    poll_started_iso=wl_started_iso,
+                    new_count=int(wl_sent or 0),
+                    duration_s=wl_dur,
+                    site_key="watchlist",
+                )
+            except Exception as wl_err:
+                logger.warning(f"Polling [watchlist] error: {wl_err}")
+                record_poll_result(
+                    status="error",
+                    poll_started_iso=wl_started_iso,
+                    new_count=0,
+                    duration_s=time.monotonic() - wl_t0,
+                    error=str(wl_err)[:180],
+                    site_key="watchlist",
+                )
     finally:
         finish_poll_runtime()
         _poll_running = False
