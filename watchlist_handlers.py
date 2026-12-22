@@ -201,12 +201,31 @@ async def _deliver_watchlist_posts(
                 reply_markup=build_stop_keyboard(),
                 message_thread_id=message_thread_id,
             )
-            delivered += int(res.get("sent", 0) or 0)
+            sent_n = int(res.get("sent", 0) or 0)
+            vids_n = int(res.get("videos_uploaded", 0) or 0)
+            skip_n = int(res.get("skipped", 0) or 0)
+            was_stopped = bool(res.get("cancelled", False))
+            delivered += sent_n
             if status_msg is not None:
                 try:
                     await status_msg.delete()
                 except Exception:
                     pass
+            try:
+                head = "🛑 <b>Watchlist Upload Stopped</b>" if was_stopped else "✅ <b>Watchlist Upload Complete</b>"
+                skip_part = f" • Skipped: <code>{skip_n}</code>" if skip_n else ""
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        f"<blockquote>{head}\n"
+                        f"📂 <b>{html.escape(site_label)}</b> • <code>{html.escape(title[:60])}</code>\n"
+                        f"📊 Posts: <code>{sent_n}/{len(details_list)}</code> • Videos: <code>{vids_n}</code>{skip_part}</blockquote>"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                    **tkw,
+                )
+            except Exception as e:
+                logger.debug(f"Watchlist completion card failed: {e}")
         else:
             for det in details_list:
                 try:
@@ -290,13 +309,20 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
         fallback_lines.append("<i>No followed models yet.</i>")
     fallback_lines.append("</blockquote>")
 
-    await send_rich_message_safe(
+    sent_rich = await send_rich_message_safe(
         context.bot,
         chat_id,
         md,
-        fallback_html="\n".join(fallback_lines),
         reply_markup=markup,
     )
+    if not sent_rich:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="\n".join(fallback_lines),
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=markup,
+        )
 
 
 async def poll_watchlist(bot, target_chat_id: int | str) -> int:
