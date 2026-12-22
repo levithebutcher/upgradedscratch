@@ -12,6 +12,7 @@ import asyncio
 import html
 import io
 import logging
+import uuid
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
@@ -28,10 +29,6 @@ from erome_adapter import (
 from forum_handlers import (
     cleanup_ephemeral_msg,
     delete_message_safe,
-    end_scrape,
-    is_chat_busy,
-    is_scrape_cancelled,
-    start_scrape,
 )
 from keyboards import build_stop_keyboard
 from media_engine.direct_runner import run_direct_job
@@ -46,13 +43,7 @@ from storage import (
     remove_erome_profile,
 )
 from transfer_coordinator import (
-    acquire_manual_direct_slot,
-    finish_manual_status,
-    is_direct_busy,
-    is_polling_pending,
     make_direct_stage_callback,
-    start_manual_status,
-    update_manual_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,6 +52,38 @@ _EROME_PENDING_KEY = "erome_pending"
 _EROME_AWAIT_ADD_KEY = "erome_await_add"
 _EROME_ALBUM_PENDING_KEY = "erome_album_pending"
 _EROME_INCLUDE_PHOTOS_KEY = "erome_include_photos"
+
+_EROME_MAX_PARALLEL = 4
+_erome_sem_loop: asyncio.AbstractEventLoop | None = None
+_erome_sem: asyncio.Semaphore | None = None
+_erome_active_jobs: dict[str, dict] = {}
+_erome_queue_order: list[str] = []
+
+
+def _get_erome_sem() -> asyncio.Semaphore:
+    global _erome_sem_loop, _erome_sem
+    loop = asyncio.get_running_loop()
+    if _erome_sem is None or _erome_sem_loop is not loop:
+        _erome_sem_loop = loop
+        _erome_sem = asyncio.Semaphore(_EROME_MAX_PARALLEL)
+    return _erome_sem
+
+
+def request_stop_erome_jobs(chat_id: int) -> int:
+    """Cancel all queued and running Erome jobs in this chat."""
+    stopped = 0
+    for job in list(_erome_active_jobs.values()):
+        if job.get("chat_id") == chat_id and not job.get("cancelled"):
+            job["cancelled"] = True
+            stopped += 1
+    return stopped
+
+
+def get_erome_pool_counts() -> tuple[int, int]:
+    """Return (running_count, queued_count)."""
+    running = sum(1 for j in _erome_active_jobs.values() if j.get("status") == "running")
+    queued = sum(1 for j in _erome_active_jobs.values() if j.get("status") == "queued")
+    return running, queued
 
 
 def clear_awaiting_erome(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -278,7 +301,8 @@ async def _save_and_baseline_profile(profile_url: str) -> tuple[bool, dict, int]
     return added, prof, seeded
 
 
-async def _deliver_erome_albums(
+async def _run_erome_job_worker(
+    job_id: str,
     bot,
     chat_id: int,
     user_id: int,
@@ -291,17 +315,8 @@ async def _deliver_erome_albums(
     include_videos: bool = True,
     preloaded_details: list[dict] | None = None,
 ) -> dict:
-    if not albums and not preloaded_details:
-        return {"ok": 0, "skipped": 0, "videos": 0, "cancelled": False}
-
-    if is_chat_busy(chat_id):
-        await bot.send_message(
-            chat_id,
-            "<blockquote>⚠️ Scrape already running in this chat. Use /stop first.</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return {"ok": 0, "skipped": 0, "videos": 0, "cancelled": False, "busy": True}
-
+    job = _erome_active_jobs[job_id]
+    sem = _get_erome_sem()
     settings = get_user_settings(user_id)
     mode = settings["mode"]
     priority = list(settings["priority"])
@@ -309,44 +324,73 @@ async def _deliver_erome_albums(
         priority.append("erome")
 
     total_count = len(preloaded_details) if preloaded_details is not None else len(albums)
-    start_scrape(chat_id)
-    start_manual_status(
-        chat_id,
-        source=label,
-        filter_label=f"{total_count} Erome album(s)",
-        mode=mode,
-        total_posts=total_count,
-        stage="Preparing albums" if preloaded_details is not None else "Fetching albums",
-    )
     status_msg = None
-    cancel_fn = lambda cid=chat_id: is_scrape_cancelled(cid)
-    outcome = {"outcome": "done", "done_ok": 0, "skipped": 0, "videos": 0, "error": ""}
+    cancel_fn = lambda jid=job_id: bool(_erome_active_jobs.get(jid, {}).get("cancelled", True))
+    stop_kb = build_stop_keyboard(f"er:jstop:{job_id}")
+    outcome = {"done_ok": 0, "skipped": 0, "videos": 0}
     cancelled_flag = False
+    acquired = False
 
     try:
+        q_pos = (_erome_queue_order.index(job_id) + 1) if job_id in _erome_queue_order else 1
+        running_now, _ = get_erome_pool_counts()
+        if sem.locked() or running_now >= _EROME_MAX_PARALLEL:
+            init_txt = (
+                f"<blockquote>⌛ <b>Queued (#{q_pos})</b> • <b>{html.escape(label)}</b>\n"
+                f"<i>{_EROME_MAX_PARALLEL}/{_EROME_MAX_PARALLEL} Erome slots active — auto-starts next.</i></blockquote>"
+            )
+        else:
+            init_txt = f"<blockquote>⏳ Preparing <b>{total_count}</b> Erome album(s) for <b>{html.escape(label)}</b>...</blockquote>"
+
         status_msg = await bot.send_message(
             chat_id,
-            f"<blockquote>⏳ Preparing <b>{total_count}</b> Erome album(s) for <b>{html.escape(label)}</b>...</blockquote>",
+            init_txt,
             parse_mode=ParseMode.HTML,
-            reply_markup=build_stop_keyboard(),
+            reply_markup=stop_kb,
         )
+
+        # Wait for one of the 4 parallel Erome slots (cancellable while queued)
+        while True:
+            if cancel_fn():
+                cancelled_flag = True
+                break
+            try:
+                await asyncio.wait_for(sem.acquire(), timeout=0.4)
+                acquired = True
+                break
+            except asyncio.TimeoutError:
+                continue
+
+        if job_id in _erome_queue_order:
+            _erome_queue_order.remove(job_id)
+
+        if cancelled_flag:
+            await delete_message_safe(status_msg)
+            await bot.send_message(
+                chat_id,
+                f"<blockquote>🛑 <b>Cancelled queued job:</b> {html.escape(label)}</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return {"ok": 0, "skipped": 0, "videos": 0, "cancelled": True}
+
+        job["status"] = "running"
+        try:
+            await status_msg.edit_text(
+                f"<blockquote>⚡ Running <b>{html.escape(label)}</b> ({total_count} album(s))...</blockquote>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=stop_kb,
+            )
+        except Exception:
+            pass
 
         if preloaded_details is not None:
             details_list = list(preloaded_details)
         else:
             details_list = []
-            for idx, alb in enumerate(albums, 1):
+            for alb in albums:
                 if cancel_fn():
                     cancelled_flag = True
                     break
-                update_manual_status(
-                    chat_id,
-                    source=label,
-                    post_title=alb.get("title") or alb["url"],
-                    stage=f"Scraping album {idx}/{len(albums)}",
-                    current_post=idx,
-                    total_posts=len(albums),
-                )
                 try:
                     det = await asyncio.to_thread(get_erome_post_details, alb["url"], priority=priority)
                     if (include_videos and has_post_actionable_content(det)) or (include_photos and bool(det.get("photos"))):
@@ -358,11 +402,10 @@ async def _deliver_erome_albums(
                     outcome["skipped"] += 1
 
         if cancelled_flag:
-            outcome["outcome"] = "stopped"
             await delete_message_safe(status_msg)
             await bot.send_message(
                 chat_id,
-                "<blockquote>🛑 <b>Stopped</b> Erome fetch.</blockquote>",
+                f"<blockquote>🛑 <b>Stopped</b> • {html.escape(label)}</blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             return {"ok": 0, "skipped": outcome["skipped"], "videos": 0, "cancelled": True}
@@ -377,14 +420,9 @@ async def _deliver_erome_albums(
             return {"ok": 0, "skipped": outcome["skipped"], "videos": 0, "cancelled": False}
 
         if mode == "direct":
-            on_stage = make_direct_stage_callback(chat_id, kind="manual")
-            if is_direct_busy() or is_polling_pending():
-                update_manual_status(chat_id, stage="Queued (polling finishing)")
-
             delivered_ids: list[str] = []
             photos_sent = 0
             if include_photos and any(d.get("photos") for d in details_list):
-                update_manual_status(chat_id, stage="Sending photos first")
                 photos_sent, photo_aids = await send_erome_photos_for_posts(
                     bot,
                     chat_id,
@@ -403,21 +441,18 @@ async def _deliver_erome_albums(
 
             run_res = {"posts_succeeded": 0, "posts_failed": 0, "videos_uploaded": 0, "cancelled": cancel_fn()}
             if video_details and not cancel_fn():
-                async with acquire_manual_direct_slot(
-                    chat_id, label=label, is_cancelled_fn=cancel_fn
-                ):
-                    run_res = await run_direct_job(
-                        bot,
-                        chat_id,
-                        video_details,
-                        priority,
-                        label=label,
-                        status_msg=status_msg,
-                        reply_markup=build_stop_keyboard(),
-                        cancel_check=cancel_fn,
-                        on_post_done=_on_done,
-                        on_status_update=on_stage,
-                    )
+                run_res = await run_direct_job(
+                    bot,
+                    chat_id,
+                    video_details,
+                    priority,
+                    label=label,
+                    status_msg=status_msg,
+                    reply_markup=stop_kb,
+                    cancel_check=cancel_fn,
+                    on_post_done=_on_done,
+                    on_status_update=make_direct_stage_callback(chat_id, kind="manual"),
+                )
 
             if username_for_seen and delivered_ids:
                 mark_erome_seen_ids(username_for_seen, delivered_ids, update_checked_at=True)
@@ -428,10 +463,9 @@ async def _deliver_erome_albums(
             cancelled_flag = bool(run_res.get("cancelled") or cancel_fn())
             await delete_message_safe(status_msg)
             if cancelled_flag:
-                outcome["outcome"] = "stopped"
                 await bot.send_message(
                     chat_id,
-                    f"<blockquote>🛑 <b>Stopped</b> • {photos_sent} photo(s), {outcome['videos']} video(s) uploaded.</blockquote>",
+                    f"<blockquote>🛑 <b>Stopped</b> • {html.escape(label)} ({photos_sent} photo(s), {outcome['videos']} video(s))</blockquote>",
                     parse_mode=ParseMode.HTML,
                 )
             elif len(details_list) > 1 or (photos_sent > 0 and not video_details):
@@ -445,18 +479,10 @@ async def _deliver_erome_albums(
                 )
         else:
             delivered_ids = []
-            for idx, det in enumerate(details_list, 1):
+            for det in details_list:
                 if cancel_fn():
                     cancelled_flag = True
                     break
-                update_manual_status(
-                    chat_id,
-                    source=label,
-                    post_title=det.get("title") or label,
-                    stage=f"Sending poster {idx}/{len(details_list)}",
-                    current_post=idx,
-                    total_posts=len(details_list),
-                )
                 await send_formatted_post(
                     bot,
                     chat_id,
@@ -474,7 +500,6 @@ async def _deliver_erome_albums(
 
             await delete_message_safe(status_msg)
             if cancelled_flag:
-                outcome["outcome"] = "stopped"
                 await bot.send_message(
                     chat_id,
                     f"<blockquote>🛑 <b>Stopped</b> • {outcome['done_ok']} poster(s) sent.</blockquote>",
@@ -482,36 +507,23 @@ async def _deliver_erome_albums(
                 )
     except asyncio.CancelledError:
         cancelled_flag = True
-        outcome["outcome"] = "stopped"
         await delete_message_safe(status_msg)
-        await bot.send_message(
-            chat_id,
-            "<blockquote>🛑 <b>Stopped</b> • Cancelled while queued.</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
     except Exception as e:
-        outcome["outcome"] = "error"
-        outcome["error"] = str(e)[:180]
-        logger.exception(f"Erome profile delivery failed: {e}")
+        logger.exception(f"Erome job failed ({label}): {e}")
         try:
             if status_msg:
                 await status_msg.edit_text(
-                    f"<blockquote>❌ Error: <code>{html.escape(str(e)[:400])}</code></blockquote>",
+                    f"<blockquote>❌ <b>{html.escape(label)}</b> error: <code>{html.escape(str(e)[:350])}</code></blockquote>",
                     parse_mode=ParseMode.HTML,
                 )
         except Exception:
             pass
     finally:
-        finish_manual_status(
-            chat_id,
-            outcome=outcome["outcome"],
-            done_ok=outcome["done_ok"],
-            skipped=outcome["skipped"],
-            videos_uploaded=outcome["videos"],
-            total_posts=len(albums),
-            error=outcome["error"],
-        )
-        end_scrape(chat_id)
+        if acquired:
+            sem.release()
+        if job_id in _erome_queue_order:
+            _erome_queue_order.remove(job_id)
+        _erome_active_jobs.pop(job_id, None)
 
     return {
         "ok": outcome["done_ok"],
@@ -519,6 +531,107 @@ async def _deliver_erome_albums(
         "videos": outcome["videos"],
         "cancelled": cancelled_flag,
     }
+
+
+def enqueue_erome_job(
+    bot,
+    chat_id: int,
+    user_id: int,
+    albums: list[dict],
+    *,
+    label: str,
+    username_for_seen: str | None = None,
+    reply_to: int | None = None,
+    include_photos: bool = False,
+    include_videos: bool = True,
+    preloaded_details: list[dict] | None = None,
+) -> asyncio.Task:
+    """Spawn a background Erome job using the 4-slot parallel pool + FIFO queue."""
+    job_id = uuid.uuid4().hex[:8]
+    _erome_active_jobs[job_id] = {
+        "id": job_id,
+        "chat_id": chat_id,
+        "label": label,
+        "status": "queued",
+        "cancelled": False,
+        "task": None,
+    }
+    _erome_queue_order.append(job_id)
+    task = asyncio.create_task(
+        _run_erome_job_worker(
+            job_id,
+            bot,
+            chat_id,
+            user_id,
+            albums,
+            label=label,
+            username_for_seen=username_for_seen,
+            reply_to=reply_to,
+            include_photos=include_photos,
+            include_videos=include_videos,
+            preloaded_details=preloaded_details,
+        )
+    )
+    _erome_active_jobs[job_id]["task"] = task
+    return task
+
+
+async def _deliver_erome_albums(
+    bot,
+    chat_id: int,
+    user_id: int,
+    albums: list[dict],
+    *,
+    label: str,
+    username_for_seen: str | None = None,
+    reply_to: int | None = None,
+    include_photos: bool = False,
+    include_videos: bool = True,
+    preloaded_details: list[dict] | None = None,
+) -> dict:
+    if not albums and not preloaded_details:
+        return {"ok": 0, "skipped": 0, "videos": 0, "cancelled": False}
+    enqueue_erome_job(
+        bot,
+        chat_id,
+        user_id,
+        albums,
+        label=label,
+        username_for_seen=username_for_seen,
+        reply_to=reply_to,
+        include_photos=include_photos,
+        include_videos=include_videos,
+        preloaded_details=preloaded_details,
+    )
+    return {"ok": 0, "skipped": 0, "videos": 0, "cancelled": False, "queued": True}
+
+
+async def handle_erome_album_urls_batch(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    urls: list[str],
+    *,
+    priority: list[str],
+    reply_to: int | None = None,
+) -> None:
+    """Queue multiple Erome album URLs from one message into the 4-slot parallel pool."""
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or not urls:
+        return
+    inc_ph = _get_include_photos(context)
+    for idx, u in enumerate(urls, 1):
+        aid = extract_erome_album_id(u) or f"Album {idx}"
+        enqueue_erome_job(
+            context.bot,
+            msg.chat_id,
+            user.id,
+            [{"id": aid, "url": u, "title": aid}],
+            label=f"Erome {aid}",
+            reply_to=reply_to if idx == 1 else None,
+            include_photos=inc_ph,
+            include_videos=True,
+        )
 
 
 async def handle_erome_album_direct(
@@ -534,13 +647,6 @@ async def handle_erome_album_direct(
     if not msg or not user:
         return
     chat_id = msg.chat_id
-    if is_chat_busy(chat_id):
-        await msg.reply_text(
-            "<blockquote>⚠️ Scrape already running in this chat. Use /stop first.</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
     await cleanup_ephemeral_msg(context, chat_id)
     scan_msg = await msg.reply_text(
         "<blockquote>⏳ Scanning Erome album (photos &amp; videos)...</blockquote>",
@@ -720,6 +826,13 @@ async def handle_erome_callback(
     if data in ("er:cancel", "er:close", "er:alb:cancel"):
         clear_awaiting_erome(context)
         await delete_message_safe(query.message)
+        return
+
+    if data.startswith("er:jstop:"):
+        jid = data.split(":", 2)[2]
+        job = _erome_active_jobs.get(jid)
+        if job:
+            job["cancelled"] = True
         return
 
     if data.startswith("er:tph:"):

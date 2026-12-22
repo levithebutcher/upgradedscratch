@@ -46,8 +46,10 @@ from erome_handlers import (
     clear_awaiting_erome,
     cmd_erome,
     handle_erome_album_direct,
+    handle_erome_album_urls_batch,
     handle_erome_callback,
     handle_erome_profile_url,
+    request_stop_erome_jobs,
     try_handle_erome_text,
 )
 from scraper_common import has_post_actionable_content
@@ -223,7 +225,8 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     manual_stopped = request_stop(chat_id)
-    if manual_stopped:
+    erome_stopped = request_stop_erome_jobs(chat_id)
+    if manual_stopped or erome_stopped:
         txt = (
             "<blockquote>🛑 <b>Stopping active manual scrape...</b>\n"
             "<i>Auto-polling stays active (use <code>/stop poll</code> to stop it).</i></blockquote>"
@@ -302,6 +305,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_erome_profile_url(url):
         await handle_erome_profile_url(update, context, url)
         return
+
+    all_urls = re.findall(r"https?://[^\s<>\"']+", raw_text)
+    erome_batch_urls = [u for u in all_urls if is_erome_album_url(u)]
+    if len(erome_batch_urls) > 1 and len(erome_batch_urls) == len(all_urls):
+        settings = get_user_settings(user.id)
+        prio = list(settings["priority"])
+        if "erome" not in prio:
+            prio.append("erome")
+        reply_to = (
+            message.message_id
+            if update.effective_chat and update.effective_chat.type != ChatType.PRIVATE
+            else None
+        )
+        if settings["mode"] == "direct":
+            await handle_erome_album_urls_batch(
+                update, context, erome_batch_urls, priority=prio, reply_to=reply_to
+            )
+            return
 
     watchlist_sk = detect_watchlist_site_key(url)
     if watchlist_sk:
