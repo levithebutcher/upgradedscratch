@@ -45,9 +45,9 @@ from erome_adapter import get_erome_post_details, is_erome_album_url, is_erome_p
 from erome_handlers import (
     clear_awaiting_erome,
     cmd_erome,
+    handle_erome_album_direct,
     handle_erome_callback,
     handle_erome_profile_url,
-    send_erome_photos_for_posts,
     try_handle_erome_text,
 )
 from scraper_common import has_post_actionable_content
@@ -350,6 +350,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ============ Case 1: Post link (/topic/) ============
     if is_any_topic:
         if mode == "direct":
+            if is_erome_post:
+                await handle_erome_album_direct(
+                    update, context, url, priority=priority, reply_to=reply_to
+                )
+                return
             if is_chat_busy(chat_id):
                 await message.reply_text(
                     "<blockquote>⚠️ Scrape already running in this chat. Use /stop first.</blockquote>",
@@ -388,33 +393,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 details = await asyncio.to_thread(_fetch_single_post, url, priority=priority)
                 topic_title = details.get("title") or url
                 update_manual_status(chat_id, source=topic_title, post_title=topic_title)
-                if is_erome_post and details.get("photos"):
-                    update_manual_status(chat_id, stage="Sending photos first")
-                    await send_erome_photos_for_posts(
+                if is_direct_busy() or is_polling_pending():
+                    update_manual_status(chat_id, stage="Queued (polling finishing)")
+                async with acquire_manual_direct_slot(
+                    chat_id, label=topic_title, is_cancelled_fn=cancel_fn
+                ):
+                    run_res = await run_direct_job(
                         context.bot,
                         chat_id,
                         [details],
-                        reply_to=reply_to,
+                        priority,
+                        label=topic_title,
+                        status_msg=status_msg,
+                        reply_markup=build_stop_keyboard(),
                         cancel_check=cancel_fn,
+                        on_status_update=on_topic_stage,
                     )
-                if is_direct_busy() or is_polling_pending():
-                    update_manual_status(chat_id, stage="Queued (polling finishing)")
-                run_res = {"posts_succeeded": 0, "posts_failed": 0, "videos_uploaded": 0, "cancelled": cancel_fn()}
-                if has_post_actionable_content(details) and not cancel_fn():
-                    async with acquire_manual_direct_slot(
-                        chat_id, label=topic_title, is_cancelled_fn=cancel_fn
-                    ):
-                        run_res = await run_direct_job(
-                            context.bot,
-                            chat_id,
-                            [details],
-                            priority,
-                            label=topic_title,
-                            status_msg=status_msg,
-                            reply_markup=build_stop_keyboard(),
-                            cancel_check=cancel_fn,
-                            on_status_update=on_topic_stage,
-                        )
                 topic_outcome["done_ok"] = int(run_res.get("posts_succeeded", 0))
                 topic_outcome["skipped"] = int(run_res.get("posts_failed", 0))
                 topic_outcome["videos_uploaded"] = int(run_res.get("videos_uploaded", 0))

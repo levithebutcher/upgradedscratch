@@ -59,14 +59,22 @@ logger = logging.getLogger(__name__)
 
 _EROME_PENDING_KEY = "erome_pending"
 _EROME_AWAIT_ADD_KEY = "erome_await_add"
+_EROME_ALBUM_PENDING_KEY = "erome_album_pending"
+_EROME_INCLUDE_PHOTOS_KEY = "erome_include_photos"
 
 
 def clear_awaiting_erome(context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop(_EROME_PENDING_KEY, None)
     context.user_data.pop(_EROME_AWAIT_ADD_KEY, None)
+    context.user_data.pop(_EROME_ALBUM_PENDING_KEY, None)
 
 
-def _profile_filter_keyboard() -> InlineKeyboardMarkup:
+def _get_include_photos(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    return bool(context.user_data.get(_EROME_INCLUDE_PHOTOS_KEY, False))
+
+
+def _profile_filter_keyboard(include_photos: bool = False) -> InlineKeyboardMarkup:
+    ph_lbl = "🖼️ Include Photos: ON" if include_photos else "🖼️ Include Photos: OFF"
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("Latest 1", callback_data="er:run:1"),
@@ -77,12 +85,16 @@ def _profile_filter_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("All (up to 40)", callback_data="er:run:40"),
             InlineKeyboardButton("➕ Save Profile", callback_data="er:save"),
         ],
-        [InlineKeyboardButton("❌ Cancel", callback_data="er:cancel")],
+        [
+            InlineKeyboardButton(ph_lbl, callback_data="er:tph:pf"),
+            InlineKeyboardButton("❌ Cancel", callback_data="er:cancel"),
+        ],
     ])
 
 
-def _hub_text_and_keyboard() -> tuple[str, InlineKeyboardMarkup]:
+def _hub_text_and_keyboard(include_photos: bool = False) -> tuple[str, InlineKeyboardMarkup]:
     profiles = get_erome_profiles()
+    ph_lbl = "🖼️ Include Photos: ON" if include_photos else "🖼️ Include Photos: OFF"
     lines = [
         "🔥 <b>Erome Profiles (Manual Only)</b>",
         "<i>Excluded from auto-polling so slow Erome CDN never blocks other sites.</i>",
@@ -99,6 +111,7 @@ def _hub_text_and_keyboard() -> tuple[str, InlineKeyboardMarkup]:
             rows.append([InlineKeyboardButton(f"👤 {p['username']}", callback_data=f"er:prof:{p['id']}")])
         rows.append([InlineKeyboardButton("🔄 Check All Latest", callback_data="er:chkall")])
 
+    rows.append([InlineKeyboardButton(ph_lbl, callback_data="er:tph:hub")])
     rows.append([
         InlineKeyboardButton("➕ Add Profile", callback_data="er:addprompt"),
         InlineKeyboardButton("❌ Close", callback_data="er:close"),
@@ -274,8 +287,11 @@ async def _deliver_erome_albums(
     label: str,
     username_for_seen: str | None = None,
     reply_to: int | None = None,
+    include_photos: bool = False,
+    include_videos: bool = True,
+    preloaded_details: list[dict] | None = None,
 ) -> dict:
-    if not albums:
+    if not albums and not preloaded_details:
         return {"ok": 0, "skipped": 0, "videos": 0, "cancelled": False}
 
     if is_chat_busy(chat_id):
@@ -292,14 +308,15 @@ async def _deliver_erome_albums(
     if "erome" not in priority:
         priority.append("erome")
 
+    total_count = len(preloaded_details) if preloaded_details is not None else len(albums)
     start_scrape(chat_id)
     start_manual_status(
         chat_id,
         source=label,
-        filter_label=f"{len(albums)} Erome album(s)",
+        filter_label=f"{total_count} Erome album(s)",
         mode=mode,
-        total_posts=len(albums),
-        stage="Fetching albums",
+        total_posts=total_count,
+        stage="Preparing albums" if preloaded_details is not None else "Fetching albums",
     )
     status_msg = None
     cancel_fn = lambda cid=chat_id: is_scrape_cancelled(cid)
@@ -309,40 +326,43 @@ async def _deliver_erome_albums(
     try:
         status_msg = await bot.send_message(
             chat_id,
-            f"<blockquote>⏳ Fetching <b>{len(albums)}</b> Erome album(s) for <b>{html.escape(label)}</b>...</blockquote>",
+            f"<blockquote>⏳ Preparing <b>{total_count}</b> Erome album(s) for <b>{html.escape(label)}</b>...</blockquote>",
             parse_mode=ParseMode.HTML,
             reply_markup=build_stop_keyboard(),
         )
 
-        details_list: list[dict] = []
-        for idx, alb in enumerate(albums, 1):
-            if cancel_fn():
-                cancelled_flag = True
-                break
-            update_manual_status(
-                chat_id,
-                source=label,
-                post_title=alb.get("title") or alb["url"],
-                stage=f"Scraping album {idx}/{len(albums)}",
-                current_post=idx,
-                total_posts=len(albums),
-            )
-            try:
-                det = await asyncio.to_thread(get_erome_post_details, alb["url"], priority=priority)
-                if has_post_actionable_content(det) or bool(det.get("photos")):
-                    details_list.append(det)
-                else:
+        if preloaded_details is not None:
+            details_list = list(preloaded_details)
+        else:
+            details_list = []
+            for idx, alb in enumerate(albums, 1):
+                if cancel_fn():
+                    cancelled_flag = True
+                    break
+                update_manual_status(
+                    chat_id,
+                    source=label,
+                    post_title=alb.get("title") or alb["url"],
+                    stage=f"Scraping album {idx}/{len(albums)}",
+                    current_post=idx,
+                    total_posts=len(albums),
+                )
+                try:
+                    det = await asyncio.to_thread(get_erome_post_details, alb["url"], priority=priority)
+                    if (include_videos and has_post_actionable_content(det)) or (include_photos and bool(det.get("photos"))):
+                        details_list.append(det)
+                    else:
+                        outcome["skipped"] += 1
+                except Exception as e:
+                    logger.warning(f"Erome album scrape failed ({alb['url']}): {e}")
                     outcome["skipped"] += 1
-            except Exception as e:
-                logger.warning(f"Erome album scrape failed ({alb['url']}): {e}")
-                outcome["skipped"] += 1
 
         if cancelled_flag:
             outcome["outcome"] = "stopped"
             await delete_message_safe(status_msg)
             await bot.send_message(
                 chat_id,
-                "<blockquote>🛑 <b>Stopped</b> Erome profile fetch.</blockquote>",
+                "<blockquote>🛑 <b>Stopped</b> Erome fetch.</blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             return {"ok": 0, "skipped": outcome["skipped"], "videos": 0, "cancelled": True}
@@ -351,7 +371,7 @@ async def _deliver_erome_albums(
             await delete_message_safe(status_msg)
             await bot.send_message(
                 chat_id,
-                f"<blockquote>⚠️ No downloadable videos found in <b>{html.escape(label)}</b>.</blockquote>",
+                f"<blockquote>⚠️ No matching media found in <b>{html.escape(label)}</b>.</blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             return {"ok": 0, "skipped": outcome["skipped"], "videos": 0, "cancelled": False}
@@ -363,7 +383,7 @@ async def _deliver_erome_albums(
 
             delivered_ids: list[str] = []
             photos_sent = 0
-            if any(d.get("photos") for d in details_list):
+            if include_photos and any(d.get("photos") for d in details_list):
                 update_manual_status(chat_id, stage="Sending photos first")
                 photos_sent, photo_aids = await send_erome_photos_for_posts(
                     bot,
@@ -374,7 +394,7 @@ async def _deliver_erome_albums(
                 )
                 delivered_ids.extend(photo_aids)
 
-            video_details = [d for d in details_list if has_post_actionable_content(d)]
+            video_details = [d for d in details_list if include_videos and has_post_actionable_content(d)]
 
             def _on_done(post_url: str, _v_ok: int, _v_skip: int) -> None:
                 aid = extract_erome_album_id(post_url)
@@ -414,7 +434,7 @@ async def _deliver_erome_albums(
                     f"<blockquote>🛑 <b>Stopped</b> • {photos_sent} photo(s), {outcome['videos']} video(s) uploaded.</blockquote>",
                     parse_mode=ParseMode.HTML,
                 )
-            else:
+            elif len(details_list) > 1 or (photos_sent > 0 and not video_details):
                 await bot.send_message(
                     chat_id,
                     (
@@ -501,6 +521,89 @@ async def _deliver_erome_albums(
     }
 
 
+async def handle_erome_album_direct(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    url: str,
+    *,
+    priority: list[str],
+    reply_to: int | None = None,
+) -> None:
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user:
+        return
+    chat_id = msg.chat_id
+    if is_chat_busy(chat_id):
+        await msg.reply_text(
+            "<blockquote>⚠️ Scrape already running in this chat. Use /stop first.</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await cleanup_ephemeral_msg(context, chat_id)
+    scan_msg = await msg.reply_text(
+        "<blockquote>⏳ Scanning Erome album (photos &amp; videos)...</blockquote>",
+        parse_mode=ParseMode.HTML,
+    )
+    try:
+        details = await asyncio.to_thread(get_erome_post_details, url, priority=priority)
+    except Exception as e:
+        await scan_msg.edit_text(
+            f"<blockquote>❌ Error: <code>{html.escape(str(e)[:400])}</code></blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    photo_cnt = len(details.get("photos") or [])
+    video_cnt = len((details.get("all_grouped") or {}).get("erome") or [])
+    if photo_cnt == 0 and video_cnt == 0:
+        await scan_msg.edit_text(
+            "<blockquote>⚠️ No downloadable photos or videos found in this Erome album.</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if photo_cnt == 0 and video_cnt > 0:
+        await delete_message_safe(scan_msg)
+        await _deliver_erome_albums(
+            context.bot,
+            chat_id,
+            user.id,
+            [],
+            label=details.get("title") or url,
+            reply_to=reply_to,
+            include_photos=False,
+            include_videos=True,
+            preloaded_details=[details],
+        )
+        return
+
+    context.user_data[_EROME_ALBUM_PENDING_KEY] = {
+        "details": details,
+        "reply_to": reply_to,
+    }
+    rows: list[list[InlineKeyboardButton]] = []
+    if video_cnt > 0:
+        rows.append([InlineKeyboardButton(f"🎬 Videos Only ({video_cnt})", callback_data="er:alb:vid")])
+        rows.append([InlineKeyboardButton(f"🖼️ Photos + 🎬 Videos ({photo_cnt} + {video_cnt})", callback_data="er:alb:both")])
+    rows.append([
+        InlineKeyboardButton(f"🖼️ Photos Only ({photo_cnt})", callback_data="er:alb:pic"),
+        InlineKeyboardButton("❌ Cancel", callback_data="er:alb:cancel"),
+    ])
+    title = str(details.get("title") or "Erome Album")
+    post_url = str(details.get("post_url") or url)
+    await scan_msg.edit_text(
+        (
+            f"<blockquote>🔥 <b>{html.escape(title)}</b>\n"
+            f"🔗 {html.escape(post_url)}\n"
+            f"🖼️ Photos: <b>{photo_cnt}</b>  •  🎬 Videos: <b>{video_cnt}</b></blockquote>"
+        ),
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
 async def cmd_erome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.effective_message
@@ -508,7 +611,7 @@ async def cmd_erome(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     clear_awaiting_erome(context)
     await cleanup_ephemeral_msg(context, msg.chat_id)
-    txt, kb = _hub_text_and_keyboard()
+    txt, kb = _hub_text_and_keyboard(_get_include_photos(context))
     await msg.reply_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
@@ -533,7 +636,7 @@ async def handle_erome_profile_url(
             f"or save for manual <b>Check Latest</b>.</blockquote>"
         ),
         parse_mode=ParseMode.HTML,
-        reply_markup=_profile_filter_keyboard(),
+        reply_markup=_profile_filter_keyboard(_get_include_photos(context)),
     )
 
 
@@ -593,6 +696,7 @@ async def try_handle_erome_text(
             albums,
             label=f"Erome @{pending['username']}",
             username_for_seen=pending["username"],
+            include_photos=_get_include_photos(context),
         )
         return True
 
@@ -613,14 +717,46 @@ async def handle_erome_callback(
     data = query.data or ""
     await query.answer()
 
-    if data in ("er:cancel", "er:close"):
+    if data in ("er:cancel", "er:close", "er:alb:cancel"):
         clear_awaiting_erome(context)
         await delete_message_safe(query.message)
         return
 
+    if data.startswith("er:tph:"):
+        new_val = not _get_include_photos(context)
+        context.user_data[_EROME_INCLUDE_PHOTOS_KEY] = new_val
+        if data.endswith(":pf"):
+            await query.edit_message_reply_markup(reply_markup=_profile_filter_keyboard(new_val))
+        else:
+            txt, kb = _hub_text_and_keyboard(new_val)
+            await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
+        return
+
+    if data.startswith("er:alb:"):
+        choice = data.split(":")[-1]
+        alb_pend = context.user_data.pop(_EROME_ALBUM_PENDING_KEY, None)
+        if not alb_pend:
+            await query.edit_message_text("<blockquote>⚠️ Session expired. Paste album URL again.</blockquote>", parse_mode=ParseMode.HTML)
+            return
+        details = alb_pend["details"]
+        reply_to = alb_pend.get("reply_to")
+        await delete_message_safe(query.message)
+        await _deliver_erome_albums(
+            context.bot,
+            query.message.chat_id,
+            user.id,
+            [],
+            label=details.get("title") or details.get("post_url") or "Erome Album",
+            reply_to=reply_to,
+            include_photos=(choice in ("both", "pic")),
+            include_videos=(choice in ("both", "vid")),
+            preloaded_details=[details],
+        )
+        return
+
     if data == "er:hub":
         clear_awaiting_erome(context)
-        txt, kb = _hub_text_and_keyboard()
+        txt, kb = _hub_text_and_keyboard(_get_include_photos(context))
         await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
@@ -679,6 +815,7 @@ async def handle_erome_callback(
             albums,
             label=f"Erome @{pending['username']}",
             username_for_seen=pending["username"],
+            include_photos=_get_include_photos(context),
         )
         return
 
@@ -686,7 +823,7 @@ async def handle_erome_callback(
         pid = data.split(":", 2)[2]
         prof = _find_profile_by_id(pid)
         if not prof:
-            txt, kb = _hub_text_and_keyboard()
+            txt, kb = _hub_text_and_keyboard(_get_include_photos(context))
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
             return
         txt, kb = _profile_detail_text_and_keyboard(prof)
@@ -696,7 +833,7 @@ async def handle_erome_callback(
     if data.startswith("er:del:"):
         pid = data.split(":", 2)[2]
         remove_erome_profile(pid)
-        txt, kb = _hub_text_and_keyboard()
+        txt, kb = _hub_text_and_keyboard(_get_include_photos(context))
         await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
@@ -716,6 +853,7 @@ async def handle_erome_callback(
             albums,
             label=f"Erome @{prof['username']}",
             username_for_seen=prof["username"],
+            include_photos=_get_include_photos(context),
         )
         return
 
@@ -749,6 +887,7 @@ async def handle_erome_callback(
                 new_albums,
                 label=f"Erome @{prof['username']} (New)",
                 username_for_seen=prof["username"],
+                include_photos=_get_include_photos(context),
             )
         except Exception as e:
             await query.edit_message_text(
@@ -760,7 +899,7 @@ async def handle_erome_callback(
     if data == "er:chkall":
         profiles = get_erome_profiles()
         if not profiles:
-            txt, kb = _hub_text_and_keyboard()
+            txt, kb = _hub_text_and_keyboard(_get_include_photos(context))
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
             return
         await query.edit_message_text(
@@ -784,13 +923,14 @@ async def handle_erome_callback(
                     new_albums,
                     label=f"Erome @{prof['username']} (New)",
                     username_for_seen=prof["username"],
+                    include_photos=_get_include_photos(context),
                 )
                 if del_res.get("cancelled") or del_res.get("busy"):
                     break
             except Exception as e:
                 logger.warning(f"Erome check-all failed for {prof['username']}: {e}")
         if not any_found:
-            txt, kb = _hub_text_and_keyboard()
+            txt, kb = _hub_text_and_keyboard(_get_include_photos(context))
             await query.edit_message_text(
                 "✅ No new albums across saved profiles.\n\n" + txt,
                 parse_mode=ParseMode.HTML,
