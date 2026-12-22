@@ -375,6 +375,10 @@ DEFAULT_PRIORITY = [
     "dropload",
     "mixdrop",
     "streamruby",
+    "xvideotube",
+    "leakedzone",
+    "thotplay",
+    "embed",
     "direct_mp4",
 ]
 

@@ -190,7 +190,12 @@ async def _deliver_watchlist_posts(
         return empty_res
     settings = get_user_settings(user_id)
     mode = settings.get("mode", "link")
-    priority = settings.get("priority") or ["streamtape", "streamfiles", "vidara", "lplaygo"]
+    priority = list(settings.get("priority") or ["streamtape", "streamfiles", "vidara", "lplaygo"])
+    # Ensure dedicated watchlist provider keys are always accepted by staging.order_priority_groups()
+    # even when user_settings.json has an older saved priority list.
+    for _wl_prov in ("xvideotube", "leakedzone", "thotplay", "uqload", "embed", "direct_mp4"):
+        if _wl_prov not in priority:
+            priority.append(_wl_prov)
     video_tkw = {"message_thread_id": message_thread_id} if message_thread_id else {}
     in_forum_group = bool(POLL_FORUM_CHAT_ID and str(chat_id) == str(POLL_FORUM_CHAT_ID))
     notif_tkw = {} if in_forum_group else video_tkw
