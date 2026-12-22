@@ -224,16 +224,33 @@ def build_priority_keyboard(
     return InlineKeyboardMarkup(rows), page, total_pages
 
 
-def build_polling_keyboard(polling_on: bool, *, scope: str = "site") -> InlineKeyboardMarkup:
+def build_polling_keyboard(
+    polling_on: bool,
+    *,
+    scope: str = "site",
+    site_states: list[tuple[str, str, bool]] | None = None,
+) -> InlineKeyboardMarkup:
     on_label = "✅ Polling ON" if polling_on else "🟢 Turn ON"
     off_label = "✅ Polling OFF" if not polling_on else "🔴 Turn OFF"
     scope_label = "🌐 Scope: Whole Site" if scope == "site" else "📂 Scope: Single Forum"
-    return InlineKeyboardMarkup([
+    rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(on_label, callback_data="stg:poll_on"),
             InlineKeyboardButton(off_label, callback_data="stg:poll_off"),
         ],
         [InlineKeyboardButton(scope_label, callback_data="stg:poll_scope")],
+    ]
+    if site_states:
+        site_btns = [
+            InlineKeyboardButton(
+                f"{'🟢' if is_on else '🔴'} {label}",
+                callback_data=f"stg:psite:{sk}",
+            )
+            for sk, label, is_on in site_states
+        ]
+        for i in range(0, len(site_btns), 2):
+            rows.append(site_btns[i : i + 2])
+    rows.extend([
         [
             InlineKeyboardButton("📍 This Chat", callback_data="stg:poll_here"),
             InlineKeyboardButton("📣 Set Channel/Group", callback_data="stg:poll_set_target"),
@@ -243,6 +260,7 @@ def build_polling_keyboard(polling_on: bool, *, scope: str = "site") -> InlineKe
             InlineKeyboardButton("❌ Close", callback_data="stg:close"),
         ],
     ])
+    return InlineKeyboardMarkup(rows)
 
 
 def build_poll_target_prompt_keyboard() -> InlineKeyboardMarkup:

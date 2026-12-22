@@ -586,6 +586,7 @@ def _default_polling_state() -> dict:
         "last_new_count_videmms": 0,
         "last_dups_skipped": 0,
         "last_error_videmms": "",
+        "site_enabled": {},
     }
 
 
@@ -658,6 +659,13 @@ def _normalize_polling_dict(polling) -> dict:
                 "last_error": str(sv.get("last_error", "") or ""),
             }
     base["site_stats"] = site_stats
+    raw_enabled = polling.get("site_enabled")
+    site_enabled: dict[str, bool] = {}
+    if isinstance(raw_enabled, dict):
+        for sk, sv in raw_enabled.items():
+            if isinstance(sk, str) and sk.strip():
+                site_enabled[sk.strip().lower()] = bool(sv)
+    base["site_enabled"] = site_enabled
     return base
 
 
@@ -704,6 +712,45 @@ def get_site_poll_stats(state: dict | None, site_key: str) -> dict:
         "last_dups_skipped": 0,
         "last_error": "",
     }
+
+
+def is_site_polling_enabled(site_key: str, state: dict | None = None) -> bool:
+    """Return runtime per-site polling flag (defaults to True if not set)."""
+    sk = str(site_key or "").strip().lower()
+    if not sk:
+        return False
+    pstate = _normalize_polling_dict(state) if isinstance(state, dict) else get_polling_state()
+    return bool((pstate.get("site_enabled") or {}).get(sk, True))
+
+
+def set_site_polling_enabled(site_key: str, enabled: bool) -> bool:
+    """Persist per-site polling ON/OFF toggle and return saved value."""
+    sk = str(site_key or "").strip().lower()
+    val = bool(enabled)
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        polling = _normalize_polling_dict(state.get("polling"))
+        se = dict(polling.get("site_enabled") or {})
+        se[sk] = val
+        polling["site_enabled"] = se
+        state["polling"] = polling
+        _save_json(BOT_STATE_FILE, state)
+    return val
+
+
+def toggle_site_polling(site_key: str) -> bool:
+    """Flip per-site polling ON/OFF toggle and return new value."""
+    sk = str(site_key or "").strip().lower()
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        polling = _normalize_polling_dict(state.get("polling"))
+        se = dict(polling.get("site_enabled") or {})
+        new_val = not bool(se.get(sk, True))
+        se[sk] = new_val
+        polling["site_enabled"] = se
+        state["polling"] = polling
+        _save_json(BOT_STATE_FILE, state)
+    return new_val
 
 
 def set_polling_scope(scope: str) -> str:

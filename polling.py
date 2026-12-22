@@ -60,6 +60,7 @@ from storage import (
     is_duplicate_media_ids,
     is_duplicate_title,
     is_post_sent,
+    is_site_polling_enabled,
     mark_post_sent,
     record_sent_fingerprint,
     get_user_settings,
@@ -1082,20 +1083,26 @@ async def poll_new_posts(context) -> None:
     bot: Bot = context.bot
     poll_scope = str(state.get("scope") or POLL_SCOPE or "site").lower()
 
+    candidates = [("dropmms", poll_scope)]
+    if VIDEMMS_ENABLED:
+        candidates.append(("videmms", "site"))
+    if MMSTOWN_ENABLED:
+        candidates.append(("mmstown", "site"))
+    if MMSBEE_ENABLED:
+        candidates.append(("mmsbee", "site"))
+    if DESIHUB_ENABLED:
+        candidates.append(("desihub", "site"))
+    if DESIBABE_ENABLED:
+        candidates.append(("desibabe", "site"))
+    poll_plan = [(sk, sk_scope) for sk, sk_scope in candidates if is_site_polling_enabled(sk, state)]
+    if not poll_plan:
+        logger.info("Polling skipped: all sites toggled OFF.")
+        _poll_running = False
+        return
+
     logger.info("Polling started: checking enabled sites sequentially...")
     start_poll_runtime("Checking posts", target_chat_id=target_chat_id)
     site_results: list[dict] = []
-    poll_plan = [("dropmms", poll_scope)]
-    if VIDEMMS_ENABLED:
-        poll_plan.append(("videmms", "site"))
-    if MMSTOWN_ENABLED:
-        poll_plan.append(("mmstown", "site"))
-    if MMSBEE_ENABLED:
-        poll_plan.append(("mmsbee", "site"))
-    if DESIHUB_ENABLED:
-        poll_plan.append(("desihub", "site"))
-    if DESIBABE_ENABLED:
-        poll_plan.append(("desibabe", "site"))
 
     try:
         for sk, sk_scope in poll_plan:

@@ -14,7 +14,18 @@ from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
-from config import DEFAULT_PRIORITY, POLL_INTERVAL_SECONDS, POLL_SCOPE, POLL_TARGET_CHAT_ID, is_admin
+from config import (
+    DEFAULT_PRIORITY,
+    DESIBABE_ENABLED,
+    DESIHUB_ENABLED,
+    MMSBEE_ENABLED,
+    MMSTOWN_ENABLED,
+    POLL_INTERVAL_SECONDS,
+    POLL_SCOPE,
+    POLL_TARGET_CHAT_ID,
+    VIDEMMS_ENABLED,
+    is_admin,
+)
 from rich_messages import format_status_rich_markdown, send_rich_message_safe
 from forum_handlers import _answer_query_safe, _edit_message_safe, clear_awaiting_filter, delete_message_safe
 from keyboards import (
@@ -25,15 +36,18 @@ from keyboards import (
     build_settings_keyboard,
 )
 from polling import poll_new_posts, resolve_polling_chat_id
+from site_router import SITE_LABELS
 from storage import (
     get_manual_job,
     get_polling_state,
     get_sent_stats,
     get_user_settings,
+    is_site_polling_enabled,
     set_polling_scope,
     set_polling_state,
     set_user_mode,
     set_user_priority,
+    toggle_site_polling,
 )
 from time_filters import IST, now_ist, parse_iso_to_ist
 from transfer_coordinator import (
@@ -101,14 +115,38 @@ def clear_awaiting_poll_target(context: ContextTypes.DEFAULT_TYPE | None) -> Non
         context.user_data.pop("awaiting_poll_target", None)
 
 
+def _polling_site_env_enabled(site_key: str) -> bool:
+    return {
+        "dropmms": True,
+        "videmms": bool(VIDEMMS_ENABLED),
+        "mmstown": bool(MMSTOWN_ENABLED),
+        "mmsbee": bool(MMSBEE_ENABLED),
+        "desihub": bool(DESIHUB_ENABLED),
+        "desibabe": bool(DESIBABE_ENABLED),
+    }.get(site_key, False)
+
+
+def _polling_site_states() -> list[tuple[str, str, bool]]:
+    state = get_polling_state()
+    rows: list[tuple[str, str, bool]] = []
+    for sk in ("dropmms", "videmms", "mmstown", "mmsbee", "desihub", "desibabe"):
+        label = SITE_LABELS.get(sk, sk)
+        env_on = _polling_site_env_enabled(sk)
+        rows.append((sk, label, env_on and is_site_polling_enabled(sk, state)))
+    return rows
+
+
 def _format_polling_text(context: ContextTypes.DEFAULT_TYPE) -> str:
     jq_ok, poll_on, target = _polling_snapshot(context)
     status = "UNAVAILABLE" if not jq_ok else ("ON" if poll_on else "OFF")
     scope = _polling_scope()
     scope_txt = "🌐 Whole Site (All Video Forums)" if scope == "site" else "📂 Single Default Forum"
+    site_states = _polling_site_states()
+    on_cnt = sum(1 for _, _, is_on in site_states if is_on)
     return (
         f"<blockquote>📡 <b>Auto Polling</b>\n"
         f"• Status: <b>{status}</b>\n"
+        f"• Sites: <b>{on_cnt}/{len(site_states)} ON</b>\n"
         f"• Scope: <code>{scope_txt}</code>\n"
         f"• Interval: <code>{POLL_INTERVAL_SECONDS // 60}m</code>\n"
         f"• Target: <code>{html.escape(str(target or 'Not set'))}</code></blockquote>"
@@ -580,7 +618,11 @@ async def cmd_polling(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await message.reply_text(
         _format_polling_text(context),
         parse_mode=ParseMode.HTML,
-        reply_markup=build_polling_keyboard(poll_on, scope=_polling_scope()),
+        reply_markup=build_polling_keyboard(
+            poll_on,
+            scope=_polling_scope(),
+            site_states=_polling_site_states(),
+        ),
     )
 
 
@@ -671,6 +713,32 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
         )
         return
 
+    if data.startswith("stg:psite:"):
+        if not is_admin(user.id):
+            await _answer_query_safe(query, "Admin only", show_alert=True)
+            return
+        sk = data.split(":", 2)[2].strip().lower()
+        if sk not in ("dropmms", "videmms", "mmstown", "mmsbee", "desihub", "desibabe"):
+            await _answer_query_safe(query, "Unknown site", show_alert=True)
+            return
+        if not _polling_site_env_enabled(sk):
+            await _answer_query_safe(query, f"{SITE_LABELS.get(sk, sk)} disabled in .env", show_alert=True)
+            return
+        new_val = toggle_site_polling(sk)
+        _, poll_on, _ = _polling_snapshot(context)
+        lbl = SITE_LABELS.get(sk, sk)
+        await _answer_query_safe(query, f"{lbl} polling → {'ON' if new_val else 'OFF'}")
+        await _edit_message_safe(
+            query,
+            _format_polling_text(context),
+            reply_markup=build_polling_keyboard(
+                poll_on,
+                scope=_polling_scope(),
+                site_states=_polling_site_states(),
+            ),
+        )
+        return
+
     if data in (
         "stg:poll_toggle",
         "stg:poll_on",
@@ -708,7 +776,11 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
             await _edit_message_safe(
                 query,
                 _format_polling_text(context),
-                reply_markup=build_polling_keyboard(poll_on, scope=_polling_scope()),
+                reply_markup=build_polling_keyboard(
+            poll_on,
+            scope=_polling_scope(),
+            site_states=_polling_site_states(),
+        ),
             )
             return
 
@@ -721,7 +793,11 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
             await _edit_message_safe(
                 query,
                 _format_polling_text(context),
-                reply_markup=build_polling_keyboard(poll_on, scope=new_scope),
+                reply_markup=build_polling_keyboard(
+                    poll_on,
+                    scope=new_scope,
+                    site_states=_polling_site_states(),
+                ),
             )
             return
 
@@ -769,7 +845,11 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
         await _edit_message_safe(
             query,
             _format_polling_text(context),
-            reply_markup=build_polling_keyboard(new_poll_on, scope=_polling_scope()),
+            reply_markup=build_polling_keyboard(
+                new_poll_on,
+                scope=_polling_scope(),
+                site_states=_polling_site_states(),
+            ),
         )
         return
 
@@ -866,6 +946,10 @@ async def try_handle_poll_target_input(update: Update, context: ContextTypes.DEF
         f"<blockquote>✅ <b>Target Updated:</b> <code>{html.escape(str(title))}</code> (<code>{chat_obj.id}</code>)</blockquote>\n\n"
         + _format_polling_text(context),
         parse_mode=ParseMode.HTML,
-        reply_markup=build_polling_keyboard(poll_on, scope=_polling_scope()),
+        reply_markup=build_polling_keyboard(
+            poll_on,
+            scope=_polling_scope(),
+            site_states=_polling_site_states(),
+        ),
     )
     return True
