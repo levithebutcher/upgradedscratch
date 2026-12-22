@@ -22,8 +22,11 @@ IGNORED_DIRS = {".git", ".venv", ".pytest_cache", "__pycache__", ".idea", ".vsco
 IGNORED_FILES = {
     ".env",
     "sent_posts.json",
+    "sent_fingerprints.json",
+    "watchlist_fingerprints.json",
     "user_settings.json",
     "bot_state.json",
+    "cookies.txt",
     "ButcherScraper_Colab.ipynb",
 }
 ALLOWED_EXTENSIONS = {".py", ".md", ".txt", ".json", ".ipynb", ".yml", ".yaml", ".example"}

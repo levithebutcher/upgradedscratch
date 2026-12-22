@@ -75,7 +75,21 @@ def split_html_chunks(text: str, max_len: int = TELEGRAM_SAFE_CHUNK) -> list[str
             sep = ""
 
         if not current and len(candidate_line) + reserve > max_len:
-            candidate_line = candidate_line[: max_len - reserve]
+            limit = max(1, max_len - reserve)
+            # Slice safely outside HTML tags and entities, and close open inline code/anchor tags.
+            cut = candidate_line[:limit]
+            # Avoid cutting inside an incomplete HTML entity (e.g. &amp)
+            cut = re.sub(r"&[a-zA-Z0-9#]*$", "", cut)
+            # Avoid cutting inside an incomplete HTML tag (e.g. <code)
+            last_lt = cut.rfind("<")
+            last_gt = cut.rfind(">")
+            if last_lt > last_gt:
+                cut = cut[:last_lt]
+            if cut.count("<code") > cut.count("</code>"):
+                cut += "</code>"
+            if cut.count("<a ") > cut.count("</a>"):
+                cut += "</a>"
+            candidate_line = cut
 
         current = f"{current}{sep}{candidate_line}" if current else candidate_line
         open_tag = _update_blockquote_state(candidate_line, open_tag)
@@ -110,11 +124,24 @@ def _format_header_quote(details: dict, max_total_len: int | None = None) -> str
 
     title_esc = html.escape(raw_title)
     if max_total_len is not None:
+        base_overhead = len("<blockquote>🎬 <b></b></blockquote>\n")
         meta_len = sum(len(l) + 1 for l in meta_lines)
-        overhead = len("<blockquote>🎬 <b></b></blockquote>\n") + meta_len
-        allowed_title = max(24, max_total_len - overhead)
+        if base_overhead + meta_len + 24 > max_total_len and forum_name:
+            # Trim long forum_name so metadata never pushes caption past 1024 chars
+            non_forum_len = sum(len(l) + 1 for l in meta_lines[:-1])
+            avail_forum = max(8, max_total_len - base_overhead - non_forum_len - 32)
+            short_fn = html.escape(forum_name[:avail_forum])
+            if len(forum_name) > avail_forum:
+                short_fn = re.sub(r"&[a-zA-Z0-9#]*$", "", short_fn).rstrip() + "..."
+            meta_lines[-1] = f"📂 {short_fn}"
+            meta_len = sum(len(l) + 1 for l in meta_lines)
+        overhead = base_overhead + meta_len
+        allowed_title = max(0, max_total_len - overhead)
         if len(title_esc) > allowed_title:
-            title_esc = re.sub(r"&[a-zA-Z0-9#]*$", "", title_esc[: allowed_title - 3]).rstrip() + "..."
+            if allowed_title <= 3:
+                title_esc = title_esc[:allowed_title]
+            else:
+                title_esc = re.sub(r"&[a-zA-Z0-9#]*$", "", title_esc[: allowed_title - 3]).rstrip() + "..."
 
     quote_lines = [f"🎬 <b>{title_esc}</b>"] + meta_lines
     return "<blockquote>" + "\n".join(quote_lines) + "</blockquote>"
@@ -129,19 +156,33 @@ def format_short_caption(details: dict) -> str:
 # MODE 1: POSTER (Thumbnail + Quoted Header + Expandable Links)
 # ===============================================================
 
+def _safe_escape_url(url: str, max_escaped_len: int = 3400) -> str:
+    """Truncate raw URL so its html.escape() output stays strictly within max_escaped_len."""
+    raw = str(url or "")
+    out: list[str] = []
+    used = 0
+    for ch in raw:
+        esc = html.escape(ch)
+        if used + len(esc) > max_escaped_len:
+            break
+        out.append(esc)
+        used += len(esc)
+    return "".join(out)
+
+
 def _format_provider_links_block(provider_key: str | None, links: list[str], *, title_prefix: str = "") -> list[str]:
     """Single link inline code block, multi links expandable blockquote."""
     provider_display = _provider_display_name(provider_key) if provider_key else "🎥 Streaming Links"
     if len(links) == 1:
         hdr = f"<b>{title_prefix}{provider_display}</b>" if title_prefix else f"<b>{provider_display}</b>"
-        return [hdr, f"<code>{html.escape(links[0][:3500])}</code>"]
+        return [hdr, f"<code>{_safe_escape_url(links[0])}</code>"]
     hdr = (
         f"<b>{title_prefix}{provider_display}</b> ({len(links)} Links)"
         if title_prefix
         else f"<b>{provider_display}</b> ({len(links)} Links)"
     )
     link_rows = [
-        f"{i}. <code>{html.escape(link[:3500])}</code>"
+        f"{i}. <code>{_safe_escape_url(link)}</code>"
         for i, link in enumerate(links, 1)
     ]
     return [hdr, "<blockquote expandable>" + "\n".join(link_rows) + "</blockquote>"]
@@ -266,7 +307,7 @@ def _provider_display_name(provider_key: str) -> str:
         "cloudfam": "☁️ Cloudfam",
         "direct_mp4": "🎞️ Direct MP4",
     }
-    return names.get(provider_key, f"🎥 {provider_key.capitalize()}")
+    return names.get(provider_key, f"🎥 {html.escape(str(provider_key).capitalize())}")
 
 
 # ===============================================================

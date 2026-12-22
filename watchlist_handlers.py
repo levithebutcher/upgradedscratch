@@ -318,7 +318,7 @@ async def _deliver_watchlist_posts(
                             f"Preparing <b>{len(details_list)}</b> video(s) for upload...</blockquote>"
                         ),
                         parse_mode=ParseMode.HTML,
-                        reply_markup=build_stop_keyboard(),
+                        reply_markup=build_stop_keyboard("pstop" if is_polling else "fstop"),
                         **notif_tkw,
                     )
                 except Exception as e:
@@ -330,7 +330,7 @@ async def _deliver_watchlist_posts(
                     priority,
                     label=f"{site_label}: {title}",
                     status_msg=status_msg,
-                    reply_markup=build_stop_keyboard(),
+                    reply_markup=build_stop_keyboard("pstop" if is_polling else "fstop"),
                     cancel_check=cancel_fn,
                     # Only record delivered posts — never block skipped/failed downloads permanently.
                     on_post_done=_mark_cb,
@@ -349,7 +349,7 @@ async def _deliver_watchlist_posts(
                     ):
                         res = await _run_direct(cancel_ev.is_set)
                 except asyncio.CancelledError:
-                    res = {"sent": 0, "videos_uploaded": 0, "skipped": 0, "cancelled": True}
+                    res = {"posts_succeeded": 0, "videos_uploaded": 0, "videos_skipped": 0, "cancelled": True}
                 finally:
                     unregister_poll_cancel(cancel_ev)
             else:
@@ -364,14 +364,14 @@ async def _deliver_watchlist_posts(
                     ):
                         res = await _run_direct(cancel_fn)
                 except asyncio.CancelledError:
-                    res = {"sent": 0, "videos_uploaded": 0, "skipped": 0, "cancelled": True}
+                    res = {"posts_succeeded": 0, "videos_uploaded": 0, "videos_skipped": 0, "cancelled": True}
                 finally:
                     if isinstance(chat_id, int):
                         end_scrape(chat_id)
 
-            sent_n = int(res.get("sent", 0) or 0)
+            sent_n = int(res.get("posts_succeeded", 0) or 0)
             vids_n = int(res.get("videos_uploaded", 0) or 0)
-            skip_n = int(res.get("skipped", 0) or 0)
+            skip_n = int(res.get("videos_skipped", 0) or 0)
             was_stopped = bool(res.get("cancelled", False))
             delivered += sent_n
             if status_msg is not None:

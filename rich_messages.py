@@ -98,25 +98,33 @@ def format_status_rich_markdown(
     return "\n".join(parts)
 
 
+def _escape_md_cell(val: Any) -> str:
+    """Escape GFM Markdown special characters inside table cells / inline labels."""
+    s = str(val or "")
+    for ch in ("\\", "|", "`", "[", "]", "*"):
+        s = s.replace(ch, f"\\{ch}")
+    return s
+
+
 def format_watchlist_rich_markdown(
     title: str,
     site_counts: list[tuple[str, int]],
     items: list[dict],
 ) -> str:
     """Build Bot API 10.5 Rich Message markdown for /watch Following lists."""
-    parts = [f"### {html.unescape(title)}"]
+    parts = [f"### {_escape_md_cell(title)}"]
     if site_counts:
         parts.append("")
         parts.append("| Site | Following |")
         parts.append("| :--- | :---: |")
         for label, cnt in site_counts:
-            parts.append(f"| **{label}** | {cnt} |")
+            parts.append(f"| **{_escape_md_cell(label)}** | {cnt} |")
     if items:
         parts.append("")
         for i, it in enumerate(items[:25], 1):
-            lbl = html.escape(str(it.get("label") or "Model"))
-            site_lbl = html.escape(str(it.get("site_label") or it.get("site_key") or ""))
-            url = str(it.get("url") or "").strip()
+            lbl = _escape_md_cell(it.get("label") or "Model")
+            site_lbl = _escape_md_cell(it.get("site_label") or it.get("site_key") or "")
+            url = str(it.get("url") or "").strip().replace(")", "%29").replace("(", "%28")
             if url.startswith(("http://", "https://")):
                 parts.append(f"{i}. [{lbl}]({url}) — `{site_lbl}`")
             else:

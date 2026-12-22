@@ -79,12 +79,15 @@ if OWNER_ID is not None:
     ADMIN_IDS.add(OWNER_ID)
 
 
+ALLOW_ALL_ADMINS = os.environ.get("ALLOW_ALL_ADMINS", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 def is_admin(user_id: int | None) -> bool:
-    """Check karein ki user bot admin/owner hai ya nahi."""
+    """Check karein ki user bot admin/owner hai ya nahi (fails closed when unset)."""
     if user_id is None:
         return False
     if OWNER_ID is None and not ADMIN_IDS:
-        return True
+        return ALLOW_ALL_ADMINS
     return user_id == OWNER_ID or user_id in ADMIN_IDS
 
 

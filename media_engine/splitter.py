@@ -177,27 +177,40 @@ async def split_video_file(file_path: Path, target_part_size: int = SAFE_SPLIT_L
     for p in output_parts:
         p.unlink(missing_ok=True)
 
-    # 3. Last-resort binary chunking
+    # 3. Last-resort binary chunking (offloaded to thread + streamed with 8 MiB buffer)
     logger.warning(f"All video splitting strategies failed for {file_path.name}; falling back to binary split.")
-    return split_binary_file(file_path, target_part_size)
+    return await asyncio.to_thread(split_binary_file, file_path, target_part_size)
 
 
 def split_binary_file(file_path: Path, chunk_size: int = SAFE_SPLIT_LIMIT_BYTES) -> list[Path]:
-    """Fallback binary file splitter for archives or non-video files exceeding 1.90 GB."""
+    """Fallback streaming binary file splitter using an 8 MiB buffer (avoids multi-GB RAM spikes)."""
     parts = []
     stem = file_path.stem
     ext = file_path.suffix
     parent = file_path.parent
+    buf_size = 8 * 1024 * 1024
     part_idx = 1
 
     with open(file_path, "rb") as src:
         while True:
-            chunk = src.read(chunk_size)
-            if not chunk:
-                break
             part_path = parent / f"{stem}.part{part_idx:03d}{ext}"
-            with open(part_path, "wb") as dst:
-                dst.write(chunk)
+            written = 0
+            dst = None
+            try:
+                while written < chunk_size:
+                    to_read = min(buf_size, chunk_size - written)
+                    data = src.read(to_read)
+                    if not data:
+                        break
+                    if dst is None:
+                        dst = open(part_path, "wb")
+                    dst.write(data)
+                    written += len(data)
+            finally:
+                if dst is not None:
+                    dst.close()
+            if written == 0:
+                break
             parts.append(part_path)
             part_idx += 1
 

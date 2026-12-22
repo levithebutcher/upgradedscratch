@@ -38,8 +38,18 @@ EXTRACT_DIR.mkdir(parents=True, exist_ok=True)
 MIN_FREE_DISK_GB = DIRECT_MIN_FREE_DISK_GB
 MAX_SPLIT_SIZE_BYTES = DIRECT_MAX_SPLIT_BYTES
 
-ARIA2_CONNECTIONS = int(os.environ.get("ARIA2_CONNECTIONS", "16") or 16)
-ARIA2_RPC_PORT = int(os.environ.get("ARIA2_RPC_PORT", "6800") or 6800)
+def _safe_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+ARIA2_CONNECTIONS = max(1, min(16, _safe_int_env("ARIA2_CONNECTIONS", 16)))
+ARIA2_RPC_PORT = _safe_int_env("ARIA2_RPC_PORT", 6800)
 ARIA2_RPC_SECRET = os.environ.get("ARIA2_RPC_SECRET", "").strip()
 
 COOKIES_FILE = None

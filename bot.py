@@ -337,6 +337,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             from media_engine.direct_runner import run_direct_job
 
             await cleanup_ephemeral_msg(context, chat_id)
+            init_txt = (
+                "<blockquote>⌛ Active polling upload finishing first — queued next...</blockquote>"
+                if (is_direct_busy() or is_polling_pending())
+                else "<blockquote>⏳ Extracting priority links on server...</blockquote>"
+            )
             start_scrape(chat_id)
             start_manual_status(
                 chat_id,
@@ -346,21 +351,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 total_posts=1,
                 stage="Queued (polling finishing)" if (is_direct_busy() or is_polling_pending()) else "Extracting links",
             )
-            init_txt = (
-                "<blockquote>⌛ Active polling upload finishing first — queued next...</blockquote>"
-                if (is_direct_busy() or is_polling_pending())
-                else "<blockquote>⏳ Extracting priority links on server...</blockquote>"
-            )
-            status_msg = await message.reply_text(
-                init_txt,
-                parse_mode=ParseMode.HTML,
-                reply_markup=build_stop_keyboard(),
-            )
+            status_msg = None
             cancel_fn = lambda cid=chat_id: is_scrape_cancelled(cid)
             topic_outcome = {"outcome": "done", "done_ok": 0, "skipped": 0, "videos_uploaded": 0, "error": ""}
             on_topic_stage = make_direct_stage_callback(chat_id, kind="manual")
 
             try:
+                status_msg = await message.reply_text(
+                    init_txt,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=build_stop_keyboard(),
+                )
                 details = await asyncio.to_thread(get_post_details_for_site, url, priority=priority)
                 topic_title = details.get("title") or url
                 update_manual_status(chat_id, source=topic_title, post_title=topic_title)
@@ -431,12 +432,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             total_posts=1,
             stage="Extracting links",
         )
-        status_msg = await message.reply_text(
-            "<blockquote>⏳ Extracting links...</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
+        status_msg = None
         m1_outcome = {"outcome": "done", "done_ok": 0, "skipped": 0, "error": ""}
         try:
+            status_msg = await message.reply_text(
+                "<blockquote>⏳ Extracting links...</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
             details = await asyncio.to_thread(get_post_details_for_site, url, priority=priority)
             if not has_post_actionable_content(details):
                 logger.info(f"Ignoring single post without supported links: {url}")
@@ -497,7 +499,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     err = context.error
     if isinstance(err, Conflict):
-        logger.warning("⚠️ Another bot instance was running; this instance has taken over polling.")
+        logger.warning(
+            "⚠️ Telegram 409 Conflict: another bot instance or webhook is active on this token. "
+            "Stop the duplicate instance to avoid missed updates."
+        )
         return
     if isinstance(err, BadRequest):
         msg = str(err)
@@ -536,7 +541,11 @@ def start_health_server():
         def log_message(self, format, *args):
             return
 
-    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    except OSError as e:
+        logger.warning(f"Could not bind health-check server on port {port}: {e}")
+        return None
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     logger.info(f"🌐 Health-check server listening on 0.0.0.0:{port}")

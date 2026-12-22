@@ -8,8 +8,11 @@ ButcherScraper_Colab.ipynb
 
 # Runtime state / storage / logs / temp media
 sent_posts.json
+sent_fingerprints.json
+watchlist_fingerprints.json
 user_settings.json
 bot_state.json
+cookies.txt
 bot.log*
 temp/
 downloads/

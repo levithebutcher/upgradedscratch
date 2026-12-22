@@ -618,7 +618,8 @@ async def execute_filtered_scrape(
             and (existing_job.get("filter_spec") or {}).get("label") == filter_spec.label
         ):
             if context is not None:
-                register_forums(context, [forum])
+                _f_sk = forum.get("site_key") or detect_site_key(forum.get("url", "")) or "dropmms"
+                register_forums(context, [forum], site_key=_f_sk)
                 context.bot_data.setdefault("pending_fresh_scrapes", {})[str(chat_id)] = {
                     "forum": dict(forum),
                     "spec": filter_spec,
@@ -657,21 +658,25 @@ async def execute_filtered_scrape(
     menu_markup = build_filter_menu_keyboard(forum["id"], include_back=True)
 
     initial_action = "♻️ Resuming remaining posts..." if resume_posts is not None else "📄 Scanning..."
-    if status_msg is None:
-        status_msg = await _call_with_retry_after(
-            lambda: bot.send_message(
-                chat_id=chat_id,
-                text=f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n{initial_action}</blockquote>",
-                parse_mode=ParseMode.HTML,
+    try:
+        if status_msg is None:
+            status_msg = await _call_with_retry_after(
+                lambda: bot.send_message(
+                    chat_id=chat_id,
+                    text=f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n{initial_action}</blockquote>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=build_stop_keyboard(),
+                )
+            )
+        else:
+            await _edit_message_safe(
+                status_msg,
+                f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n{initial_action}</blockquote>",
                 reply_markup=build_stop_keyboard(),
             )
-        )
-    else:
-        await _edit_message_safe(
-            status_msg,
-            f"<blockquote>⏳ <b>{forum_title}</b> • <code>{label_esc}</code>\n{initial_action}</blockquote>",
-            reply_markup=build_stop_keyboard(),
-        )
+    except Exception:
+        end_scrape(chat_id)
+        raise
 
     if context is not None:
         track_ephemeral_msg(context, chat_id, getattr(status_msg, "message_id", None))
@@ -706,7 +711,10 @@ async def execute_filtered_scrape(
                 reply_markup=build_stop_keyboard(),
             )
 
-        asyncio.run_coroutine_threadsafe(_edit(), loop)
+        fut = asyncio.run_coroutine_threadsafe(_edit(), loop)
+        fut.add_done_callback(
+            lambda f: logger.debug(f"Progress edit failed: {f.exception()}") if not f.cancelled() and f.exception() else None
+        )
 
     settings = get_user_settings(user_id)
     mode = settings["mode"]
@@ -1369,7 +1377,8 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
         clear_awaiting_filter(context)
         forum_info = dict(saved_job.get("forum") or {})
         if forum_info:
-            register_forums(context, [forum_info])
+            _f_sk = forum_info.get("site_key") or detect_site_key(forum_info.get("url", "")) or "dropmms"
+            register_forums(context, [forum_info], site_key=_f_sk)
         await execute_filtered_scrape(
             context.bot,
             chat_id,

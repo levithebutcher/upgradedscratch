@@ -579,7 +579,9 @@ async def _execute_search_delivery(
                 nonlocal p_ign
                 p_ign += 1
 
-            for b_idx, batch in enumerate(batches):
+            b_idx = 0
+            rem_details: list[dict] | None = None
+            while b_idx < len(batches) or rem_details:
                 if cancel_fn():
                     was_cancelled = True
                     break
@@ -590,25 +592,32 @@ async def _execute_search_delivery(
                         reply_markup=build_stop_keyboard(),
                     )
                 async with acquire_manual_direct_slot(chat_id, label=q_label, is_cancelled_fn=cancel_fn):
-                    sk = st.get("site_key") if st.get("site_key") in SEARCHABLE_SITES else "dropmms"
-                    details_list, detail_errs = await prefetch_post_details_batch(
-                        batch,
-                        priority=priority,
-                        site_key=sk,
-                        cancel_check=cancel_fn,
-                        concurrency=2 if sk in ("videmms", "mmstown") else _DIRECT_PREFETCH_CONCURRENCY,
-                    )
-                    for err_url, err in detail_errs:
-                        logger.error(f"Search scrape failed for {err_url}: {err}")
-                        if not cancel_fn():
-                            p_skip += 1
-                    if cancel_fn():
-                        was_cancelled = True
-                        break
-                    if host_filter:
-                        details_list = [d for d in details_list if _matches_host_filter(d, host_filter)]
-                    act_list, ign_list = partition_direct_posts(details_list, priority)
-                    p_ign += len(ign_list)
+                    if rem_details is not None:
+                        act_list = rem_details
+                        rem_details = None
+                        advance_batch = False
+                    else:
+                        batch = batches[b_idx]
+                        advance_batch = True
+                        sk = st.get("site_key") if st.get("site_key") in SEARCHABLE_SITES else "dropmms"
+                        details_list, detail_errs = await prefetch_post_details_batch(
+                            batch,
+                            priority=priority,
+                            site_key=sk,
+                            cancel_check=cancel_fn,
+                            concurrency=2 if sk in ("videmms", "mmstown") else _DIRECT_PREFETCH_CONCURRENCY,
+                        )
+                        for err_url, err in detail_errs:
+                            logger.error(f"Search scrape failed for {err_url}: {err}")
+                            if not cancel_fn():
+                                p_skip += 1
+                        if cancel_fn():
+                            was_cancelled = True
+                            break
+                        if host_filter:
+                            details_list = [d for d in details_list if _matches_host_filter(d, host_filter)]
+                        act_list, ign_list = partition_direct_posts(details_list, priority)
+                        p_ign += len(ign_list)
                     if act_list:
                         eff_tot = max(dispatched_off + len(act_list), len(posts) - p_ign)
                         run_res = await run_direct_job(
@@ -628,15 +637,24 @@ async def _execute_search_delivery(
                             post_offset=dispatched_off,
                             overall_total=eff_tot,
                         )
-                        dispatched_off += len(act_list)
                         v_skip += int(run_res.get("videos_skipped") or 0)
                         if run_res.get("cancelled") or cancel_fn():
                             was_cancelled = True
                             break
                         if run_res.get("yielded") and is_polling_pending():
+                            nxt = int(run_res.get("next_index") or len(act_list))
+                            dispatched_off += nxt
+                            if nxt < len(act_list):
+                                rem_details = act_list[nxt:]
+                            elif advance_batch:
+                                b_idx += 1
                             if not await wait_for_polling_idle(cancel_fn):
                                 was_cancelled = True
                                 break
+                            continue
+                        dispatched_off += len(act_list)
+                    if advance_batch:
+                        b_idx += 1
 
             await delete_message_safe(status_msg)
             outcome.update({"outcome": "stopped" if was_cancelled else "done", "done_ok": p_ok, "skipped": p_skip, "videos_uploaded": v_up})

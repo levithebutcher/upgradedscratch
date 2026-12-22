@@ -633,11 +633,14 @@ _LZ_VID_ID_RE = re.compile(r"/video/(\d+)(?:/|$)", re.I)
 _RC_VID_ID_RE = re.compile(r"/watch/(\d+)(?:/|$)", re.I)
 _WL_DATE_NOISE_RE = re.compile(r"\b(?:\d{2,4}[-_/.]\d{2}[-_/.]\d{2,4}|\d{8})\b")
 _wl_fp_cache: dict | None = None
+_wl_fp_sig: tuple[str, tuple[int, int] | None] | None = None
 
 
 def _load_wl_fingerprints_unlocked() -> dict:
-    global _wl_fp_cache
-    if _wl_fp_cache is not None:
+    global _wl_fp_cache, _wl_fp_sig
+    path = _file_path(WATCHLIST_FINGERPRINTS_FILE)
+    sig = _sent_file_sig(path)
+    if _wl_fp_cache is not None and _wl_fp_sig == (path, sig):
         return _wl_fp_cache
     data = _load_json(WATCHLIST_FINGERPRINTS_FILE, {})
     if not isinstance(data, dict):
@@ -645,6 +648,7 @@ def _load_wl_fingerprints_unlocked() -> dict:
     ids = data.get("ids") if isinstance(data.get("ids"), list) else []
     entries = data.get("entries") if isinstance(data.get("entries"), list) else []
     _wl_fp_cache = {"ids": ids, "entries": entries}
+    _wl_fp_sig = (path, sig)
     return _wl_fp_cache
 
 
@@ -762,6 +766,7 @@ def record_watchlist_fingerprint(
     duration_s: int = 0,
 ) -> None:
     """Persist a delivered watchlist video's fingerprint in watchlist_fingerprints.json."""
+    global _wl_fp_sig
     mid = extract_wl_media_id(site_key, url)
     norm_t = normalize_wl_title(title, model_name)
     norm_m = re.sub(r"[^a-z0-9]+", "", str(model_name or "").lower())
@@ -779,6 +784,8 @@ def record_watchlist_fingerprint(
             if len(fp["entries"]) > _WL_FP_MAX_ENTRIES:
                 fp["entries"] = fp["entries"][-_WL_FP_MAX_ENTRIES:]
         _save_json(WATCHLIST_FINGERPRINTS_FILE, fp)
+        path = _file_path(WATCHLIST_FINGERPRINTS_FILE)
+        _wl_fp_sig = (path, _sent_file_sig(path))
 
 
 # ===============================================================
