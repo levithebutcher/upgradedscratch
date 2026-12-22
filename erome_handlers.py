@@ -36,11 +36,17 @@ from polling import send_formatted_post
 from scraper_common import has_post_actionable_content
 from storage import (
     add_erome_profile,
+    clear_erome_job_checkpoints,
     get_erome_profiles,
     get_erome_seen_ids,
     get_user_settings,
+    is_erome_duplicate,
+    list_erome_job_checkpoints,
     mark_erome_seen_ids,
+    record_erome_fingerprint,
+    remove_erome_job_checkpoint,
     remove_erome_profile,
+    save_erome_job_checkpoint,
 )
 from transfer_coordinator import (
     make_direct_stage_callback,
@@ -314,6 +320,7 @@ async def _run_erome_job_worker(
     include_photos: bool = False,
     include_videos: bool = True,
     preloaded_details: list[dict] | None = None,
+    force_dedup: bool = False,
 ) -> dict:
     job = _erome_active_jobs[job_id]
     sem = _get_erome_sem()
@@ -327,9 +334,43 @@ async def _run_erome_job_worker(
     status_msg = None
     cancel_fn = lambda jid=job_id: bool(_erome_active_jobs.get(jid, {}).get("cancelled", True))
     stop_kb = build_stop_keyboard(f"er:jstop:{job_id}")
-    outcome = {"done_ok": 0, "skipped": 0, "videos": 0}
+    outcome = {"done_ok": 0, "skipped": 0, "dup_skipped": 0, "videos": 0}
     cancelled_flag = False
     acquired = False
+
+    remaining_albums: list[dict] = (
+        [
+            {
+                "id": extract_erome_album_id(d.get("post_url", "")),
+                "url": d.get("post_url", ""),
+                "title": d.get("title", ""),
+            }
+            for d in preloaded_details
+            if d.get("post_url")
+        ]
+        if preloaded_details is not None
+        else [dict(a) for a in albums if a.get("url")]
+    )
+
+    def _drop_checkpoint_album(album_url_or_id: str) -> None:
+        nonlocal remaining_albums
+        target_id = extract_erome_album_id(album_url_or_id) or str(album_url_or_id or "")
+        if not target_id:
+            return
+        remaining_albums = [
+            a for a in remaining_albums
+            if (a.get("id") or extract_erome_album_id(a.get("url", ""))) != target_id
+        ]
+        save_erome_job_checkpoint(
+            job_id,
+            chat_id,
+            user_id,
+            label,
+            remaining_albums,
+            include_photos=include_photos,
+            include_videos=include_videos,
+            username_for_seen=username_for_seen,
+        )
 
     try:
         q_pos = (_erome_queue_order.index(job_id) + 1) if job_id in _erome_queue_order else 1
@@ -365,6 +406,7 @@ async def _run_erome_job_worker(
             _erome_queue_order.remove(job_id)
 
         if cancelled_flag:
+            remove_erome_job_checkpoint(job_id)
             await delete_message_safe(status_msg)
             await bot.send_message(
                 chat_id,
@@ -391,17 +433,37 @@ async def _run_erome_job_worker(
                 if cancel_fn():
                     cancelled_flag = True
                     break
+                aid_pre = alb.get("id") or extract_erome_album_id(alb.get("url", ""))
+                if not force_dedup and aid_pre:
+                    is_dup, _reason = is_erome_duplicate(aid_pre, alb.get("title", ""))
+                    if is_dup:
+                        outcome["dup_skipped"] += 1
+                        _drop_checkpoint_album(aid_pre)
+                        continue
                 try:
                     det = await asyncio.to_thread(get_erome_post_details, alb["url"], priority=priority)
+                    aid_post = extract_erome_album_id(det.get("post_url", "")) or aid_pre
+                    if not force_dedup:
+                        is_dup, _reason = is_erome_duplicate(
+                            aid_post,
+                            det.get("title", ""),
+                            (det.get("all_grouped") or {}).get("erome"),
+                        )
+                        if is_dup:
+                            outcome["dup_skipped"] += 1
+                            _drop_checkpoint_album(aid_post or alb["url"])
+                            continue
                     if (include_videos and has_post_actionable_content(det)) or (include_photos and bool(det.get("photos"))):
                         details_list.append(det)
                     else:
                         outcome["skipped"] += 1
+                        _drop_checkpoint_album(alb["url"])
                 except Exception as e:
                     logger.warning(f"Erome album scrape failed ({alb['url']}): {e}")
                     outcome["skipped"] += 1
 
         if cancelled_flag:
+            remove_erome_job_checkpoint(job_id)
             await delete_message_safe(status_msg)
             await bot.send_message(
                 chat_id,
@@ -411,13 +473,17 @@ async def _run_erome_job_worker(
             return {"ok": 0, "skipped": outcome["skipped"], "videos": 0, "cancelled": True}
 
         if not details_list:
+            remove_erome_job_checkpoint(job_id)
             await delete_message_safe(status_msg)
+            dup_note = f" ({outcome['dup_skipped']} duplicate skipped)" if outcome["dup_skipped"] else ""
             await bot.send_message(
                 chat_id,
-                f"<blockquote>⚠️ No matching media found in <b>{html.escape(label)}</b>.</blockquote>",
+                f"<blockquote>{'⏭️ All skipped as duplicate' if outcome['dup_skipped'] else '⚠️ No matching media found'} in <b>{html.escape(label)}</b>{dup_note}.</blockquote>",
                 parse_mode=ParseMode.HTML,
             )
             return {"ok": 0, "skipped": outcome["skipped"], "videos": 0, "cancelled": False}
+
+        details_by_url = {str(d.get("post_url") or ""): d for d in details_list}
 
         if mode == "direct":
             delivered_ids: list[str] = []
@@ -430,14 +496,32 @@ async def _run_erome_job_worker(
                     reply_to=reply_to,
                     cancel_check=cancel_fn,
                 )
-                delivered_ids.extend(photo_aids)
+                for aid in photo_aids:
+                    if aid not in delivered_ids:
+                        delivered_ids.append(aid)
 
             video_details = [d for d in details_list if include_videos and has_post_actionable_content(d)]
+            video_urls = {str(d.get("post_url") or "") for d in video_details}
+
+            # Photo-only albums are already done if photos were sent
+            for d in details_list:
+                pu = str(d.get("post_url") or "")
+                aid = extract_erome_album_id(pu)
+                if aid in delivered_ids and pu not in video_urls:
+                    record_erome_fingerprint(aid, d.get("title", ""), [])
+                    _drop_checkpoint_album(pu)
 
             def _on_done(post_url: str, _v_ok: int, _v_skip: int) -> None:
                 aid = extract_erome_album_id(post_url)
+                det_done = details_by_url.get(post_url, {})
+                record_erome_fingerprint(
+                    aid,
+                    det_done.get("title", ""),
+                    (det_done.get("all_grouped") or {}).get("erome"),
+                )
                 if aid and aid not in delivered_ids:
                     delivered_ids.append(aid)
+                _drop_checkpoint_album(post_url)
 
             run_res = {"posts_succeeded": 0, "posts_failed": 0, "videos_uploaded": 0, "cancelled": cancel_fn()}
             if video_details and not cancel_fn():
@@ -461,6 +545,7 @@ async def _run_erome_job_worker(
             outcome["skipped"] += int(run_res.get("posts_failed", 0))
             outcome["videos"] = int(run_res.get("videos_uploaded", 0))
             cancelled_flag = bool(run_res.get("cancelled") or cancel_fn())
+            remove_erome_job_checkpoint(job_id)
             await delete_message_safe(status_msg)
             if cancelled_flag:
                 await bot.send_message(
@@ -468,12 +553,13 @@ async def _run_erome_job_worker(
                     f"<blockquote>🛑 <b>Stopped</b> • {html.escape(label)} ({photos_sent} photo(s), {outcome['videos']} video(s))</blockquote>",
                     parse_mode=ParseMode.HTML,
                 )
-            elif len(details_list) > 1 or (photos_sent > 0 and not video_details):
+            elif len(details_list) > 1 or (photos_sent > 0 and not video_details) or outcome["dup_skipped"]:
+                dup_str = f" • Dup skipped: <b>{outcome['dup_skipped']}</b>" if outcome["dup_skipped"] else ""
                 await bot.send_message(
                     chat_id,
                     (
                         f"<blockquote>✅ <b>{html.escape(label)}</b> complete\n"
-                        f"Albums: <b>{len(delivered_ids)}/{len(details_list)}</b> • Photos: <b>{photos_sent}</b> • Videos: <b>{outcome['videos']}</b></blockquote>"
+                        f"Albums: <b>{len(delivered_ids)}/{len(details_list)}</b> • Photos: <b>{photos_sent}</b> • Videos: <b>{outcome['videos']}</b>{dup_str}</blockquote>"
                     ),
                     parse_mode=ParseMode.HTML,
                 )
@@ -491,13 +577,21 @@ async def _run_erome_job_worker(
                     reply_to_message_id=reply_to,
                 )
                 outcome["done_ok"] += 1
-                aid = extract_erome_album_id(det.get("post_url", ""))
+                pu = str(det.get("post_url") or "")
+                aid = extract_erome_album_id(pu)
+                record_erome_fingerprint(
+                    aid,
+                    det.get("title", ""),
+                    (det.get("all_grouped") or {}).get("erome"),
+                )
                 if aid:
                     delivered_ids.append(aid)
+                _drop_checkpoint_album(pu)
 
             if username_for_seen and delivered_ids:
                 mark_erome_seen_ids(username_for_seen, delivered_ids, update_checked_at=True)
 
+            remove_erome_job_checkpoint(job_id)
             await delete_message_safe(status_msg)
             if cancelled_flag:
                 await bot.send_message(
@@ -507,9 +601,12 @@ async def _run_erome_job_worker(
                 )
     except asyncio.CancelledError:
         cancelled_flag = True
+        if cancel_fn():
+            remove_erome_job_checkpoint(job_id)
         await delete_message_safe(status_msg)
     except Exception as e:
         logger.exception(f"Erome job failed ({label}): {e}")
+        remove_erome_job_checkpoint(job_id)
         try:
             if status_msg:
                 await status_msg.edit_text(
@@ -545,9 +642,33 @@ def enqueue_erome_job(
     include_photos: bool = False,
     include_videos: bool = True,
     preloaded_details: list[dict] | None = None,
+    force_dedup: bool = False,
 ) -> asyncio.Task:
-    """Spawn a background Erome job using the 4-slot parallel pool + FIFO queue."""
+    """Spawn a background Erome job using the 4-slot parallel pool + FIFO queue (with Drive checkpoint)."""
     job_id = uuid.uuid4().hex[:8]
+    ckpt_albums = (
+        [
+            {
+                "id": extract_erome_album_id(d.get("post_url", "")),
+                "url": d.get("post_url", ""),
+                "title": d.get("title", ""),
+            }
+            for d in preloaded_details
+            if d.get("post_url")
+        ]
+        if preloaded_details is not None
+        else albums
+    )
+    save_erome_job_checkpoint(
+        job_id,
+        chat_id,
+        user_id,
+        label,
+        ckpt_albums,
+        include_photos=include_photos,
+        include_videos=include_videos,
+        username_for_seen=username_for_seen,
+    )
     _erome_active_jobs[job_id] = {
         "id": job_id,
         "chat_id": chat_id,
@@ -570,10 +691,43 @@ def enqueue_erome_job(
             include_photos=include_photos,
             include_videos=include_videos,
             preloaded_details=preloaded_details,
+            force_dedup=force_dedup,
         )
     )
     _erome_active_jobs[job_id]["task"] = task
     return task
+
+
+async def send_erome_resume_prompts(bot) -> None:
+    """On bot restart, prompt each chat with interrupted Erome jobs to Resume All or Discard."""
+    checkpoints = list_erome_job_checkpoints()
+    if not checkpoints:
+        return
+    by_chat: dict[int, list[dict]] = {}
+    for cp in checkpoints:
+        cid = int(cp.get("chat_id", 0))
+        if cid:
+            by_chat.setdefault(cid, []).append(cp)
+
+    for cid, jobs in by_chat.items():
+        labels = [html.escape(str(j.get("label") or j.get("id") or "Erome")) for j in jobs[:6]]
+        extra = f" (+{len(jobs) - 6} more)" if len(jobs) > 6 else ""
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton(f"▶️ Resume All ({len(jobs)})", callback_data="er:resall"),
+            InlineKeyboardButton("🗑 Discard", callback_data="er:resdrop"),
+        ]])
+        try:
+            await bot.send_message(
+                cid,
+                (
+                    f"<blockquote>🔄 <b>Interrupted Erome Jobs Found ({len(jobs)})</b>\n"
+                    f"• {', '.join(labels)}{extra}</blockquote>"
+                ),
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        except Exception as e:
+            logger.warning(f"Could not send Erome resume prompt to {cid}: {e}")
 
 
 async def _deliver_erome_albums(
@@ -670,6 +824,33 @@ async def handle_erome_album_direct(
         )
         return
 
+    aid = extract_erome_album_id(details.get("post_url") or url)
+    is_dup, dup_reason = is_erome_duplicate(
+        aid,
+        details.get("title", ""),
+        (details.get("all_grouped") or {}).get("erome"),
+    )
+    if is_dup:
+        context.user_data[_EROME_ALBUM_PENDING_KEY] = {
+            "details": details,
+            "reply_to": reply_to,
+            "force_dedup": True,
+        }
+        dup_kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔄 Re-download Anyway", callback_data="er:alb:force"),
+            InlineKeyboardButton("❌ Cancel", callback_data="er:alb:cancel"),
+        ]])
+        await scan_msg.edit_text(
+            (
+                f"<blockquote>⚠️ <b>Already Downloaded Earlier</b> ({html.escape(dup_reason)})\n"
+                f"🔥 <b>{html.escape(str(details.get('title') or 'Erome Album'))}</b>\n"
+                f"🖼️ Photos: <b>{photo_cnt}</b>  •  🎬 Videos: <b>{video_cnt}</b></blockquote>"
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=dup_kb,
+        )
+        return
+
     if photo_cnt == 0 and video_cnt > 0:
         await delete_message_safe(scan_msg)
         await _deliver_erome_albums(
@@ -688,6 +869,7 @@ async def handle_erome_album_direct(
     context.user_data[_EROME_ALBUM_PENDING_KEY] = {
         "details": details,
         "reply_to": reply_to,
+        "force_dedup": False,
     }
     rows: list[list[InlineKeyboardButton]] = []
     if video_cnt > 0:
@@ -845,16 +1027,83 @@ async def handle_erome_callback(
             await query.edit_message_text(txt, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
 
+    if data == "er:resdrop":
+        clear_erome_job_checkpoints(query.message.chat_id)
+        await delete_message_safe(query.message)
+        return
+
+    if data == "er:resall":
+        cps = list_erome_job_checkpoints(query.message.chat_id)
+        clear_erome_job_checkpoints(query.message.chat_id)
+        await delete_message_safe(query.message)
+        for cp in cps:
+            enqueue_erome_job(
+                context.bot,
+                int(cp["chat_id"]),
+                int(cp.get("user_id") or user.id),
+                list(cp.get("remaining_albums") or []),
+                label=str(cp.get("label") or "Erome"),
+                username_for_seen=cp.get("username_for_seen"),
+                include_photos=bool(cp.get("include_photos", False)),
+                include_videos=bool(cp.get("include_videos", True)),
+            )
+        return
+
     if data.startswith("er:alb:"):
         choice = data.split(":")[-1]
+        if choice == "force":
+            alb_pend = context.user_data.get(_EROME_ALBUM_PENDING_KEY)
+            if not alb_pend:
+                await query.edit_message_text("<blockquote>⚠️ Session expired. Paste album URL again.</blockquote>", parse_mode=ParseMode.HTML)
+                return
+            details = alb_pend["details"]
+            reply_to = alb_pend.get("reply_to")
+            photo_cnt = len(details.get("photos") or [])
+            video_cnt = len((details.get("all_grouped") or {}).get("erome") or [])
+            if photo_cnt == 0 and video_cnt > 0:
+                context.user_data.pop(_EROME_ALBUM_PENDING_KEY, None)
+                await delete_message_safe(query.message)
+                enqueue_erome_job(
+                    context.bot,
+                    query.message.chat_id,
+                    user.id,
+                    [],
+                    label=details.get("title") or details.get("post_url") or "Erome Album",
+                    reply_to=reply_to,
+                    include_photos=False,
+                    include_videos=True,
+                    preloaded_details=[details],
+                    force_dedup=True,
+                )
+                return
+            rows = []
+            if video_cnt > 0:
+                rows.append([InlineKeyboardButton(f"🎬 Videos Only ({video_cnt})", callback_data="er:alb:vid")])
+                rows.append([InlineKeyboardButton(f"🖼️ Photos + 🎬 Videos ({photo_cnt} + {video_cnt})", callback_data="er:alb:both")])
+            rows.append([
+                InlineKeyboardButton(f"🖼️ Photos Only ({photo_cnt})", callback_data="er:alb:pic"),
+                InlineKeyboardButton("❌ Cancel", callback_data="er:alb:cancel"),
+            ])
+            await query.edit_message_text(
+                (
+                    f"<blockquote>🔥 <b>{html.escape(str(details.get('title') or 'Erome Album'))}</b>\n"
+                    f"🔗 {html.escape(str(details.get('post_url') or ''))}\n"
+                    f"🖼️ Photos: <b>{photo_cnt}</b>  •  🎬 Videos: <b>{video_cnt}</b></blockquote>"
+                ),
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return
+
         alb_pend = context.user_data.pop(_EROME_ALBUM_PENDING_KEY, None)
         if not alb_pend:
             await query.edit_message_text("<blockquote>⚠️ Session expired. Paste album URL again.</blockquote>", parse_mode=ParseMode.HTML)
             return
         details = alb_pend["details"]
         reply_to = alb_pend.get("reply_to")
+        force_dedup = bool(alb_pend.get("force_dedup", False))
         await delete_message_safe(query.message)
-        await _deliver_erome_albums(
+        enqueue_erome_job(
             context.bot,
             query.message.chat_id,
             user.id,
@@ -864,6 +1113,7 @@ async def handle_erome_callback(
             include_photos=(choice in ("both", "pic")),
             include_videos=(choice in ("both", "vid")),
             preloaded_details=[details],
+            force_dedup=force_dedup,
         )
         return
 

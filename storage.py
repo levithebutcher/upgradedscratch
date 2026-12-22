@@ -1140,6 +1140,180 @@ def mark_erome_seen_ids(username: str, album_ids: list[str], update_checked_at: 
     return added
 
 
+# ---------------------------------------------------------------
+# ISOLATED EROME DUPLICATE SCANNER (erome_fingerprints.json)
+# ---------------------------------------------------------------
+EROME_FINGERPRINTS_FILE = "erome_fingerprints.json"
+_EROME_FP_MAX_ENTRIES = 2000
+
+
+def _norm_erome_title(title: str) -> str:
+    t = re.sub(r"[^a-z0-9\s]+", " ", str(title or "").lower())
+    return " ".join(w for w in t.split() if len(w) > 1)
+
+
+def _extract_erome_media_basenames(media_urls: list[str] | None) -> list[str]:
+    names: list[str] = []
+    for u in media_urls or []:
+        try:
+            seg = urlparse(str(u)).path.rstrip("/").split("/")[-1].lower()
+            if seg and "." in seg:
+                names.append(seg)
+        except Exception:
+            pass
+    return names[:20]
+
+
+def is_erome_duplicate(
+    album_id: str = "",
+    title: str = "",
+    media_urls: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Check isolated erome_fingerprints.json by album ID, media filenames, or exact normalized title."""
+    aid = str(album_id or "").strip()
+    norm_t = _norm_erome_title(title)
+    files_set = set(_extract_erome_media_basenames(media_urls))
+    with _lock:
+        data = _load_json(EROME_FINGERPRINTS_FILE, {})
+        entries = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return False, ""
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            if aid and str(e.get("id") or "") == aid:
+                return True, f"same album ({aid})"
+            e_files = set(e.get("files") or [])
+            if files_set and e_files and len(files_set & e_files) >= 1:
+                return True, "same video file"
+            e_t = str(e.get("t") or "")
+            if norm_t and e_t and len(norm_t.split()) >= 3 and norm_t == e_t:
+                return True, "same album title"
+    return False, ""
+
+
+def record_erome_fingerprint(
+    album_id: str = "",
+    title: str = "",
+    media_urls: list[str] | None = None,
+) -> None:
+    """Persist delivered Erome album fingerprint into erome_fingerprints.json."""
+    aid = str(album_id or "").strip()
+    norm_t = _norm_erome_title(title)
+    files = _extract_erome_media_basenames(media_urls)
+    if not aid and not norm_t and not files:
+        return
+    with _lock:
+        data = _load_json(EROME_FINGERPRINTS_FILE, {})
+        if not isinstance(data, dict):
+            data = {}
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            entries = []
+        entries = [e for e in entries if not (isinstance(e, dict) and aid and e.get("id") == aid)]
+        entries.append({
+            "id": aid,
+            "t": norm_t,
+            "files": files,
+            "ts": datetime.now(timezone.utc).isoformat(),
+        })
+        data["entries"] = entries[-_EROME_FP_MAX_ENTRIES:]
+        _save_json(EROME_FINGERPRINTS_FILE, data)
+
+
+# ---------------------------------------------------------------
+# EROME JOB CHECKPOINTS FOR RESTART RESUME (bot_state.json["erome_jobs"])
+# ---------------------------------------------------------------
+def save_erome_job_checkpoint(
+    job_id: str,
+    chat_id: int,
+    user_id: int,
+    label: str,
+    remaining_albums: list[dict],
+    *,
+    include_photos: bool = False,
+    include_videos: bool = True,
+    username_for_seen: str | None = None,
+) -> None:
+    """Save or update an unfinished Erome job checkpoint for restart recovery."""
+    jid = str(job_id or "").strip()
+    if not jid:
+        return
+    if not remaining_albums:
+        remove_erome_job_checkpoint(jid)
+        return
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("erome_jobs")
+        if not isinstance(jobs, dict):
+            jobs = {}
+        jobs[jid] = {
+            "id": jid,
+            "chat_id": int(chat_id),
+            "user_id": int(user_id),
+            "label": str(label or "")[:120],
+            "remaining_albums": [
+                {"id": str(a.get("id") or ""), "url": str(a.get("url") or ""), "title": str(a.get("title") or "")[:120]}
+                for a in remaining_albums
+                if isinstance(a, dict) and a.get("url")
+            ],
+            "include_photos": bool(include_photos),
+            "include_videos": bool(include_videos),
+            "username_for_seen": username_for_seen,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        state["erome_jobs"] = jobs
+        _save_json(BOT_STATE_FILE, state)
+
+
+def remove_erome_job_checkpoint(job_id: str) -> None:
+    jid = str(job_id or "").strip()
+    if not jid:
+        return
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("erome_jobs")
+        if isinstance(jobs, dict) and jid in jobs:
+            jobs.pop(jid, None)
+            state["erome_jobs"] = jobs
+            _save_json(BOT_STATE_FILE, state)
+
+
+def list_erome_job_checkpoints(chat_id: int | None = None) -> list[dict]:
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("erome_jobs")
+        if not isinstance(jobs, dict):
+            return []
+        out: list[dict] = []
+        for j in jobs.values():
+            if not isinstance(j, dict) or not j.get("remaining_albums"):
+                continue
+            if chat_id is not None and int(j.get("chat_id", 0)) != int(chat_id):
+                continue
+            out.append(dict(j))
+        return out
+
+
+def clear_erome_job_checkpoints(chat_id: int | None = None) -> int:
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("erome_jobs")
+        if not isinstance(jobs, dict) or not jobs:
+            return 0
+        if chat_id is None:
+            cnt = len(jobs)
+            state["erome_jobs"] = {}
+            _save_json(BOT_STATE_FILE, state)
+            return cnt
+        rem = {k: v for k, v in jobs.items() if isinstance(v, dict) and int(v.get("chat_id", 0)) != int(chat_id)}
+        removed = len(jobs) - len(rem)
+        if removed:
+            state["erome_jobs"] = rem
+            _save_json(BOT_STATE_FILE, state)
+        return removed
+
+
 def is_site_polling_enabled(site_key: str, state: dict | None = None) -> bool:
     """Return runtime per-site polling flag (defaults to True if not set)."""
     sk = str(site_key or "").strip().lower()

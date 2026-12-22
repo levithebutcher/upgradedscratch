@@ -50,6 +50,7 @@ from erome_handlers import (
     handle_erome_callback,
     handle_erome_profile_url,
     request_stop_erome_jobs,
+    send_erome_resume_prompts,
     try_handle_erome_text,
 )
 from scraper_common import has_post_actionable_content
@@ -673,6 +674,8 @@ async def post_init(app: Application) -> None:
             )
         except Exception as e:
             logger.debug(f"Could not send resume notice to {cid_str}: {e}")
+
+    await send_erome_resume_prompts(app.bot)
 
 
 async def post_shutdown(app: Application) -> None:
