@@ -232,13 +232,14 @@ def _collect_models_from_soup(
         if not m:
             continue
         slug = m.group(1).lower()
-        if slug in _SKIP_SLUGS or slug in seen:
+        norm = re.sub(r"[^a-z0-9]", "", slug)
+        if slug in _SKIP_SLUGS or not norm or norm in seen:
             continue
         txt = " ".join((a.get("title") or a.get_text(" ", strip=True) or "").split())
         hay = f"{slug} {txt.lower()}"
         if q_tokens and not any(t in hay for t in q_tokens):
             continue
-        seen.add(slug)
+        seen.add(norm)
         results.append({
             "site_key": site_key,
             "label": (txt or _clean_slug_label(slug))[:50],
@@ -282,23 +283,23 @@ def search_watchlist_models(site_key: str, query: str, limit: int = 8) -> list[d
     # 3. Direct slug profile probe (exact creator pages like /models/brooke-blaze/, /actor/mia-khalifa/)
     if len(results) < limit and slug_hyphen:
         for tpl in meta["model_direct_paths"]:
-            for cand_slug in (slug_hyphen, slug_compact):
-                if not cand_slug or cand_slug in seen:
-                    continue
-                cand_url = meta["base"] + tpl.format(slug=cand_slug, compact=cand_slug)
-                try:
-                    resp = _base._http_get(cand_url)
-                    if resp is not None and resp.status_code == 200:
-                        seen.add(cand_slug)
-                        results.append({
-                            "site_key": site_key,
-                            "label": _clean_slug_label(cand_slug)[:50],
-                            "url": str(resp.url).split("?")[0],
-                        })
-                        if len(results) >= limit:
-                            return results
-                except Exception:
-                    continue
+            cand_slug = slug_compact if "{compact}" in tpl else slug_hyphen
+            norm = re.sub(r"[^a-z0-9]", "", cand_slug)
+            if not norm or norm in seen:
+                continue
+            cand_url = meta["base"] + tpl.format(slug=slug_hyphen, compact=slug_compact)
+            try:
+                resp = _base._http_get(cand_url)
+                if resp is not None and resp.status_code == 200:
+                    seen.add(norm)
+                    results.append({
+                        "site_key": site_key,
+                        "label": _clean_slug_label(slug_hyphen)[:50],
+                        "url": str(resp.url).split("?")[0],
+                    })
+                    break
+            except Exception:
+                continue
     return results
 
 
