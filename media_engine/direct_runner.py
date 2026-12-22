@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import time
 from typing import Callable
+from urllib.parse import urlparse
 
 from telegram import Bot
 from telegram.constants import ParseMode
@@ -87,6 +88,46 @@ def _fmt_eta(seconds: float) -> str:
         return f"{m}m {sec}s"
     h, mins = divmod(m, 60)
     return f"{h}h {mins}m"
+
+
+_PLATFORM_HOST_MAP = (
+    ("dropmms", "DropMMS"),
+    ("videmms", "VideMMS24"),
+    ("mmstown", "MMSTown"),
+    ("mmsbee", "MmsBee"),
+    ("desihub", "DesiHub"),
+    ("desibabe", "DesiBabe"),
+    ("mmsmaza", "MmsMaza"),
+    ("desijugar", "DesiJugar"),
+    ("omaal63", "Omaal63"),
+    ("hornysapiens", "HornySapiens"),
+    ("viralxxxporn", "ViralXXXPorn"),
+    ("x-video.tube", "X-Video.tube"),
+    ("xvideo.tube", "X-Video.tube"),
+    ("leakedzone", "LeakedZone"),
+    ("ripcams", "RipCams"),
+    ("thotchicks", "ThotChicks"),
+)
+
+
+def _post_platform_label(post: dict | None) -> str:
+    """Resolve a short human-readable platform name for progress cards."""
+    if not isinstance(post, dict):
+        return ""
+    url = str(post.get("post_url") or "")
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        host = ""
+    if host.startswith("www."):
+        host = host[4:]
+    for token, label in _PLATFORM_HOST_MAP:
+        if token in host:
+            return label
+    fn = str(post.get("forum_name") or "").strip()
+    if fn:
+        return fn[:24]
+    return host[:24] if host else ""
 
 
 def _progress_bar(current: int, total: int, width: int = 12) -> str:
@@ -177,6 +218,7 @@ class ProgressCard:
         provider: str,
         current: int,
         total: int,
+        platform: str = "",
     ) -> None:
         self.emit_stage(stage_label, title, post_idx, total_posts)
         now = time.monotonic()
@@ -202,10 +244,11 @@ class ProgressCard:
         else:
             stats = f"📦 <code>{_fmt_bytes(current)}</code> • ⚡ <code>{_fmt_bytes(speed)}/s</code>"
 
+        plat_prefix = f"🌐 <b>{html.escape(platform)}</b> • " if platform else "📍 "
         text = (
             f"<blockquote>{stage_icon} <b>ButcherScraper • {html.escape(stage_label)}</b>\n"
             f"🎬 {short_title}\n"
-            f"📍 Post <code>{post_idx}/{total_posts}</code> • Video <code>{vid_idx}/{total_vids}</code> • "
+            f"{plat_prefix}Post <code>{post_idx}/{total_posts}</code> • Video <code>{vid_idx}/{total_vids}</code> • "
             f"<code>{html.escape(provider)}</code>\n\n"
             f"{stats}</blockquote>"
         )
@@ -307,6 +350,8 @@ async def _flush_video_batch(
 
     title = post.get("title") or "Untitled"
     title_esc = html.escape(title[:70])
+    platform = _post_platform_label(post)
+    plat_prefix = f"🌐 <b>{html.escape(platform)}</b> • " if platform else "📍 "
     total_bytes = sum(Path(it["path"]).stat().st_size for it in batch_items if Path(it["path"]).exists())
     count = len(batch_items)
 
@@ -328,7 +373,7 @@ async def _flush_video_batch(
             await card.set_text(
                 f"<blockquote>📤 <b>ButcherScraper • Uploading Video Group</b>\n"
                 f"🎬 {title_esc}\n"
-                f"📍 Post <code>{post_num}/{total_posts}</code> • "
+                f"{plat_prefix}Post <code>{post_num}/{total_posts}</code> • "
                 f"<code>{count}</code> video(s) • <code>{_fmt_bytes(total_bytes)}</code>\n"
                 f"⏱️ Elapsed: <code>{_fmt_eta(elapsed)}</code></blockquote>",
                 force=False,
@@ -342,7 +387,7 @@ async def _flush_video_batch(
             await card.set_text(
                 f"<blockquote>📤 <b>ButcherScraper • Uploading</b>\n"
                 f"🎬 {title_esc}\n"
-                f"📍 Post <code>{post_num}/{total_posts}</code> • Video <code>1/{max(1, total_links)}</code> • "
+                f"{plat_prefix}Post <code>{post_num}/{total_posts}</code> • Video <code>1/{max(1, total_links)}</code> • "
                 f"<code>{html.escape(provider)}</code>\n\n"
                 f"[{init_bar}] <code>0.0%</code>\n"
                 f"📦 <code>0 B / {_fmt_bytes(total_bytes)}</code></blockquote>",
@@ -352,7 +397,7 @@ async def _flush_video_batch(
             await card.set_text(
                 f"<blockquote>📤 <b>ButcherScraper • Uploading Video Group</b>\n"
                 f"🎬 {title_esc}\n"
-                f"📍 Post <code>{post_num}/{total_posts}</code> • "
+                f"{plat_prefix}Post <code>{post_num}/{total_posts}</code> • "
                 f"<code>{count}</code> video(s) • <code>{_fmt_bytes(total_bytes)}</code></blockquote>",
                 force=True,
             )
@@ -370,6 +415,7 @@ async def _flush_video_batch(
                 provider=provider,
                 current=cur,
                 total=tot,
+                platform=platform,
             )
 
         caption = build_direct_caption(
@@ -502,6 +548,8 @@ async def _prepare_link_chunk(
     """Resolve (or reuse pre-resolved), download, split, and FFmpeg-prepare up to 10 links."""
     title = post.get("title") or "Untitled"
     title_esc = html.escape(title[:70])
+    platform = _post_platform_label(post)
+    plat_prefix = f"🌐 <b>{html.escape(platform)}</b> • " if platform else "📍 "
     sem = asyncio.Semaphore(_LINK_CONCURRENCY)
     chunk_prog: dict[int, tuple[int, int]] = {}
     dl_clock_started = [False]
@@ -524,7 +572,7 @@ async def _prepare_link_chunk(
         await card.set_text(
             f"<blockquote>🔎 <b>ButcherScraper • Resolving</b>\n"
             f"🎬 {title_esc}\n"
-            f"📍 Post <code>{post_num}/{total_posts}</code> • "
+            f"{plat_prefix}Post <code>{post_num}/{total_posts}</code> • "
             f"<code>{len(indexed_links)}</code> link(s) • "
             f"<code>{html.escape(provider)}{fb_tag}</code>\n"
             + (
@@ -661,6 +709,7 @@ async def _prepare_link_chunk(
                                 provider=cur_prov,
                                 current=cur,
                                 total=tot,
+                                platform=platform,
                             )
                         else:
                             sum_cur = sum(c for c, _ in chunk_prog.values())
@@ -677,6 +726,7 @@ async def _prepare_link_chunk(
                                 provider=provider,
                                 current=sum_cur,
                                 total=sum_tot,
+                                platform=platform,
                             )
 
                     dl_path = await download_extracted_media(
@@ -899,11 +949,13 @@ async def _prepare_first_post_chunk(
 
     g0 = groups[0]
     g0_slice = list(enumerate(g0["links"][:10], 1))
+    g_plat = _post_platform_label(post)
+    g_plat_prefix = f"🌐 <b>{html.escape(g_plat)}</b> • " if g_plat else "📍 "
     if ui_enabled[0]:
         await card.set_text(
             f"<blockquote>🔎 <b>ButcherScraper • Resolving</b>\n"
             f"🎬 {title_esc}\n"
-            f"📍 Post <code>{post_num}/{total_posts}</code> • "
+            f"{g_plat_prefix}Post <code>{post_num}/{total_posts}</code> • "
             f"<code>{len(g0_slice)}</code> link(s) • "
             f"<code>{html.escape(g0['provider'])}</code>\n"
             "⏳ <i>Checking stream links on server...</i></blockquote>",
@@ -959,7 +1011,7 @@ async def _prepare_first_post_chunk(
                 await card.set_text(
                     f"<blockquote>🔁 <b>ButcherScraper • Fallback Check</b>\n"
                     f"🎬 {title_esc}\n"
-                    f"📍 Post <code>{post_num}/{total_posts}</code> • "
+                    f"{g_plat_prefix}Post <code>{post_num}/{total_posts}</code> • "
                     f"Testing <code>{html.escape(cand_grp['provider'])}</code> "
                     f"(<code>{best_ok}/{len(g0_slice)}</code> on {html.escape(g0['provider'])})...</blockquote>",
                     force=False,
@@ -1172,9 +1224,11 @@ async def run_direct_job(
 
     try:
         if post_offset == 0:
+            q_plats = sorted({p for p in (_post_platform_label(it) for it in posts) if p})
+            q_plat_prefix = f"🌐 <b>{html.escape(', '.join(q_plats[:2]))}</b> • " if q_plats else "🔗 "
             await card.set_text(
                 f"<blockquote>📦 <b>ButcherScraper • Server Queue</b>\n"
-                f"🔗 Queued: <code>{disp_total}</code> post(s) • "
+                f"{q_plat_prefix}Queued: <code>{disp_total}</code> post(s) • "
                 f"<code>{job['total_links']}</code> priority link(s)\n"
                 "⏳ <i>Starting server extraction...</i></blockquote>",
                 force=True,
