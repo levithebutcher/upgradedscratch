@@ -129,14 +129,15 @@ def _polling_site_env_enabled(site_key: str) -> bool:
         "mmsmaza": bool(MMSMAZA_ENABLED),
         "desijugar": bool(DESIJUGAR_ENABLED),
         "omaal63": bool(OMAAL63_ENABLED),
+        "watchlist": True,
     }.get(site_key, False)
 
 
 def _polling_site_states() -> list[tuple[str, str, bool]]:
     state = get_polling_state()
     rows: list[tuple[str, str, bool]] = []
-    for sk in ("dropmms", "videmms", "mmstown", "mmsbee", "desihub", "desibabe", "mmsmaza", "desijugar", "omaal63"):
-        label = SITE_LABELS.get(sk, sk)
+    for sk in ("dropmms", "videmms", "mmstown", "mmsbee", "desihub", "desibabe", "mmsmaza", "desijugar", "omaal63", "watchlist"):
+        label = "Watchlist" if sk == "watchlist" else SITE_LABELS.get(sk, sk)
         env_on = _polling_site_env_enabled(sk)
         rows.append((sk, label, env_on and is_site_polling_enabled(sk, state)))
     return rows
@@ -731,7 +732,7 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
             await _answer_query_safe(query, "Admin only", show_alert=True)
             return
         sk = data.split(":", 2)[2].strip().lower()
-        if sk not in ("dropmms", "videmms", "mmstown", "mmsbee", "desihub", "desibabe", "mmsmaza", "desijugar", "omaal63"):
+        if sk not in ("dropmms", "videmms", "mmstown", "mmsbee", "desihub", "desibabe", "mmsmaza", "desijugar", "omaal63", "watchlist"):
             await _answer_query_safe(query, "Unknown site", show_alert=True)
             return
         if not _polling_site_env_enabled(sk):

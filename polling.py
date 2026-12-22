@@ -1142,11 +1142,12 @@ async def poll_new_posts(context) -> None:
                 site_results,
                 run_start=run_start,
             )
-            try:
-                from watchlist_handlers import poll_watchlist
-                await poll_watchlist(bot, target_chat_id)
-            except Exception as wl_err:
-                logger.debug(f"Watchlist poll error: {wl_err}")
+            if is_site_polling_enabled("watchlist", state):
+                try:
+                    from watchlist_handlers import poll_watchlist
+                    await poll_watchlist(bot, target_chat_id)
+                except Exception as wl_err:
+                    logger.debug(f"Watchlist poll error: {wl_err}")
     finally:
         finish_poll_runtime()
         _poll_running = False

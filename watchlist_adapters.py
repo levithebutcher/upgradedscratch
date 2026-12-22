@@ -1,17 +1,17 @@
 # watchlist_adapters.py
 # ---------------------------------------------------------------
-# Lightweight unified model/creator watchlist adapter for:
+# Unified model/creator watchlist adapter for:
 #   - hornysapiens (https://hornysapiens.com)  [KVS]
 #   - viralxxxporn (https://viralxxxporn.com)  [KVS]
 #   - xvideo       (https://x-video.tube)      [KVS]
 #   - leakedzone   (https://leakedzone.com)    [Model/Leak]
 #   - ripcams      (https://ripcams.com)       [Model/Cam]
-#   - thotchicks   (https://thotchicks.com)    [Model/Actor]
+#   - thotchicks   (https://thotchicks.com)    [WP/Actor]
 #
 # Supports:
-#   - Model search & model profile video feed
+#   - Real model search (with direct slug probes for KVS/WP/LZ)
 #   - Whole-site keyword video search (manual jobs)
-#   - Single-video URL detection & metadata extraction
+#   - Full post_details extraction for Mode 1 & Mode 2 delivery
 # ---------------------------------------------------------------
 
 import logging
@@ -20,6 +20,7 @@ from urllib.parse import quote_plus, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
+from config import DEFAULT_PRIORITY
 import scraper_common as _base
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,9 @@ WATCHLIST_SITES: dict[str, dict] = {
         "emoji": "🔥",
         "base": "https://hornysapiens.com",
         "domains": ("hornysapiens.com",),
+        "kind": "kvs",
         "model_search": "/models/?query={q}",
+        "model_direct_paths": ("/models/{slug}/", "/models/{compact}/"),
         "video_search": "/search/{q_dash}/",
         "model_path_re": re.compile(r"^/models?/([a-z0-9][a-z0-9._-]*)/?$", re.I),
         "video_path_re": re.compile(r"^/videos?/\d+", re.I),
@@ -40,7 +43,9 @@ WATCHLIST_SITES: dict[str, dict] = {
         "emoji": "🔞",
         "base": "https://viralxxxporn.com",
         "domains": ("viralxxxporn.com",),
+        "kind": "kvs",
         "model_search": "/models/?query={q}",
+        "model_direct_paths": ("/models/{slug}/", "/models/{compact}/"),
         "video_search": "/search/{q_dash}/",
         "model_path_re": re.compile(r"^/models?/([a-z0-9][a-z0-9._-]*)/?$", re.I),
         "video_path_re": re.compile(r"^/videos?/\d+", re.I),
@@ -50,7 +55,9 @@ WATCHLIST_SITES: dict[str, dict] = {
         "emoji": "🎬",
         "base": "https://x-video.tube",
         "domains": ("x-video.tube",),
+        "kind": "kvs",
         "model_search": "/models/?query={q}",
+        "model_direct_paths": ("/models/{slug}/", "/models/{compact}/"),
         "video_search": "/search/{q_dash}/",
         "model_path_re": re.compile(r"^/models?/([a-z0-9][a-z0-9._-]*)/?$", re.I),
         "video_path_re": re.compile(r"^/videos?/\d+", re.I),
@@ -60,8 +67,10 @@ WATCHLIST_SITES: dict[str, dict] = {
         "emoji": "💧",
         "base": "https://leakedzone.com",
         "domains": ("leakedzone.com",),
-        "model_search": "/search?q={q}",
-        "video_search": "/search?q={q}",
+        "kind": "lz",
+        "model_search": "/creators?search={q}",
+        "model_direct_paths": ("/{slug}", "/{compact}"),
+        "video_search": "/creators?search={q}",
         "model_path_re": re.compile(r"^/([a-z0-9][a-z0-9._-]{2,})/?$", re.I),
         "video_path_re": re.compile(r"^/[a-z0-9][a-z0-9._-]+/video/\d+", re.I),
     },
@@ -70,20 +79,24 @@ WATCHLIST_SITES: dict[str, dict] = {
         "emoji": "📹",
         "base": "https://ripcams.com",
         "domains": ("ripcams.com",),
+        "kind": "rc",
         "model_search": "/search?q={q}",
+        "model_direct_paths": ("/model/{slug}", "/model/{compact}"),
         "video_search": "/search?q={q}",
         "model_path_re": re.compile(r"^/model/([a-z0-9][a-z0-9._-]*)/?$", re.I),
-        "video_path_re": re.compile(r"^/(?:video|recordings?)/[a-z0-9][a-z0-9._-]*", re.I),
+        "video_path_re": re.compile(r"^/watch/\d+", re.I),
     },
     "thotchicks": {
         "label": "ThotChicks",
         "emoji": "🎀",
         "base": "https://thotchicks.com",
         "domains": ("thotchicks.com",),
-        "model_search": "/actors/?q={q}",
-        "video_search": "/search/?q={q}",
+        "kind": "tc",
+        "model_search": "/?s={q}",
+        "model_direct_paths": ("/actor/{slug}/", "/actor/{compact}/"),
+        "video_search": "/?s={q}",
         "model_path_re": re.compile(r"^/(?:actors?|models?)/([a-z0-9][a-z0-9._-]*)/?$", re.I),
-        "video_path_re": re.compile(r"^/(?:videos?|watch)/[a-z0-9][a-z0-9._-]*", re.I),
+        "video_path_re": re.compile(r"^/[a-z0-9][a-z0-9-]{6,}/?$", re.I),
     },
 }
 
@@ -97,10 +110,13 @@ WATCHLIST_SITE_ORDER = (
 )
 
 _SKIP_SLUGS = {
-    "login", "signup", "register", "search", "models", "model", "actors",
-    "videos", "video", "tags", "categories", "category", "contact", "dmca",
+    "login", "signup", "register", "search", "models", "model", "actors", "actor",
+    "videos", "video", "tags", "tag", "categories", "category", "contact", "dmca",
     "privacy", "terms", "about", "feed", "page", "latest", "top", "popular",
+    "creators", "watch", "home", "explore", "upgrade", "premium", "blog",
 }
+
+_MP4_M3U8_RE = re.compile(r'https?://[^\s"\'<>\\)]+\.(?:mp4|m3u8)(?:\?[^\s"\'<>\\)]*)?', re.I)
 
 
 def detect_watchlist_site_key(url: str) -> str | None:
@@ -118,7 +134,13 @@ def is_watchlist_video_url(site_key: str, url: str) -> bool:
     meta = WATCHLIST_SITES.get(site_key)
     if not meta or detect_watchlist_site_key(url) != site_key:
         return False
-    return bool(meta["video_path_re"].search(urlparse(url).path or ""))
+    path = (urlparse(url).path or "").strip()
+    low = path.lower()
+    if any(seg in low for seg in ("/actor/", "/actors/", "/model/", "/models/", "/category/", "/tag/", "/search/", "/creators")):
+        return False
+    if path.strip("/").lower() in _SKIP_SLUGS:
+        return False
+    return bool(meta["video_path_re"].search(path))
 
 
 def is_watchlist_model_url(site_key: str, url: str) -> bool:
@@ -130,41 +152,50 @@ def is_watchlist_model_url(site_key: str, url: str) -> bool:
     return bool(m and m.group(1).lower() not in _SKIP_SLUGS)
 
 
-def _fetch_soup(url: str) -> tuple[BeautifulSoup, str]:
+def _fetch_soup(url: str) -> tuple[BeautifulSoup, str, str]:
     resp = _base._http_get(url)
     if resp is None or resp.status_code >= 400:
         code = getattr(resp, "status_code", 0)
         raise RuntimeError(f"HTTP {code}: {url}")
-    return BeautifulSoup(resp.text or "", _base._BS_PARSER), str(resp.url)
+    raw = resp.text or ""
+    return BeautifulSoup(raw, _base._BS_PARSER), str(resp.url), raw
 
 
 def _clean_slug_label(slug: str) -> str:
     return " ".join(re.sub(r"[-_.]+", " ", (slug or "").strip()).split()).title()
 
 
-def _extract_video_cards(soup: BeautifulSoup, resolved: str, site_key: str, limit: int = 10) -> list[dict]:
+def _extract_video_cards(soup: BeautifulSoup, resolved: str, site_key: str, limit: int = 25) -> list[dict]:
     meta = WATCHLIST_SITES[site_key]
     items: list[dict] = []
     seen: set[str] = set()
-    root = soup.find("main") or soup
-    for a in root.select("a[href]"):
+    if meta["kind"] == "tc":
+        anchors = []
+        for art in soup.select("article"):
+            a = art.select_one("h2 a[href], h3 a[href], a[href]")
+            if a:
+                anchors.append((a, art))
+        if not anchors:
+            anchors = [(a, a) for a in (soup.find("main") or soup).select("a[href]")]
+    else:
+        anchors = [(a, a) for a in (soup.find("main") or soup).select("a[href]")]
+
+    for a, card in anchors:
         full = urljoin(resolved, (a.get("href") or "").strip()).split("#")[0]
-        if detect_watchlist_site_key(full) != site_key:
+        if not is_watchlist_video_url(site_key, full):
             continue
-        path = urlparse(full).path or ""
-        if not meta["video_path_re"].search(path):
-            continue
-        canon = full.split("?")[0].rstrip("/").lower()
+        clean_u = full.split("?")[0]
+        canon = clean_u.rstrip("/").lower()
         if canon in seen:
             continue
         seen.add(canon)
 
         title = " ".join((a.get("title") or a.get_text(" ", strip=True) or "").split())
-        img = a.select_one("img")
+        img = card.select_one("img") if hasattr(card, "select_one") else None
         if not title and img and img.get("alt"):
             title = " ".join(str(img["alt"]).split())
         if not title:
-            title = _clean_slug_label(path.rstrip("/").split("/")[-1])
+            title = _clean_slug_label(urlparse(clean_u).path.rstrip("/").split("/")[-1])
         thumb = ""
         if img:
             src = (img.get("data-src") or img.get("data-original") or img.get("src") or "").strip()
@@ -172,58 +203,106 @@ def _extract_video_cards(soup: BeautifulSoup, resolved: str, site_key: str, limi
                 thumb = urljoin(resolved, src)
         items.append({
             "title": title[:120] or "Video",
-            "url": full.split("?")[0],
+            "url": clean_u,
             "card_thumb": thumb if thumb.startswith(("http://", "https://")) else "",
             "forum_name": meta["label"],
+            "dt_ist": None,
         })
         if len(items) >= limit:
             break
     return items
 
 
+def _collect_models_from_soup(
+    soup: BeautifulSoup,
+    resolved: str,
+    site_key: str,
+    q_tokens: list[str],
+    seen: set[str],
+    results: list[dict],
+    limit: int,
+) -> None:
+    meta = WATCHLIST_SITES[site_key]
+    for a in soup.select("a[href]"):
+        full = urljoin(resolved, (a.get("href") or "").strip()).split("?")[0].split("#")[0]
+        if detect_watchlist_site_key(full) != site_key:
+            continue
+        path = urlparse(full).path or ""
+        m = meta["model_path_re"].fullmatch(path)
+        if not m:
+            continue
+        slug = m.group(1).lower()
+        if slug in _SKIP_SLUGS or slug in seen:
+            continue
+        txt = " ".join((a.get("title") or a.get_text(" ", strip=True) or "").split())
+        hay = f"{slug} {txt.lower()}"
+        if q_tokens and not any(t in hay for t in q_tokens):
+            continue
+        seen.add(slug)
+        results.append({
+            "site_key": site_key,
+            "label": (txt or _clean_slug_label(slug))[:50],
+            "url": full,
+        })
+        if len(results) >= limit:
+            return
+
+
 def search_watchlist_models(site_key: str, query: str, limit: int = 8) -> list[dict]:
-    """Search for model/creator profiles on a watchlist site."""
+    """Search for model/creator profiles using search pages + direct slug probes."""
     meta = WATCHLIST_SITES.get(site_key)
     if not meta:
         return []
     q = " ".join((query or "").split())
     if not q:
         return []
+    q_tokens = [t for t in re.split(r"[^a-z0-9]+", q.lower()) if t]
+    slug_hyphen = "-".join(q_tokens)
+    slug_compact = "".join(q_tokens)
     results: list[dict] = []
     seen: set[str] = set()
+
+    # 1. Primary model search page
     search_url = meta["base"] + meta["model_search"].format(q=quote_plus(q))
     try:
-        soup, resolved = _fetch_soup(search_url)
-        q_tokens = [t for t in re.split(r"[^a-z0-9]+", q.lower()) if t]
-        for a in soup.select("a[href]"):
-            full = urljoin(resolved, (a.get("href") or "").strip()).split("?")[0].split("#")[0]
-            if detect_watchlist_site_key(full) != site_key:
-                continue
-            path = urlparse(full).path or ""
-            m = meta["model_path_re"].fullmatch(path)
-            if not m:
-                continue
-            slug = m.group(1).lower()
-            if slug in _SKIP_SLUGS or slug in seen:
-                continue
-            txt = " ".join((a.get("title") or a.get_text(" ", strip=True) or "").split())
-            hay = f"{slug} {txt.lower()}"
-            if q_tokens and not any(t in hay for t in q_tokens):
-                continue
-            seen.add(slug)
-            results.append({
-                "site_key": site_key,
-                "label": (txt or _clean_slug_label(slug))[:50],
-                "url": full,
-            })
-            if len(results) >= limit:
-                break
+        soup, resolved, _ = _fetch_soup(search_url)
+        _collect_models_from_soup(soup, resolved, site_key, q_tokens, seen, results, limit)
     except Exception as e:
-        logger.debug(f"Watchlist model search failed on {site_key}: {e}")
+        logger.debug(f"Watchlist model search page failed ({site_key}): {e}")
+
+    # 2. For KVS sites, also check /search/{q_dash}/ for linked /models/ tags
+    if meta["kind"] == "kvs" and len(results) < limit and slug_hyphen:
+        try:
+            vs_url = meta["base"] + meta["video_search"].format(q_dash=slug_hyphen)
+            soup, resolved, _ = _fetch_soup(vs_url)
+            _collect_models_from_soup(soup, resolved, site_key, q_tokens, seen, results, limit)
+        except Exception:
+            pass
+
+    # 3. Direct slug profile probe (exact creator pages like /models/brooke-blaze/, /actor/mia-khalifa/)
+    if len(results) < limit and slug_hyphen:
+        for tpl in meta["model_direct_paths"]:
+            for cand_slug in (slug_hyphen, slug_compact):
+                if not cand_slug or cand_slug in seen:
+                    continue
+                cand_url = meta["base"] + tpl.format(slug=cand_slug, compact=cand_slug)
+                try:
+                    resp = _base._http_get(cand_url)
+                    if resp is not None and resp.status_code == 200:
+                        seen.add(cand_slug)
+                        results.append({
+                            "site_key": site_key,
+                            "label": _clean_slug_label(cand_slug)[:50],
+                            "url": str(resp.url).split("?")[0],
+                        })
+                        if len(results) >= limit:
+                            return results
+                except Exception:
+                    continue
     return results
 
 
-def search_watchlist_videos(site_key: str, query: str, limit: int = 10) -> list[dict]:
+def search_watchlist_videos(site_key: str, query: str, limit: int = 30) -> list[dict]:
     """Whole-site keyword video search on a watchlist site (manual jobs)."""
     meta = WATCHLIST_SITES.get(site_key)
     if not meta:
@@ -233,31 +312,83 @@ def search_watchlist_videos(site_key: str, query: str, limit: int = 10) -> list[
         return []
     q_dash = re.sub(r"[^a-z0-9]+", "-", q.lower()).strip("-") or quote_plus(q)
     url = meta["base"] + meta["video_search"].format(q=quote_plus(q), q_dash=q_dash)
-    soup, resolved = _fetch_soup(url)
+    soup, resolved, _ = _fetch_soup(url)
     return _extract_video_cards(soup, resolved, site_key, limit=limit)
 
 
-def get_watchlist_model_posts(site_key: str, model_url: str, limit: int = 10) -> list[dict]:
+def get_watchlist_model_posts(site_key: str, model_url: str, limit: int = 12) -> list[dict]:
     """Fetch recent video post links from a followed model/creator profile URL."""
     if site_key not in WATCHLIST_SITES:
         return []
-    soup, resolved = _fetch_soup(model_url)
+    soup, resolved, _ = _fetch_soup(model_url)
     return _extract_video_cards(soup, resolved, site_key, limit=limit)
 
 
-def get_watchlist_video_info(url: str) -> dict:
-    """Fetch basic metadata (title, thumbnail, site_label) for a single watchlist video URL."""
-    sk = detect_watchlist_site_key(url) or ""
+def get_watchlist_post_details(
+    post_url: str,
+    priority: list | None = None,
+    forum_name: str | None = None,
+    dt_ist=None,
+) -> dict:
+    """Extract full post_details dict compatible with Mode 1 (send_formatted_post) & Mode 2 (run_direct_job)."""
+    if priority is None:
+        priority = DEFAULT_PRIORITY
+    sk = detect_watchlist_site_key(post_url) or ""
     meta = WATCHLIST_SITES.get(sk, {})
-    soup, resolved = _fetch_soup(url)
+    soup, resolved, raw_html = _fetch_soup(post_url)
+
     h1 = soup.select_one("h1")
     title = " ".join(h1.get_text(" ", strip=True).split()) if h1 else _base._extract_title(soup)
+    title = (title or "Video")[:140]
+
+    thumb_cands: list[str] = []
     og = soup.select_one('meta[property="og:image"]')
-    thumb = urljoin(resolved, str(og["content"]).strip()) if og and og.get("content") else ""
-    return {
-        "site_key": sk,
-        "site_label": meta.get("label", sk),
-        "title": (title or "Video")[:140],
-        "url": resolved,
-        "thumb": thumb if thumb.startswith(("http://", "https://")) else "",
+    if og and og.get("content"):
+        u = urljoin(resolved, str(og["content"]).strip())
+        if u.startswith(("http://", "https://")) and _base._is_valid_thumb_url(u):
+            thumb_cands.append(u)
+
+    grouped, _secs, _cgrp, _rel = _base._extract_streaming_links(soup, resolved)
+
+    # Also pick up direct MP4/M3U8 (KVS /get_file/..., HTML5 <video>, non-trailer MP4s)
+    if not grouped:
+        direct_vids: list[str] = []
+        seen_v: set[str] = set()
+
+        def _add_v(u: str) -> None:
+            u = (u or "").strip().rstrip(".,;)'\"")
+            if not u.startswith(("http://", "https://")):
+                return
+            low = u.lower()
+            if "/preview" in low or "/trailer" in low or low.endswith("_preview.mp4"):
+                return
+            if u not in seen_v:
+                seen_v.add(u)
+                direct_vids.append(u)
+
+        for tag in soup.select("video source[src], video[src]"):
+            _add_v(urljoin(resolved, str(tag["src"])))
+        unesc = raw_html.replace("\\/", "/").replace("\\u0026", "&")
+        for m in _MP4_M3U8_RE.finditer(unesc):
+            cand = m.group(0)
+            if "/get_file/" in cand or cand.lower().endswith(".m3u8"):
+                _add_v(cand)
+        if not direct_vids:
+            for m in _MP4_M3U8_RE.finditer(unesc):
+                _add_v(m.group(0))
+        if direct_vids:
+            grouped = {"direct_mp4": direct_vids[:3]}
+
+    base_payload = {
+        "title": title,
+        "forum_name": forum_name or meta.get("label", sk or "Watchlist"),
+        "dt_ist": dt_ist,
+        "thumbnail": thumb_cands[0] if thumb_cands else None,
+        "thumbnail_candidates": thumb_cands,
+        "post_url": resolved,
+        "all_grouped": _base._copy_grouped_links(grouped),
+        "video_sections": [],
+        "comment_all_grouped": {},
+        "related_topics": [],
     }
+    return _base._build_post_details_payload(base_payload, priority, forum_name, dt_ist)

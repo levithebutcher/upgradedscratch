@@ -4,9 +4,11 @@
 #   HornySapiens, ViralXXXPorn, X-Video.tube, LeakedZone, RipCams, ThotChicks
 # Features:
 #   - 2x3 site picker + [Following (N)] + [Cancel]
-#   - Per-site menu: [Search] -> [Search Model | Search Videos (Latest 5/10/20/Custom)]
+#   - Per-site menu: [Search] -> [Search Model | Search Videos]
 #                    [Add by URL] (auto-detects model profile vs single video)
 #                    [Following (n)] (Bot API 10.5 Rich Message list + Fetch/Unfollow)
+#   - Search Videos UX: send keyword FIRST -> show match count -> pick limit (5/10/All/Custom)
+#   - Respects user's saved Mode 1 (rich card) & Mode 2 (direct download + upload)
 #   - Auto-alerts routed to Models Watchlist forum topic (POLL_WATCHLIST_THREAD_ID)
 # ---------------------------------------------------------------
 
@@ -19,9 +21,12 @@ from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
 from config import POLL_FORUM_CHAT_ID, POLL_WATCHLIST_THREAD_ID, is_admin
+from media_engine.direct_runner import run_direct_job
+from polling import send_formatted_post
 from rich_messages import format_watchlist_rich_markdown, send_rich_message_safe
 from storage import (
     add_watchlist_item,
+    get_user_settings,
     get_watchlist,
     is_post_sent,
     mark_post_sent,
@@ -32,7 +37,7 @@ from watchlist_adapters import (
     WATCHLIST_SITE_ORDER,
     detect_watchlist_site_key,
     get_watchlist_model_posts,
-    get_watchlist_video_info,
+    get_watchlist_post_details,
     is_watchlist_video_url,
     search_watchlist_models,
     search_watchlist_videos,
@@ -117,38 +122,103 @@ def _search_menu_keyboard(sk: str) -> InlineKeyboardMarkup:
     ])
 
 
-def _limit_keyboard(sk: str, mode: str, back_cb: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Latest 5", callback_data=f"wl:lim:{mode}:{sk}:5"),
-            InlineKeyboardButton("Latest 10", callback_data=f"wl:lim:{mode}:{sk}:10"),
-            InlineKeyboardButton("Latest 20", callback_data=f"wl:lim:{mode}:{sk}:20"),
-        ],
-        [
-            InlineKeyboardButton("Custom N", callback_data=f"wl:lim:{mode}:{sk}:custom"),
-            InlineKeyboardButton("🔙 Back", callback_data=back_cb),
-        ],
+def _result_limit_keyboard(cache_key: str, total: int, back_cb: str) -> InlineKeyboardMarkup:
+    btns: list[InlineKeyboardButton] = []
+    for n in (5, 10, 20):
+        if total >= n:
+            btns.append(InlineKeyboardButton(f"Top {n}", callback_data=f"wl:send:{cache_key}:{n}"))
+    btns.append(InlineKeyboardButton(f"All ({total})", callback_data=f"wl:send:{cache_key}:{total}"))
+    rows: list[list[InlineKeyboardButton]] = [btns[i : i + 3] for i in range(0, len(btns), 3)]
+    rows.append([
+        InlineKeyboardButton("Custom N", callback_data=f"wl:send:{cache_key}:custom"),
+        InlineKeyboardButton("🔙 Back", callback_data=back_cb),
     ])
+    return InlineKeyboardMarkup(rows)
 
 
-async def _send_video_list_card(target_msg, title: str, site_label: str, posts: list[dict]) -> None:
+async def _deliver_watchlist_posts(
+    bot,
+    chat_id: int | str,
+    posts: list[dict],
+    user_id: int,
+    *,
+    title: str,
+    site_label: str,
+    message_thread_id: int | None = None,
+) -> int:
+    """Deliver watchlist posts respecting user's saved Mode 1 (card) or Mode 2 (download+upload)."""
     if not posts:
-        await target_msg.reply_text(
-            f"<blockquote>❌ No videos found on <b>{html.escape(site_label)}</b>.</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
-        return
-    lines = [f"<blockquote>🎬 <b>{html.escape(title)}</b> • <code>{html.escape(site_label)}</code> ({len(posts)})"]
-    for i, p in enumerate(posts, 1):
-        u = html.escape(p["url"], quote=True)
-        t = html.escape((p.get("title") or "Video")[:90])
-        lines.append(f"{i}. <a href=\"{u}\">{t}</a>")
-    lines.append("</blockquote>")
-    await target_msg.reply_text(
-        "\n".join(lines),
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
+        return 0
+    settings = get_user_settings(user_id)
+    mode = settings.get("mode", "link")
+    priority = settings.get("priority") or ["streamtape", "streamfiles", "vidara", "lplaygo"]
+    tkw = {"message_thread_id": message_thread_id} if message_thread_id else {}
+
+    details_list: list[dict] = []
+    fallback_links: list[dict] = []
+    for p in posts:
+        try:
+            det = await asyncio.to_thread(
+                get_watchlist_post_details,
+                p["url"],
+                priority,
+                p.get("forum_name") or site_label,
+                p.get("dt_ist"),
+            )
+            if det.get("all_grouped"):
+                details_list.append(det)
+            else:
+                fallback_links.append(p)
+        except Exception as e:
+            logger.debug(f"Watchlist details fetch failed ({p['url']}): {e}")
+            fallback_links.append(p)
+
+    delivered = 0
+    if details_list:
+        if mode == "direct":
+            res = await run_direct_job(
+                bot,
+                chat_id,
+                details_list,
+                priority,
+                label=f"{site_label}: {title}",
+                message_thread_id=message_thread_id,
+            )
+            delivered += int(res.get("sent", 0) or 0)
+        else:
+            for det in details_list:
+                try:
+                    await send_formatted_post(
+                        bot,
+                        chat_id,
+                        det,
+                        priority=priority,
+                        message_thread_id=message_thread_id,
+                    )
+                    delivered += 1
+                except Exception as e:
+                    logger.warning(f"Watchlist Mode 1 send failed: {e}")
+                    fallback_links.append({"title": det.get("title") or "Video", "url": det.get("post_url") or ""})
+
+    if fallback_links:
+        lines = [f"<blockquote>👁 <b>{html.escape(title)}</b> • <code>{html.escape(site_label)}</code>"]
+        for i, p in enumerate(fallback_links[:10], 1):
+            u = html.escape(p["url"], quote=True)
+            t = html.escape((p.get("title") or "Video")[:90])
+            lines.append(f"{i}. <a href=\"{u}\">{t}</a>")
+        lines.append("<i>Direct stream not found — opened as links.</i></blockquote>")
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="\n".join(lines),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                **tkw,
+            )
+            delivered += len(fallback_links)
+        except Exception as e:
+            logger.warning(f"Watchlist fallback send failed: {e}")
+    return delivered
 
 
 async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT_TYPE, scope_sk: str) -> None:
@@ -167,10 +237,7 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
         title = f"{_site_label(scope_sk)} — Followed Models ({len(filtered)})"
         back_cb = f"wl:site:{scope_sk}"
 
-    enriched = [
-        {**it, "site_label": _site_label(it["site_key"])}
-        for it in filtered
-    ]
+    enriched = [{**it, "site_label": _site_label(it["site_key"])} for it in filtered]
     md = format_watchlist_rich_markdown(title, counts, enriched)
 
     rows: list[list[InlineKeyboardButton]] = []
@@ -178,7 +245,7 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
         lbl = it["label"][:18]
         rows.append([
             InlineKeyboardButton(f"📥 {lbl}", callback_data=f"wl:fetch:{it['id']}"),
-            InlineKeyboardButton(f"🗑 Unfollow", callback_data=f"wl:del:{it['id']}:{scope_sk}"),
+            InlineKeyboardButton("🗑 Unfollow", callback_data=f"wl:del:{it['id']}:{scope_sk}"),
         ])
     nav = [InlineKeyboardButton("🔙 Back", callback_data=back_cb)]
     if filtered:
@@ -211,12 +278,13 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
 
 
 async def poll_watchlist(bot, target_chat_id: int | str) -> int:
-    """Check all followed models/creators and send new videos to the Models Watchlist topic."""
+    """Check all followed models/creators and send new videos using saved Mode 1/2."""
     items = get_watchlist()
     if not items:
         return 0
+    from config import OWNER_ID
     thread_id = _resolve_watchlist_thread_id(target_chat_id)
-    tkw = {"message_thread_id": thread_id} if thread_id else {}
+    uid = int(OWNER_ID or 0)
     sent_count = 0
     for it in items:
         sk = it["site_key"]
@@ -230,26 +298,18 @@ async def poll_watchlist(bot, target_chat_id: int | str) -> int:
         new_posts = [p for p in posts if not is_post_sent(f"wl:{sk}:{p['url']}")]
         if not new_posts:
             continue
-        site_lbl = _site_label(sk)
-        lines = [f"<blockquote>👁 <b>{html.escape(mlabel)}</b> • <code>{html.escape(site_lbl)}</code>"]
-        for p in new_posts[:5]:
-            lines.append(
-                f"• <a href=\"{html.escape(p['url'], quote=True)}\">{html.escape(p['title'][:85])}</a>"
-            )
-        lines.append("</blockquote>")
-        try:
-            await bot.send_message(
-                chat_id=target_chat_id,
-                text="\n".join(lines),
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-                **tkw,
-            )
-            for p in new_posts:
-                mark_post_sent(f"wl:{sk}:{p['url']}")
-            sent_count += len(new_posts)
-        except Exception as e:
-            logger.warning(f"Watchlist send failed ({sk} {mlabel}): {e}")
+        delivered = await _deliver_watchlist_posts(
+            bot,
+            target_chat_id,
+            new_posts[:5],
+            uid,
+            title=mlabel,
+            site_label=_site_label(sk),
+            message_thread_id=thread_id,
+        )
+        for p in new_posts:
+            mark_post_sent(f"wl:{sk}:{p['url']}")
+        sent_count += delivered
     return sent_count
 
 
@@ -293,35 +353,35 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
             )
             return True
         if is_watchlist_video_url(detected, text):
-            status = await msg.reply_text("<blockquote>⏳ Fetching video details...</blockquote>", parse_mode=ParseMode.HTML)
+            status = await msg.reply_text("<blockquote>⏳ Fetching video...</blockquote>", parse_mode=ParseMode.HTML)
             try:
-                info = await asyncio.to_thread(get_watchlist_video_info, text)
-                await status.edit_text(
-                    f"<blockquote>🎬 <b>{html.escape(info['title'])}</b>\n"
-                    f"• Site: <code>{html.escape(info['site_label'])}</code>\n"
-                    f"• Link: <a href=\"{html.escape(info['url'], quote=True)}\">Open Video</a></blockquote>",
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=False,
+                await _deliver_watchlist_posts(
+                    context.bot,
+                    msg.chat_id,
+                    [{"title": "Video", "url": text, "forum_name": _site_label(detected)}],
+                    user.id,
+                    title=_site_label(detected),
+                    site_label=_site_label(detected),
                 )
+                await status.delete()
             except Exception as e:
                 await status.edit_text(
                     f"<blockquote>❌ Could not load video: <code>{html.escape(str(e)[:120])}</code></blockquote>",
                     parse_mode=ParseMode.HTML,
                 )
             return True
-        # Treat as model profile URL
+        # Model profile URL
         label = text.rstrip("/").split("/")[-1].replace("-", " ").replace("_", " ").title()[:50] or "Model"
         store = context.bot_data.setdefault("wl_cache", {})
         ck = f"u:{abs(hash(text)) % 1000000}"
         store[ck] = {"site_key": detected, "label": label, "url": text}
         await msg.reply_text(
-            f"<blockquote>👤 <b>{html.escape(label)}</b> • <code>{html.escape(_site_label(detected))}</code>\n"
-            f"Choose an action:</blockquote>",
+            f"<blockquote>👤 <b>{html.escape(label)}</b> • <code>{html.escape(_site_label(detected))}</code>\nChoose an action:</blockquote>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup([
                 [
                     InlineKeyboardButton("➕ Follow (Auto)", callback_data=f"wl:add:{ck}"),
-                    InlineKeyboardButton("📥 Fetch Latest", callback_data=f"wl:mf:{ck}"),
+                    InlineKeyboardButton("📥 Fetch Latest 5", callback_data=f"wl:mf:{ck}"),
                 ],
                 [InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{detected}")],
             ]),
@@ -349,42 +409,74 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
             rows.append([InlineKeyboardButton(f"👤 {r['label'][:36]}", callback_data=f"wl:mpick:{ck}")])
         rows.append([InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{sk}")])
         await status.edit_text(
-            f"<blockquote>👤 <b>{_site_label(sk)}</b> model matches for <code>{html.escape(text)}</code>:</blockquote>",
+            f"<blockquote>👤 <b>{html.escape(_site_label(sk))}</b> model matches for <code>{html.escape(text)}</code>:</blockquote>",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(rows),
         )
         return True
 
     if kind == "search_videos":
-        limit = int(pending.get("limit") or 10)
+        # Keyword FIRST -> fetch matches -> let user pick count!
         status = await msg.reply_text(
-            f"<blockquote>🌐 Searching videos on <b>{html.escape(_site_label(sk))}</b> for <code>{html.escape(text)}</code> (limit {limit})...</blockquote>",
+            f"<blockquote>🌐 Searching <b>{html.escape(_site_label(sk))}</b> for <code>{html.escape(text)}</code>...</blockquote>",
             parse_mode=ParseMode.HTML,
         )
         try:
-            posts = await asyncio.to_thread(search_watchlist_videos, sk, text, limit)
-            await _send_video_list_card(msg, f"Search: {text}", _site_label(sk), posts)
-            await status.delete()
+            posts = await asyncio.to_thread(search_watchlist_videos, sk, text, 30)
         except Exception as e:
             await status.edit_text(
                 f"<blockquote>❌ Search failed: <code>{html.escape(str(e)[:120])}</code></blockquote>",
                 parse_mode=ParseMode.HTML,
             )
+            return True
+        if not posts:
+            await status.edit_text(
+                f"<blockquote>❌ No videos found for <code>{html.escape(text)}</code> on <b>{html.escape(_site_label(sk))}</b>.</blockquote>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:smenu:{sk}")]]),
+            )
+            return True
+        store = context.bot_data.setdefault("wl_results", {})
+        ck = f"v{abs(hash((sk, text))) % 1000000}"
+        store[ck] = {"site_key": sk, "query": text, "posts": posts}
+        await status.edit_text(
+            f"<blockquote>🌐 <b>{html.escape(_site_label(sk))}</b>\n"
+            f"Keyword: <code>{html.escape(text)}</code>\n"
+            f"Found: <b>{len(posts)}</b> videos — choose how many to send:</blockquote>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_result_limit_keyboard(ck, len(posts), f"wl:smenu:{sk}"),
+        )
         return True
 
-    if kind == "custom_limit":
-        try:
-            n = max(1, min(50, int(re_digits := "".join(ch for ch in text if ch.isdigit()) or "0")))
-        except ValueError:
-            n = 0
-        if n <= 0:
-            await msg.reply_text("<blockquote>⚠️ Please send a number between 1 and 50.</blockquote>", parse_mode=ParseMode.HTML)
+    if kind == "custom_send":
+        ck = pending.get("cache_key", "")
+        entry = (context.bot_data.get("wl_results") or {}).get(ck)
+        if not entry:
+            await msg.reply_text("<blockquote>⚠️ Search expired — please search again.</blockquote>", parse_mode=ParseMode.HTML)
             return True
-        context.user_data["awaiting_watch"] = {"kind": "search_videos", "site_key": sk, "limit": n}
-        await msg.reply_text(
-            f"<blockquote>🌐 Send the keyword to search on <b>{html.escape(_site_label(sk))}</b> (Latest {n}):</blockquote>",
+        digits = "".join(ch for ch in text if ch.isdigit())
+        n = int(digits) if digits else 0
+        if n <= 0:
+            await msg.reply_text("<blockquote>⚠️ Please send a valid number (e.g. 7).</blockquote>", parse_mode=ParseMode.HTML)
+            return True
+        selected = entry["posts"][: min(n, len(entry["posts"]))]
+        sk_e = entry["site_key"]
+        status = await msg.reply_text(
+            f"<blockquote>⏳ Preparing <b>{len(selected)}</b> video(s) from <b>{html.escape(_site_label(sk_e))}</b>...</blockquote>",
             parse_mode=ParseMode.HTML,
         )
+        await _deliver_watchlist_posts(
+            context.bot,
+            msg.chat_id,
+            selected,
+            user.id,
+            title=entry["query"],
+            site_label=_site_label(sk_e),
+        )
+        try:
+            await status.delete()
+        except Exception:
+            pass
         return True
 
     return False
@@ -457,31 +549,40 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
 
     if data.startswith("wl:svid:"):
         sk = data.split(":", 2)[2]
+        context.user_data["awaiting_watch"] = {"kind": "search_videos", "site_key": sk}
         await query.answer()
         await query.message.edit_text(
-            f"<blockquote>🌐 <b>{html.escape(_site_label(sk))} — Video Search</b>\nChoose how many latest results to fetch:</blockquote>",
+            f"<blockquote>🌐 Send the keyword to search on <b>{html.escape(_site_label(sk))}</b>:</blockquote>",
             parse_mode=ParseMode.HTML,
-            reply_markup=_limit_keyboard(sk, "vid", f"wl:smenu:{sk}"),
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:smenu:{sk}")]]),
         )
         return
 
-    if data.startswith("wl:lim:"):
-        _, _, mode, sk, lim_raw = data.split(":", 4)
-        await query.answer()
-        if lim_raw == "custom":
-            context.user_data["awaiting_watch"] = {"kind": "custom_limit", "site_key": sk}
+    if data.startswith("wl:send:"):
+        _, _, ck, raw_n = data.split(":", 3)
+        entry = (context.bot_data.get("wl_results") or {}).get(ck)
+        if not entry:
+            await query.answer("Search expired — please search again", show_alert=True)
+            return
+        if raw_n == "custom":
+            context.user_data["awaiting_watch"] = {"kind": "custom_send", "cache_key": ck}
+            await query.answer()
             await query.message.edit_text(
-                f"<blockquote>🔢 Send result count (1–50) for <b>{html.escape(_site_label(sk))}</b>:</blockquote>",
+                f"<blockquote>🔢 Send how many videos to fetch (1–{len(entry['posts'])}):</blockquote>",
                 parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:svid:{sk}")]]),
             )
             return
-        lim = int(lim_raw)
-        context.user_data["awaiting_watch"] = {"kind": "search_videos", "site_key": sk, "limit": lim}
-        await query.message.edit_text(
-            f"<blockquote>🌐 Send the keyword to search on <b>{html.escape(_site_label(sk))}</b> (Latest {lim}):</blockquote>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:svid:{sk}")]]),
+        n = min(int(raw_n), len(entry["posts"]))
+        selected = entry["posts"][:n]
+        sk_e = entry["site_key"]
+        await query.answer(f"Fetching {n} video(s)...")
+        await _deliver_watchlist_posts(
+            context.bot,
+            query.message.chat_id,
+            selected,
+            user.id,
+            title=entry["query"],
+            site_label=_site_label(sk_e),
         )
         return
 
@@ -535,7 +636,14 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
             return
         await query.answer("Fetching latest 5...")
         posts = await asyncio.to_thread(get_watchlist_model_posts, entry["site_key"], entry["url"], 5)
-        await _send_video_list_card(query.message, entry["label"], _site_label(entry["site_key"]), posts)
+        await _deliver_watchlist_posts(
+            context.bot,
+            query.message.chat_id,
+            posts,
+            user.id,
+            title=entry["label"],
+            site_label=_site_label(entry["site_key"]),
+        )
         return
 
     if data.startswith("wl:list:"):
@@ -552,7 +660,14 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
             return
         await query.answer("Fetching latest 5...")
         posts = await asyncio.to_thread(get_watchlist_model_posts, it["site_key"], it["url"], 5)
-        await _send_video_list_card(query.message, it["label"], _site_label(it["site_key"]), posts)
+        await _deliver_watchlist_posts(
+            context.bot,
+            query.message.chat_id,
+            posts,
+            user.id,
+            title=it["label"],
+            site_label=_site_label(it["site_key"]),
+        )
         return
 
     if data.startswith("wl:del:"):
