@@ -1011,6 +1011,135 @@ def remove_watchlist_item(item_id_or_url: str) -> bool:
     return True
 
 
+# ---------------------------------------------------------------
+# MANUAL-ONLY EROME PROFILES (never included in auto-polling)
+# ---------------------------------------------------------------
+def get_erome_profiles() -> list[dict]:
+    """Return saved manual-only Erome profiles."""
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        items = state.get("erome_profiles")
+        if not isinstance(items, list):
+            return []
+        out: list[dict] = []
+        for it in items:
+            if isinstance(it, dict) and it.get("username") and it.get("url"):
+                out.append({
+                    "id": str(it.get("id") or ""),
+                    "username": str(it["username"]).strip(),
+                    "url": str(it["url"]).strip(),
+                    "added_at": str(it.get("added_at") or ""),
+                    "last_checked_at": str(it.get("last_checked_at") or ""),
+                })
+        return out
+
+
+def add_erome_profile(url: str, username: str) -> tuple[bool, dict]:
+    """Save an Erome profile for manual checks (idempotent). Returns (added, item)."""
+    import hashlib
+    uname = str(username or "").strip()
+    u = str(url or "").strip()
+    if not uname or not u:
+        return False, {}
+    pid = hashlib.md5(uname.lower().encode("utf-8")).hexdigest()[:10]
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        items = state.get("erome_profiles")
+        if not isinstance(items, list):
+            items = []
+        for it in items:
+            if isinstance(it, dict) and (
+                str(it.get("id") or "") == pid
+                or str(it.get("username") or "").strip().lower() == uname.lower()
+            ):
+                return False, dict(it)
+        entry = {
+            "id": pid,
+            "username": uname,
+            "url": u,
+            "added_at": datetime.now(timezone.utc).isoformat(),
+            "last_checked_at": "",
+        }
+        items.append(entry)
+        state["erome_profiles"] = items
+        _save_json(BOT_STATE_FILE, state)
+    return True, entry
+
+
+def remove_erome_profile(profile_id_or_user: str) -> bool:
+    """Remove a saved Erome profile by short ID or username."""
+    target = str(profile_id_or_user or "").strip().lower()
+    if not target:
+        return False
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        items = state.get("erome_profiles")
+        if not isinstance(items, list):
+            return False
+        new_items = [
+            it for it in items
+            if isinstance(it, dict)
+            and str(it.get("id") or "").lower() != target
+            and str(it.get("username") or "").strip().lower() != target
+        ]
+        if len(new_items) == len(items):
+            return False
+        state["erome_profiles"] = new_items
+        _save_json(BOT_STATE_FILE, state)
+    return True
+
+
+def get_erome_seen_ids(username: str) -> set[str]:
+    """Return known/baseline album IDs for an Erome profile."""
+    key = str(username or "").strip().lower()
+    if not key:
+        return set()
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        seen_map = state.get("erome_seen")
+        if not isinstance(seen_map, dict):
+            return set()
+        vals = seen_map.get(key)
+        return {str(v) for v in vals} if isinstance(vals, list) else set()
+
+
+def mark_erome_seen_ids(username: str, album_ids: list[str], update_checked_at: bool = True) -> int:
+    """Persist seen album IDs for an Erome profile (capped at 500) and optionally update last_checked_at."""
+    key = str(username or "").strip().lower()
+    if not key:
+        return 0
+    added = 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        seen_map = state.get("erome_seen")
+        if not isinstance(seen_map, dict):
+            seen_map = {}
+        existing = seen_map.get(key)
+        if not isinstance(existing, list):
+            existing = []
+        existing_set = {str(x) for x in existing}
+        for aid in album_ids:
+            s_aid = str(aid or "").strip()
+            if s_aid and s_aid not in existing_set:
+                existing.append(s_aid)
+                existing_set.add(s_aid)
+                added += 1
+        seen_map[key] = existing[-500:]
+        state["erome_seen"] = seen_map
+
+        if update_checked_at:
+            items = state.get("erome_profiles")
+            if isinstance(items, list):
+                for it in items:
+                    if isinstance(it, dict) and str(it.get("username") or "").strip().lower() == key:
+                        it["last_checked_at"] = now_iso
+                state["erome_profiles"] = items
+
+        _save_json(BOT_STATE_FILE, state)
+    return added
+
+
 def is_site_polling_enabled(site_key: str, state: dict | None = None) -> bool:
     """Return runtime per-site polling flag (defaults to True if not set)."""
     sk = str(site_key or "").strip().lower()

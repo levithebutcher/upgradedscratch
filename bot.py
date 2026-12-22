@@ -41,7 +41,14 @@ from dropmms_scraper import (
     is_forum_url,
     is_topic_url,
 )
-from erome_adapter import get_erome_post_details, is_erome_album_url
+from erome_adapter import get_erome_post_details, is_erome_album_url, is_erome_profile_url
+from erome_handlers import (
+    clear_awaiting_erome,
+    cmd_erome,
+    handle_erome_callback,
+    handle_erome_profile_url,
+    try_handle_erome_text,
+)
 from scraper_common import has_post_actionable_content
 from site_router import (
     detect_site_key,
@@ -263,6 +270,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await try_handle_watchlist_input(update, context):
         return
 
+    # 0c. Active /erome prompt (add profile URL or custom Latest N count)
+    if await try_handle_erome_text(update, context):
+        return
+
     if not message.text:
         return
 
@@ -281,10 +292,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # URL received -> clear any stale filter / search / target prompt state
+    # URL received -> clear any stale filter / search / target / erome prompt state
     clear_awaiting_filter(context)
     clear_awaiting_search(context)
     clear_awaiting_poll_target(context)
+    clear_awaiting_erome(context)
+
+    if is_erome_profile_url(url):
+        await handle_erome_profile_url(update, context, url)
+        return
 
     watchlist_sk = detect_watchlist_site_key(url)
     if watchlist_sk:
@@ -573,6 +589,7 @@ async def post_init(app: Application) -> None:
             BotCommand("forums", "Browse video forums & filters"),
             BotCommand("search", "Advanced whole-site & multi-forum search"),
             BotCommand("watch", "Model/creator watchlist"),
+            BotCommand("erome", "Erome profiles (manual check)"),
             BotCommand("settings", "Mode, priority & polling settings"),
             BotCommand("status", "View settings & polling status"),
             BotCommand("stop", "Stop active scraping"),
@@ -679,12 +696,14 @@ def main():
     app.add_handler(CommandHandler("priority", cmd_priority))
     app.add_handler(CommandHandler("polling", cmd_polling))
     app.add_handler(CommandHandler("watch", cmd_watch))
+    app.add_handler(CommandHandler("erome", cmd_erome))
     app.add_handler(CommandHandler("testsite", cmd_testsite))
 
     # Inline button callbacks (settings, advanced search, testsite sandbox, then forum/filter)
     app.add_handler(CallbackQueryHandler(handle_settings_callback, pattern=r"^stg:"))
     app.add_handler(CallbackQueryHandler(handle_search_callback, pattern=r"^srch:"))
     app.add_handler(CallbackQueryHandler(handle_watchlist_callback, pattern=r"^wl:"))
+    app.add_handler(CallbackQueryHandler(handle_erome_callback, pattern=r"^er:"))
     app.add_handler(CallbackQueryHandler(handle_testsite_callback, pattern=r"^ts:"))
     app.add_handler(CallbackQueryHandler(handle_forum_callback))
 

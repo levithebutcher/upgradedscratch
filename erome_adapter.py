@@ -17,6 +17,14 @@ import scraper_common as _base
 logger = logging.getLogger(__name__)
 
 _EROME_ALBUM_RE = re.compile(r"^/a/[A-Za-z0-9_-]+/?$")
+_EROME_USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
+_EROME_RESERVED_ROOTS = {
+    "a", "i", "explore", "search", "login", "register", "signup", "logout",
+    "password", "dmca", "terms", "privacy", "faq", "contact", "about",
+    "upload", "settings", "notifications", "messages", "user", "users",
+    "video", "videos", "photo", "photos", "api", "assets", "css", "js",
+    "img", "images", "favicon.ico", "robots.txt", "sitemap.xml",
+}
 
 
 def is_erome_url(url: str) -> bool:
@@ -35,6 +43,139 @@ def is_erome_album_url(url: str) -> bool:
         return bool(_EROME_ALBUM_RE.fullmatch(path))
     except Exception:
         return False
+
+
+def extract_erome_album_id(url: str) -> str:
+    try:
+        path = (urlparse(str(url or "")).path or "").strip("/")
+        parts = path.split("/")
+        if len(parts) == 2 and parts[0] == "a":
+            return parts[1]
+    except Exception:
+        pass
+    return ""
+
+
+def extract_erome_username(url: str) -> str:
+    if not is_erome_url(url) or is_erome_album_url(url):
+        return ""
+    try:
+        path = (urlparse(str(url or "")).path or "").strip("/")
+        if not path or "/" in path:
+            return ""
+        if path.lower() in _EROME_RESERVED_ROOTS:
+            return ""
+        if _EROME_USERNAME_RE.fullmatch(path):
+            return path
+    except Exception:
+        pass
+    return ""
+
+
+def is_erome_profile_url(url: str) -> bool:
+    return bool(extract_erome_username(url))
+
+
+def get_erome_profile_albums(
+    profile_url: str,
+    max_pages: int = 4,
+    limit: int | None = None,
+) -> dict:
+    """Fetch an Erome user profile and return latest-first album entries."""
+    username = extract_erome_username(profile_url)
+    if not username:
+        raise ValueError(f"Not a valid Erome profile URL: {profile_url}")
+
+    canonical_profile = f"https://www.erome.com/{username}"
+    current_url: str | None = canonical_profile
+    seen_ids: set[str] = set()
+    albums: list[dict] = []
+    has_more = False
+
+    for page_idx in range(1, max(1, int(max_pages)) + 1):
+        if not current_url:
+            break
+        resp = _base._http_get(
+            current_url,
+            headers={"Referer": "https://www.erome.com/"},
+        )
+        if resp is None or resp.status_code >= 400:
+            code = getattr(resp, "status_code", 0)
+            if page_idx == 1:
+                raise RuntimeError(f"Erome profile HTTP {code}: {current_url}")
+            break
+
+        final_url = str(resp.url)
+        soup = BeautifulSoup(resp.text or "", _base._BS_PARSER)
+
+        cards = soup.select(".album") or soup.select("a.album-link")
+        if not cards:
+            cards = soup.select('a[href*="/a/"]')
+
+        page_added = 0
+        for card in cards:
+            link_el = (
+                card
+                if card.name == "a"
+                else (
+                    card.select_one("a.album-link")
+                    or card.select_one('a[href*="/a/"]')
+                    or card.find("a", href=True)
+                )
+            )
+            if not link_el or not link_el.get("href"):
+                continue
+            abs_url = urljoin(final_url, str(link_el["href"]).strip())
+            if not is_erome_album_url(abs_url):
+                continue
+            aid = extract_erome_album_id(abs_url)
+            if not aid or aid in seen_ids:
+                continue
+            seen_ids.add(aid)
+
+            title_el = (
+                card.select_one(".album-title")
+                if card.name != "a"
+                else None
+            )
+            raw_title = (
+                title_el.get_text(" ", strip=True)
+                if title_el
+                else (link_el.get("title") or link_el.get_text(" ", strip=True) or aid)
+            )
+            clean_title = " ".join(str(raw_title).split())[:120] or aid
+            albums.append({
+                "id": aid,
+                "url": f"https://www.erome.com/a/{aid}",
+                "title": clean_title,
+            })
+            page_added += 1
+            if limit and len(albums) >= limit:
+                has_more = True
+                break
+
+        if limit and len(albums) >= limit:
+            break
+
+        next_el = (
+            soup.select_one("ul.pagination li.active + li a[href]")
+            or soup.select_one('a[rel="next"][href]')
+        )
+        if next_el and next_el.get("href"):
+            next_href = urljoin(final_url, str(next_el["href"]).strip())
+            if next_href != current_url and page_added > 0:
+                current_url = next_href
+                has_more = True
+                continue
+        current_url = None
+        has_more = False
+
+    return {
+        "username": username,
+        "profile_url": canonical_profile,
+        "albums": albums,
+        "has_more": has_more,
+    }
 
 
 def get_erome_post_details(url: str, priority: list | None = None) -> dict:
