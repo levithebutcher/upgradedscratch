@@ -171,7 +171,7 @@ class Aria2Manager:
         if referer:
             header_list.append(f"Referer: {referer}")
 
-        server_conn = min(16, max(8, connections))
+        server_conn = min(16, max(1, connections))
         options = {
             "dir": str(target_path.parent.resolve()),
             "out": target_path.name,

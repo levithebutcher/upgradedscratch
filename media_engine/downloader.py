@@ -140,9 +140,9 @@ async def _download_via_aria2(
     parsed = urlparse(url)
     referer = clean_headers.get("Referer", f"{parsed.scheme}://{parsed.netloc}/")
 
-    # Multi-stream connections: 16 parallel split chunks for maximum throughput.
-    server_connections = min(16, max(8, connections))
-    split_connections = min(16, max(8, connections))
+    # Respect caller connection cap (e.g. 4 for throttled CDNs like Erome), clamped to 1..16.
+    server_connections = min(16, max(1, connections))
+    split_connections = min(16, max(1, connections))
 
     cmd = [
         aria2_bin,
@@ -172,7 +172,7 @@ async def _download_via_aria2(
             cmd.append(f"--header={k}: {v}")
     cmd.append(url)
 
-    logger.info(f"Starting aria2c accelerated download ({connections} parallel streams) for {target_path.name}")
+    logger.info(f"Starting aria2c accelerated download ({server_connections} parallel streams) for {target_path.name}")
     aria2_control_file = target_path.with_name(target_path.name + ".aria2")
 
     proc = await asyncio.create_subprocess_exec(
