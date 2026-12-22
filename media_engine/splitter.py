@@ -43,7 +43,7 @@ async def get_video_duration(file_path: Path) -> float:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, _ = await proc.communicate()
+        _, stderr = await proc.communicate()
         import re
         m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr.decode("utf-8", errors="ignore"))
         if m:
