@@ -21,6 +21,7 @@ from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
 from config import POLL_FORUM_CHAT_ID, POLL_WATCHLIST_THREAD_ID, is_admin
+from keyboards import build_stop_keyboard
 from media_engine.direct_runner import run_direct_job
 from polling import send_formatted_post
 from rich_messages import format_watchlist_rich_markdown, send_rich_message_safe
@@ -176,15 +177,36 @@ async def _deliver_watchlist_posts(
     delivered = 0
     if details_list:
         if mode == "direct":
+            status_msg = None
+            try:
+                status_msg = await bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        f"<blockquote>⚡ <b>{html.escape(site_label)}</b>: {html.escape(title)}\n"
+                        f"Preparing <b>{len(details_list)}</b> video(s) for upload...</blockquote>"
+                    ),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=build_stop_keyboard(),
+                    **tkw,
+                )
+            except Exception as e:
+                logger.debug(f"Watchlist status_msg send failed: {e}")
             res = await run_direct_job(
                 bot,
                 chat_id,
                 details_list,
                 priority,
                 label=f"{site_label}: {title}",
+                status_msg=status_msg,
+                reply_markup=build_stop_keyboard(),
                 message_thread_id=message_thread_id,
             )
             delivered += int(res.get("sent", 0) or 0)
+            if status_msg is not None:
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
         else:
             for det in details_list:
                 try:

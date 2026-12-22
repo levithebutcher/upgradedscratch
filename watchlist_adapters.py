@@ -377,7 +377,14 @@ def get_watchlist_post_details(
             for m in _MP4_M3U8_RE.finditer(unesc):
                 _add_v(m.group(0))
         if direct_vids:
-            grouped = {"direct_mp4": direct_vids[:3]}
+            # Keep only 1 best-quality URL per post (avoids 3x duplicate KVS downloads & FLOOD_WAIT_X)
+            def _q_score(u: str) -> tuple[int, int]:
+                low = u.lower()
+                res = 1080 if "1080p" in low else 720 if "720p" in low else 480 if "480p" in low else 360 if "360p" in low else 500
+                return (1 if "/get_file/" in low else 0, res)
+
+            best_url = max(direct_vids, key=_q_score)
+            grouped = {"direct_mp4": [best_url]}
 
     base_payload = {
         "title": title,
