@@ -675,10 +675,10 @@ async def _poll_single_site(
     dups_skipped = 0
 
     try:
-        if site_key in ("mmsbee", "desihub", "desibabe"):
+        if site_key in ("mmsbee", "desihub", "desibabe", "mmsmaza", "desijugar", "omaal63"):
             # Single-feed sites list newest posts newest-first in 1 HTTP call (no card timestamps).
             # Avoid extra post-page fetches when 0 new posts exist.
-            page_cap = 32 if site_key == "mmsbee" else 12
+            page_cap = 32 if site_key in ("mmsbee", "mmsmaza", "desijugar", "omaal63") else 12
             gap_s = (run_start - last_poll_dt).total_seconds() if last_poll_dt is not None else 0.0
             is_catchup = last_poll_dt is not None and gap_s > (POLL_INTERVAL_SECONDS * 1.5)
             posts = await asyncio.to_thread(
@@ -1143,11 +1143,28 @@ async def poll_new_posts(context) -> None:
                 run_start=run_start,
             )
             if is_site_polling_enabled("watchlist", state):
+                wl_t0 = time.monotonic()
+                wl_started_iso = now_ist().isoformat()
                 try:
                     from watchlist_handlers import poll_watchlist
-                    await poll_watchlist(bot, target_chat_id)
+                    wl_sent = await poll_watchlist(bot, target_chat_id)
+                    record_poll_result(
+                        status="ok",
+                        poll_started_iso=wl_started_iso,
+                        new_count=int(wl_sent or 0),
+                        duration_s=time.monotonic() - wl_t0,
+                        site_key="watchlist",
+                    )
                 except Exception as wl_err:
                     logger.debug(f"Watchlist poll error: {wl_err}")
+                    record_poll_result(
+                        status="error",
+                        poll_started_iso=wl_started_iso,
+                        new_count=0,
+                        duration_s=time.monotonic() - wl_t0,
+                        error=str(wl_err)[:180],
+                        site_key="watchlist",
+                    )
     finally:
         finish_poll_runtime()
         _poll_running = False

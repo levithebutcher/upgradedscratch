@@ -97,7 +97,13 @@ from search_handlers import (
     try_handle_search_text,
 )
 from extra_sites_test import cmd_testsite, handle_testsite_callback
-from watchlist_handlers import cmd_watch, handle_watchlist_callback, try_handle_watchlist_input
+from watchlist_adapters import detect_watchlist_site_key
+from watchlist_handlers import (
+    cmd_watch,
+    handle_direct_watchlist_url,
+    handle_watchlist_callback,
+    try_handle_watchlist_input,
+)
 from media_engine.aria2_manager import aria2_manager
 from media_engine.mtproto_uploader import close_mtproto_client
 from media_engine.staging import clean_stale_direct_jobs
@@ -278,6 +284,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     clear_awaiting_filter(context)
     clear_awaiting_search(context)
     clear_awaiting_poll_target(context)
+
+    watchlist_sk = detect_watchlist_site_key(url)
+    if watchlist_sk:
+        await handle_direct_watchlist_url(update, context, url, watchlist_sk)
+        return
 
     if not is_valid_any_site_url(url):
         domains_str = ", ".join(ALL_SITE_DOMAINS[:4]) + ", ..."

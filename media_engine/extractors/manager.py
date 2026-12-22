@@ -12,7 +12,6 @@ from media_engine.extractors.direct_hosts import (
     bypass_url_shortener,
 )
 from media_engine.extractors.ytdlp_ext import extract_with_ytdlp
-from media_engine.extractors.gallery_ext import extract_with_gallery_dl
 from media_engine.extractors.general_ext import extract_from_general_website
 from media_engine.extractors.browser_ext import (
     clear_playwright_budget,
@@ -43,9 +42,8 @@ async def extract_media_link(url: str, _depth: int = 0) -> dict:
     0.5 Direct File/Cloud Hosts (Buzzheavier, MediaFire, Yandex.Disk, 1Fichier, SwissTransfer, pCloud, TeraBox, Qiwi)
     1. Direct file link check (verifying it's not a web player page)
     2. yt-dlp native extraction (auto highest quality DASH + 1000+ sites)
-    3. gallery-dl extraction (Imgur, Reddit galleries, Pixiv, image boards)
-    4. Universal General Website Extractor (HTML5, OpenGraph, JSON-LD, iframes, JWPlayer, packed JS)
-    5. Playwright headless network sniffer (dynamic JS / SPA / Cloudflare protected pages)
+    3. Universal General Website Extractor (HTML5, OpenGraph, JSON-LD, iframes, JWPlayer, packed JS)
+    4. Playwright headless network sniffer (dynamic JS / SPA / Cloudflare protected pages)
     """
     parsed = urlparse(url)
     netloc = (parsed.hostname or "").lower()
@@ -112,13 +110,7 @@ async def _extract_media_link_inner(url: str, parsed, netloc: str, clean_path: s
             logger.warning(f"Aborting downstream extractors for {url}: {result.get('error')}")
             raise RuntimeError(result.get("error"))
 
-    # 3. Try gallery-dl for image galleries/albums
-    gallery_res = await extract_with_gallery_dl(url)
-    if gallery_res and gallery_res.get("url"):
-        logger.info(f"[Tier 2] gallery-dl recognized gallery: {gallery_res.get('title')}")
-        return gallery_res
-
-    # 4. Universal General Website Extractor
+    # 3. Universal General Website Extractor
     logger.info(f"[Tier 3] Running Universal General Website Extractor for {url}")
     result = await extract_from_general_website(url)
     if result and result.get("url"):

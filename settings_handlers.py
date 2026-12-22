@@ -426,6 +426,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         ("mmsmaza", "MmsMaza"),
         ("desijugar", "DesiJugar"),
         ("omaal63", "Omaal63"),
+        ("watchlist", "Watchlist"),
     ):
         _st = get_site_poll_stats(state, _sk)
         _ok_dt = parse_iso_to_ist(_st.get("last_success_at"))
@@ -740,7 +741,7 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
             return
         new_val = toggle_site_polling(sk)
         _, poll_on, _ = _polling_snapshot(context)
-        lbl = SITE_LABELS.get(sk, sk)
+        lbl = "Watchlist" if sk == "watchlist" else SITE_LABELS.get(sk, sk)
         await _answer_query_safe(query, f"{lbl} polling → {'ON' if new_val else 'OFF'}")
         await _edit_message_safe(
             query,

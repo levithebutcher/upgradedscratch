@@ -1,9 +1,9 @@
 # media_engine/mtproto_uploader.py
 # ---------------------------------------------------------------
 # Hybrid Telegram Video Uploader:
-#   - <= 45 MiB: fast python-telegram-bot send_video / send_media_group
-#   - > 45 MiB (or HTTP transient fallback): Kurigram MTProto bot client
-#     (in_memory, no_updates=True) supporting up to 2 GB videos & 10-video albums.
+#   - < 4 MiB: fast python-telegram-bot send_video / send_media_group
+#   - >= 4 MiB (or HTTP transient fallback): wzgram MTProto bot client
+#     (local session, no_updates=True) supporting up to 2 GB videos & 10-video albums.
 # ---------------------------------------------------------------
 
 import asyncio
@@ -43,13 +43,13 @@ logger = logging.getLogger(__name__)
 
 _BOT_API_SAFE_BYTES = 4 * 1024 * 1024   # Only < 4 MiB uses HTTP Bot API; >= 4 MiB uses fast MTProto pool
 _FAST_UPLOAD_MIN_BYTES = 4 * 1024 * 1024
-_MTPROTO_POOL_SIZE = 8
+_MTPROTO_POOL_SIZE = 6
 _MAX_ALBUM_SIZE = 10
 MTPROTO_WAIT_TIMEOUT = 45
 _MTPROTO_STALL_TIMEOUT = 90.0
 
 # Keep wzgram bot upload rate below Telegram's SaveBigFilePart 420 FLOOD_WAIT burst threshold
-os.environ.setdefault("WZGRAM_UPLOAD_RATE_BOT", "18")
+os.environ.setdefault("WZGRAM_UPLOAD_RATE_BOT", "14")
 
 _DC_ADDRESSES = {
     1: "149.154.175.53",

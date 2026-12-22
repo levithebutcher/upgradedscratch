@@ -8,11 +8,13 @@
 #                    [Add by URL] (auto-detects model profile vs single video)
 #                    [Following (n)] (Bot API 10.5 Rich Message list + Fetch/Unfollow)
 #   - Search Videos UX: send keyword FIRST -> show match count -> pick limit (5/10/All/Custom)
+#   - Full transfer_coordinator locking + working Stop button + per-post sent tracking
 #   - Respects user's saved Mode 1 (rich card) & Mode 2 (direct download + upload)
 #   - Auto-alerts routed to Models Watchlist forum topic (POLL_WATCHLIST_THREAD_ID)
 # ---------------------------------------------------------------
 
 import asyncio
+import hashlib
 import html
 import logging
 
@@ -20,18 +22,25 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
-from config import POLL_FORUM_CHAT_ID, POLL_WATCHLIST_THREAD_ID, is_admin
+from config import OWNER_ID, POLL_FORUM_CHAT_ID, POLL_WATCHLIST_THREAD_ID, is_admin
+from forum_handlers import end_scrape, is_chat_busy, is_scrape_cancelled, start_scrape
 from keyboards import build_stop_keyboard
 from media_engine.direct_runner import run_direct_job
-from polling import send_formatted_post
 from rich_messages import format_watchlist_rich_markdown, send_rich_message_safe
 from storage import (
     add_watchlist_item,
     get_user_settings,
     get_watchlist,
+    is_duplicate_title,
     is_post_sent,
     mark_post_sent,
     remove_watchlist_item,
+)
+from transfer_coordinator import (
+    acquire_direct_slot,
+    acquire_manual_direct_slot,
+    register_poll_cancel,
+    unregister_poll_cancel,
 )
 from watchlist_adapters import (
     WATCHLIST_SITES,
@@ -45,6 +54,21 @@ from watchlist_adapters import (
 )
 
 logger = logging.getLogger(__name__)
+
+_CACHE_MAX = 100
+
+
+def _stable_key(prefix: str, raw: str) -> str:
+    digest = hashlib.md5(raw.encode("utf-8", errors="ignore")).hexdigest()[:10]
+    return f"{prefix}:{digest}"
+
+
+def _put_cache(context: ContextTypes.DEFAULT_TYPE, bucket: str, key: str, value: dict) -> None:
+    store = context.bot_data.setdefault(bucket, {})
+    store[key] = value
+    while len(store) > _CACHE_MAX:
+        oldest = next(iter(store))
+        store.pop(oldest, None)
 
 
 def _resolve_watchlist_thread_id(target_chat_id: int | str) -> int | None:
@@ -146,14 +170,30 @@ async def _deliver_watchlist_posts(
     title: str,
     site_label: str,
     message_thread_id: int | None = None,
-) -> int:
-    """Deliver watchlist posts respecting user's saved Mode 1 (card) or Mode 2 (download+upload)."""
+    is_polling: bool = False,
+) -> tuple[int, set[str]]:
+    """
+    Deliver watchlist posts respecting user's saved Mode 1 (card) or Mode 2 (download+upload).
+    Returns (delivered_count, completed_urls_set) so callers only mark delivered items as sent.
+    """
     if not posts:
-        return 0
+        return 0, set()
     settings = get_user_settings(user_id)
     mode = settings.get("mode", "link")
     priority = settings.get("priority") or ["streamtape", "streamfiles", "vidara", "lplaygo"]
     tkw = {"message_thread_id": message_thread_id} if message_thread_id else {}
+
+    if mode == "direct" and not is_polling and isinstance(chat_id, int) and is_chat_busy(chat_id):
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="<blockquote>⚠️ Another scrape/upload is already running in this chat. Use /stop first.</blockquote>",
+                parse_mode=ParseMode.HTML,
+                **tkw,
+            )
+        except Exception:
+            pass
+        return 0, set()
 
     details_list: list[dict] = []
     fallback_links: list[dict] = []
@@ -167,6 +207,9 @@ async def _deliver_watchlist_posts(
                 p.get("dt_ist"),
             )
             if det.get("all_grouped"):
+                # Keep original listing URL for accurate per-post sent tracking
+                det.setdefault("post_url", p["url"])
+                det["_wl_orig_url"] = p["url"]
                 details_list.append(det)
             else:
                 fallback_links.append(p)
@@ -174,33 +217,85 @@ async def _deliver_watchlist_posts(
             logger.debug(f"Watchlist details fetch failed ({p['url']}): {e}")
             fallback_links.append(p)
 
+    url_map = {str(d.get("post_url") or ""): str(d.get("_wl_orig_url") or d.get("post_url") or "") for d in details_list}
+    completed_urls: set[str] = set()
     delivered = 0
+
+    def _mark_cb(post_url: str, *_args) -> None:
+        orig = url_map.get(str(post_url or ""), str(post_url or ""))
+        if orig:
+            completed_urls.add(orig)
+
     if details_list:
         if mode == "direct":
             status_msg = None
-            try:
-                status_msg = await bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        f"<blockquote>⚡ <b>{html.escape(site_label)}</b>: {html.escape(title)}\n"
-                        f"Preparing <b>{len(details_list)}</b> video(s) for upload...</blockquote>"
-                    ),
-                    parse_mode=ParseMode.HTML,
+            was_stopped = False
+            sent_n = 0
+            vids_n = 0
+            skip_n = 0
+
+            async def _run_direct(cancel_fn) -> dict:
+                nonlocal status_msg
+                try:
+                    status_msg = await bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            f"<blockquote>⚡ <b>{html.escape(site_label)}</b>: {html.escape(title)}\n"
+                            f"Preparing <b>{len(details_list)}</b> video(s) for upload...</blockquote>"
+                        ),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=build_stop_keyboard(),
+                        **tkw,
+                    )
+                except Exception as e:
+                    logger.debug(f"Watchlist status_msg send failed: {e}")
+                return await run_direct_job(
+                    bot,
+                    chat_id,
+                    details_list,
+                    priority,
+                    label=f"{site_label}: {title}",
+                    status_msg=status_msg,
                     reply_markup=build_stop_keyboard(),
-                    **tkw,
+                    cancel_check=cancel_fn,
+                    on_post_done=_mark_cb,
+                    on_post_skip=_mark_cb,
+                    on_post_ignore=_mark_cb,
+                    message_thread_id=message_thread_id,
                 )
-            except Exception as e:
-                logger.debug(f"Watchlist status_msg send failed: {e}")
-            res = await run_direct_job(
-                bot,
-                chat_id,
-                details_list,
-                priority,
-                label=f"{site_label}: {title}",
-                status_msg=status_msg,
-                reply_markup=build_stop_keyboard(),
-                message_thread_id=message_thread_id,
-            )
+
+            if is_polling:
+                cancel_ev = asyncio.Event()
+                register_poll_cancel(cancel_ev, chat_id)
+                try:
+                    async with acquire_direct_slot(
+                        kind="polling",
+                        chat_id=chat_id,
+                        label=f"Watchlist: {site_label}",
+                        cancel_event=cancel_ev,
+                    ):
+                        res = await _run_direct(cancel_ev.is_set)
+                except asyncio.CancelledError:
+                    res = {"sent": 0, "videos_uploaded": 0, "skipped": 0, "cancelled": True}
+                finally:
+                    unregister_poll_cancel(cancel_ev)
+            else:
+                if isinstance(chat_id, int):
+                    start_scrape(chat_id)
+                cancel_fn = (lambda: is_scrape_cancelled(chat_id)) if isinstance(chat_id, int) else (lambda: False)
+                try:
+                    async with acquire_manual_direct_slot(
+                        chat_id,
+                        label=f"Watchlist: {site_label}",
+                        is_cancelled_fn=cancel_fn,
+                    ):
+                        res = await _run_direct(cancel_fn)
+                except asyncio.CancelledError:
+                    res = {"sent": 0, "videos_uploaded": 0, "skipped": 0, "cancelled": True}
+                finally:
+                    if isinstance(chat_id, int):
+                        end_scrape(chat_id)
+
             sent_n = int(res.get("sent", 0) or 0)
             vids_n = int(res.get("videos_uploaded", 0) or 0)
             skip_n = int(res.get("skipped", 0) or 0)
@@ -227,6 +322,8 @@ async def _deliver_watchlist_posts(
             except Exception as e:
                 logger.debug(f"Watchlist completion card failed: {e}")
         else:
+            # Lazy import avoids polling <-> watchlist_handlers circular import
+            from polling import send_formatted_post
             for det in details_list:
                 try:
                     await send_formatted_post(
@@ -237,9 +334,10 @@ async def _deliver_watchlist_posts(
                         message_thread_id=message_thread_id,
                     )
                     delivered += 1
+                    _mark_cb(det.get("post_url", ""))
                 except Exception as e:
                     logger.warning(f"Watchlist Mode 1 send failed: {e}")
-                    fallback_links.append({"title": det.get("title") or "Video", "url": det.get("post_url") or ""})
+                    fallback_links.append({"title": det.get("title") or "Video", "url": det.get("_wl_orig_url") or det.get("post_url") or ""})
 
     if fallback_links:
         lines = [f"<blockquote>👁 <b>{html.escape(title)}</b> • <code>{html.escape(site_label)}</code>"]
@@ -256,10 +354,13 @@ async def _deliver_watchlist_posts(
                 disable_web_page_preview=True,
                 **tkw,
             )
-            delivered += len(fallback_links)
+            delivered += len(fallback_links[:10])
+            for p in fallback_links[:10]:
+                if p.get("url"):
+                    completed_urls.add(p["url"])
         except Exception as e:
             logger.warning(f"Watchlist fallback send failed: {e}")
-    return delivered
+    return delivered, completed_urls
 
 
 async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT_TYPE, scope_sk: str) -> None:
@@ -326,11 +427,10 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
 
 
 async def poll_watchlist(bot, target_chat_id: int | str) -> int:
-    """Check all followed models/creators and send new videos using saved Mode 1/2."""
+    """Check all followed models/creators and send only delivered new videos using saved Mode 1/2."""
     items = get_watchlist()
     if not items:
         return 0
-    from config import OWNER_ID
     thread_id = _resolve_watchlist_thread_id(target_chat_id)
     uid = int(OWNER_ID or 0)
     sent_count = 0
@@ -343,22 +443,87 @@ async def poll_watchlist(bot, target_chat_id: int | str) -> int:
         except Exception as e:
             logger.debug(f"Watchlist fetch failed ({sk} {mlabel}): {e}")
             continue
-        new_posts = [p for p in posts if not is_post_sent(f"wl:{sk}:{p['url']}")]
+        new_posts: list[dict] = []
+        for p in posts:
+            key = f"wl:{sk}:{p['url']}"
+            if is_post_sent(key):
+                continue
+            if is_duplicate_title(p.get("title", "")):
+                mark_post_sent(key)
+                logger.info(f"Watchlist [{sk}]: skipped duplicate title '{p.get('title', '')}'")
+                continue
+            new_posts.append(p)
         if not new_posts:
             continue
-        delivered = await _deliver_watchlist_posts(
+        batch = new_posts[:5]
+        delivered, done_urls = await _deliver_watchlist_posts(
             bot,
             target_chat_id,
-            new_posts[:5],
+            batch,
             uid,
             title=mlabel,
             site_label=_site_label(sk),
             message_thread_id=thread_id,
+            is_polling=True,
         )
-        for p in new_posts:
-            mark_post_sent(f"wl:{sk}:{p['url']}")
+        # Only mark posts that were actually delivered/handled (never drop item #6+ or failed uploads)
+        for u in done_urls:
+            mark_post_sent(f"wl:{sk}:{u}")
         sent_count += delivered
     return sent_count
+
+
+async def handle_direct_watchlist_url(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    url: str,
+    site_key: str,
+) -> None:
+    """Handle a watchlist-site URL pasted directly in chat (video or model profile)."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not is_admin(user.id):
+        if msg:
+            await msg.reply_text(
+                "<blockquote>🔒 Watchlist URLs are admin-only. Use <code>/forums</code> for public sites.</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+    if is_watchlist_video_url(site_key, url):
+        status = await msg.reply_text("<blockquote>⏳ Fetching video...</blockquote>", parse_mode=ParseMode.HTML)
+        try:
+            await _deliver_watchlist_posts(
+                context.bot,
+                msg.chat_id,
+                [{"title": "Video", "url": url, "forum_name": _site_label(site_key)}],
+                user.id,
+                title=_site_label(site_key),
+                site_label=_site_label(site_key),
+            )
+            try:
+                await status.delete()
+            except Exception:
+                pass
+        except Exception as e:
+            await status.edit_text(
+                f"<blockquote>❌ Could not load video: <code>{html.escape(str(e)[:120])}</code></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+    label = url.rstrip("/").split("/")[-1].replace("-", " ").replace("_", " ").title()[:50] or "Model"
+    ck = _stable_key("u", f"{site_key}:{url}")
+    _put_cache(context, "wl_cache", ck, {"site_key": site_key, "label": label, "url": url})
+    await msg.reply_text(
+        f"<blockquote>👤 <b>{html.escape(label)}</b> • <code>{html.escape(_site_label(site_key))}</code>\nChoose an action:</blockquote>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("➕ Follow (Auto)", callback_data=f"wl:add:{ck}"),
+                InlineKeyboardButton("📥 Fetch Latest 5", callback_data=f"wl:mf:{ck}"),
+            ],
+            [InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{site_key}")],
+        ]),
+    )
 
 
 async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -400,43 +565,12 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
                 parse_mode=ParseMode.HTML,
             )
             return True
-        if is_watchlist_video_url(detected, text):
-            status = await msg.reply_text("<blockquote>⏳ Fetching video...</blockquote>", parse_mode=ParseMode.HTML)
-            try:
-                await _deliver_watchlist_posts(
-                    context.bot,
-                    msg.chat_id,
-                    [{"title": "Video", "url": text, "forum_name": _site_label(detected)}],
-                    user.id,
-                    title=_site_label(detected),
-                    site_label=_site_label(detected),
-                )
-                await status.delete()
-            except Exception as e:
-                await status.edit_text(
-                    f"<blockquote>❌ Could not load video: <code>{html.escape(str(e)[:120])}</code></blockquote>",
-                    parse_mode=ParseMode.HTML,
-                )
-            return True
-        # Model profile URL
-        label = text.rstrip("/").split("/")[-1].replace("-", " ").replace("_", " ").title()[:50] or "Model"
-        store = context.bot_data.setdefault("wl_cache", {})
-        ck = f"u:{abs(hash(text)) % 1000000}"
-        store[ck] = {"site_key": detected, "label": label, "url": text}
-        await msg.reply_text(
-            f"<blockquote>👤 <b>{html.escape(label)}</b> • <code>{html.escape(_site_label(detected))}</code>\nChoose an action:</blockquote>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("➕ Follow (Auto)", callback_data=f"wl:add:{ck}"),
-                    InlineKeyboardButton("📥 Fetch Latest 5", callback_data=f"wl:mf:{ck}"),
-                ],
-                [InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{detected}")],
-            ]),
-        )
+        await handle_direct_watchlist_url(update, context, text, detected)
         return True
 
     if kind == "search_model":
+        if sk not in WATCHLIST_SITES:
+            return False
         status = await msg.reply_text(
             f"<blockquote>🔎 Searching models on <b>{html.escape(_site_label(sk))}</b> for <code>{html.escape(text)}</code>...</blockquote>",
             parse_mode=ParseMode.HTML,
@@ -449,11 +583,10 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{sk}")]]),
             )
             return True
-        store = context.bot_data.setdefault("wl_cache", {})
         rows: list[list[InlineKeyboardButton]] = []
         for idx, r in enumerate(results):
-            ck = f"m:{sk}:{idx}:{abs(hash(r['url'])) % 100000}"
-            store[ck] = r
+            ck = _stable_key(f"m{idx}", f"{sk}:{r['url']}")
+            _put_cache(context, "wl_cache", ck, r)
             rows.append([InlineKeyboardButton(f"👤 {r['label'][:36]}", callback_data=f"wl:mpick:{ck}")])
         rows.append([InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{sk}")])
         await status.edit_text(
@@ -464,7 +597,8 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
         return True
 
     if kind == "search_videos":
-        # Keyword FIRST -> fetch matches -> let user pick count!
+        if sk not in WATCHLIST_SITES:
+            return False
         status = await msg.reply_text(
             f"<blockquote>🌐 Searching <b>{html.escape(_site_label(sk))}</b> for <code>{html.escape(text)}</code>...</blockquote>",
             parse_mode=ParseMode.HTML,
@@ -484,9 +618,8 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:smenu:{sk}")]]),
             )
             return True
-        store = context.bot_data.setdefault("wl_results", {})
-        ck = f"v{abs(hash((sk, text))) % 1000000}"
-        store[ck] = {"site_key": sk, "query": text, "posts": posts}
+        ck = _stable_key("v", f"{sk}:{text.lower()}")
+        _put_cache(context, "wl_results", ck, {"site_key": sk, "query": text, "posts": posts})
         await status.edit_text(
             f"<blockquote>🌐 <b>{html.escape(_site_label(sk))}</b>\n"
             f"Keyword: <code>{html.escape(text)}</code>\n"
@@ -576,6 +709,9 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
 
     if data.startswith("wl:smenu:"):
         sk = data.split(":", 2)[2]
+        if sk not in WATCHLIST_SITES:
+            await query.answer("Unknown site", show_alert=True)
+            return
         await query.answer()
         await query.message.edit_text(
             f"<blockquote>🔎 <b>{html.escape(_site_label(sk))} Search</b>\nChoose what you want to search:</blockquote>",
@@ -586,6 +722,9 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
 
     if data.startswith("wl:smod:"):
         sk = data.split(":", 2)[2]
+        if sk not in WATCHLIST_SITES:
+            await query.answer("Unknown site", show_alert=True)
+            return
         context.user_data["awaiting_watch"] = {"kind": "search_model", "site_key": sk}
         await query.answer()
         await query.message.edit_text(
@@ -597,6 +736,9 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
 
     if data.startswith("wl:svid:"):
         sk = data.split(":", 2)[2]
+        if sk not in WATCHLIST_SITES:
+            await query.answer("Unknown site", show_alert=True)
+            return
         context.user_data["awaiting_watch"] = {"kind": "search_videos", "site_key": sk}
         await query.answer()
         await query.message.edit_text(
@@ -607,7 +749,11 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         return
 
     if data.startswith("wl:send:"):
-        _, _, ck, raw_n = data.split(":", 3)
+        parts = data.split(":", 3)
+        if len(parts) != 4:
+            await query.answer("Invalid request", show_alert=True)
+            return
+        ck, raw_n = parts[2], parts[3]
         entry = (context.bot_data.get("wl_results") or {}).get(ck)
         if not entry:
             await query.answer("Search expired — please search again", show_alert=True)
@@ -619,6 +765,9 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
                 f"<blockquote>🔢 Send how many videos to fetch (1–{len(entry['posts'])}):</blockquote>",
                 parse_mode=ParseMode.HTML,
             )
+            return
+        if not raw_n.isdigit() or int(raw_n) <= 0:
+            await query.answer("Invalid count", show_alert=True)
             return
         n = min(int(raw_n), len(entry["posts"]))
         selected = entry["posts"][:n]
@@ -636,6 +785,9 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
 
     if data.startswith("wl:url:"):
         sk = data.split(":", 2)[2]
+        if sk not in WATCHLIST_SITES:
+            await query.answer("Unknown site", show_alert=True)
+            return
         context.user_data["awaiting_watch"] = {"kind": "url", "site_key": sk}
         await query.answer()
         await query.message.edit_text(
@@ -696,6 +848,9 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
 
     if data.startswith("wl:list:"):
         scope_sk = data.split(":", 2)[2]
+        if scope_sk != "all" and scope_sk not in WATCHLIST_SITES:
+            await query.answer("Unknown site", show_alert=True)
+            return
         await query.answer()
         await _show_following_rich(query.message.chat_id, context, scope_sk)
         return
@@ -720,6 +875,9 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
 
     if data.startswith("wl:del:"):
         parts = data.split(":")
+        if len(parts) < 3:
+            await query.answer("Invalid request", show_alert=True)
+            return
         wid = parts[2]
         scope_sk = parts[3] if len(parts) > 3 else "all"
         removed = remove_watchlist_item(wid)
