@@ -359,11 +359,18 @@ async def download_direct_stream(
     clean_headers = sanitize_headers(headers)
 
     # Build the common request headers once — used by all three fallback tiers below
+    parsed_u = urlparse(url)
+    is_erome_cdn = (parsed_u.hostname or "").lower().endswith(".erome.com") or (parsed_u.hostname or "").lower() == "erome.com"
     req_headers = {"User-Agent": DEFAULT_USER_AGENT}
     req_headers.update(clean_headers)
-    if "Referer" not in req_headers:
-        parsed_u = urlparse(url)
+    if is_erome_cdn:
+        # Erome CDN requires exact www.erome.com Referer and throttles aggressive 16x connections
+        req_headers.setdefault("Referer", "https://www.erome.com/")
+        req_headers.setdefault("Origin", "https://www.erome.com")
+    elif "Referer" not in req_headers:
         req_headers["Referer"] = f"{parsed_u.scheme}://{parsed_u.netloc}/"
+
+    eff_conns = min(ARIA2_CONNECTIONS, 4) if is_erome_cdn else ARIA2_CONNECTIONS
 
     # 1. Accelerated parallel download via persistent aria2c RPC daemon (or subprocess fallback if RPC unavailable)
     if shutil.which("aria2c"):
@@ -372,10 +379,10 @@ async def download_direct_stream(
             rpc_success = await aria2_manager.download_via_rpc(
                 url=url,
                 target_path=target_path,
-                headers=clean_headers,
+                headers=req_headers,
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
-                connections=ARIA2_CONNECTIONS
+                connections=eff_conns
             )
             if rpc_success:
                 _validate_downloaded_file(target_path)
@@ -395,10 +402,10 @@ async def download_direct_stream(
                 success = await _download_via_aria2(
                     url=url,
                     target_path=target_path,
-                    headers=clean_headers,
+                    headers=req_headers,
                     progress_callback=progress_callback,
                     cancel_event=cancel_event,
-                    connections=ARIA2_CONNECTIONS
+                    connections=eff_conns
                 )
                 if success:
                     _validate_downloaded_file(target_path)

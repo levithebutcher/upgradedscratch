@@ -91,12 +91,18 @@ async def _extract_media_link_inner(url: str, parsed, netloc: str, clean_path: s
             if clean_path.endswith(ext):
                 is_m3u8 = clean_path.endswith(".m3u8")
                 title = url.split("/")[-1].split("?")[0]
+                headers = {}
+                if netloc == "erome.com" or netloc.endswith(".erome.com"):
+                    headers = {
+                        "Referer": "https://www.erome.com/",
+                        "Origin": "https://www.erome.com",
+                    }
                 logger.info(f"Direct media link recognized: {title}")
                 return {
                     "type": "m3u8" if is_m3u8 else "direct",
                     "url": url,
                     "title": title,
-                    "headers": {}
+                    "headers": headers,
                 }
 
     # 2. Try yt-dlp (single streams OR auto-highest-quality DASH merge)

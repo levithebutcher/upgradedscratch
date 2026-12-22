@@ -381,6 +381,7 @@ DEFAULT_PRIORITY = [
     "xvideotube",
     "leakedzone",
     "thotplay",
+    "erome",
     "embed",
     "direct_mp4",
 ]

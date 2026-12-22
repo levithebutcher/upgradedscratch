@@ -41,6 +41,7 @@ from dropmms_scraper import (
     is_forum_url,
     is_topic_url,
 )
+from erome_adapter import get_erome_post_details, is_erome_album_url
 from scraper_common import has_post_actionable_content
 from site_router import (
     detect_site_key,
@@ -290,7 +291,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_direct_watchlist_url(update, context, url, watchlist_sk)
         return
 
-    if not is_valid_any_site_url(url):
+    is_erome_post = is_erome_album_url(url)
+    if not is_erome_post and not is_valid_any_site_url(url):
         domains_str = ", ".join(ALL_SITE_DOMAINS[:4]) + ", ..."
         await message.reply_text(
             f"<blockquote>❌ Unsupported domain. Supported: <code>{html.escape(domains_str)}</code></blockquote>",
@@ -301,7 +303,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = message.chat_id
     settings = get_user_settings(user.id)
     mode = settings["mode"]
-    priority = settings["priority"]
+    priority = list(settings["priority"])
+    if is_erome_post and "erome" not in priority:
+        priority.append("erome")
     reply_to = (
         message.message_id
         if update.effective_chat and update.effective_chat.type != ChatType.PRIVATE
@@ -309,13 +313,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     is_any_topic = (
-        is_topic_url(url)
+        is_erome_post
+        or is_topic_url(url)
         or is_videmms_topic_url(url)
         or is_mmstown_topic_url(url)
         or is_mmsbee_post_url(url)
         or is_next_post_url(url)
         or is_wp_stream_post_url(url)
     )
+    _fetch_single_post = get_erome_post_details if is_erome_post else get_post_details_for_site
     is_any_forum = (
         is_forum_url(url)
         or is_mmstown_forum_url(url)
@@ -362,7 +368,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode=ParseMode.HTML,
                     reply_markup=build_stop_keyboard(),
                 )
-                details = await asyncio.to_thread(get_post_details_for_site, url, priority=priority)
+                details = await asyncio.to_thread(_fetch_single_post, url, priority=priority)
                 topic_title = details.get("title") or url
                 update_manual_status(chat_id, source=topic_title, post_title=topic_title)
                 if is_direct_busy() or is_polling_pending():
@@ -439,7 +445,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "<blockquote>⏳ Extracting links...</blockquote>",
                 parse_mode=ParseMode.HTML,
             )
-            details = await asyncio.to_thread(get_post_details_for_site, url, priority=priority)
+            details = await asyncio.to_thread(_fetch_single_post, url, priority=priority)
             if not has_post_actionable_content(details):
                 logger.info(f"Ignoring single post without supported links: {url}")
                 await delete_message_safe(status_msg)

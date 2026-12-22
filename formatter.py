@@ -297,6 +297,7 @@ def _provider_display_name(provider_key: str) -> str:
         "abstream": "📺 ABStream",
         "uqload": "⚡ Uqload",
         "thotplay": "🎀 Thotplay",
+        "erome": "🔥 Erome",
         "xvideotube": "🎬 X-Video.tube",
         "leakedzone": "💧 LeakedZone",
         "embed": "🌐 Embed Stream",

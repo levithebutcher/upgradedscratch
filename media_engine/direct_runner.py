@@ -107,6 +107,7 @@ _PLATFORM_HOST_MAP = (
     ("leakedzone", "LeakedZone"),
     ("ripcams", "RipCams"),
     ("thotchicks", "ThotChicks"),
+    ("erome", "Erome"),
 )
 
 
