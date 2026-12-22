@@ -97,6 +97,8 @@ from search_handlers import (
     try_handle_search_text,
 )
 from extra_sites_test import cmd_testsite, handle_testsite_callback
+from state_backup import restore_state_from_pinned
+from watchlist_handlers import cmd_watch, handle_watchlist_callback
 from media_engine.aria2_manager import aria2_manager
 from media_engine.mtproto_uploader import close_mtproto_client
 from media_engine.staging import clean_stale_direct_jobs
@@ -541,6 +543,7 @@ async def post_init(app: Application) -> None:
             BotCommand("start", "Welcome guide"),
             BotCommand("forums", "Browse video forums & filters"),
             BotCommand("search", "Advanced whole-site & multi-forum search"),
+            BotCommand("watch", "Model/creator watchlist"),
             BotCommand("settings", "Mode, priority & polling settings"),
             BotCommand("status", "View settings & polling status"),
             BotCommand("stop", "Stop active scraping"),
@@ -550,9 +553,16 @@ async def post_init(app: Application) -> None:
 
     if not has_sent_posts_file():
         try:
-            await asyncio.to_thread(mark_existing_posts_as_sent, 20)
+            restored = await restore_state_from_pinned(app.bot)
+            if not restored:
+                await asyncio.to_thread(mark_existing_posts_as_sent, 20)
         except Exception as e:
-            logger.warning(f"Could not mark existing posts: {e}")
+            logger.warning(f"Could not restore/mark existing posts: {e}")
+    else:
+        try:
+            await restore_state_from_pinned(app.bot)
+        except Exception as e:
+            logger.debug(f"Pinned state merge skipped: {e}")
 
     synced_target = sync_env_polling_target(ENV_POLL_TARGET_CHAT_ID)
     if synced_target:
@@ -646,11 +656,13 @@ def main():
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("priority", cmd_priority))
     app.add_handler(CommandHandler("polling", cmd_polling))
+    app.add_handler(CommandHandler("watch", cmd_watch))
     app.add_handler(CommandHandler("testsite", cmd_testsite))
 
     # Inline button callbacks (settings, advanced search, testsite sandbox, then forum/filter)
     app.add_handler(CallbackQueryHandler(handle_settings_callback, pattern=r"^stg:"))
     app.add_handler(CallbackQueryHandler(handle_search_callback, pattern=r"^srch:"))
+    app.add_handler(CallbackQueryHandler(handle_watchlist_callback, pattern=r"^wl:"))
     app.add_handler(CallbackQueryHandler(handle_testsite_callback, pattern=r"^ts:"))
     app.add_handler(CallbackQueryHandler(handle_forum_callback))
 

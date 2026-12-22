@@ -600,6 +600,7 @@ def _default_polling_state() -> dict:
         "last_dups_skipped": 0,
         "last_error_videmms": "",
         "site_enabled": {},
+        "backup_msg_id": 0,
     }
 
 
@@ -679,6 +680,10 @@ def _normalize_polling_dict(polling) -> dict:
             if isinstance(sk, str) and sk.strip():
                 site_enabled[sk.strip().lower()] = bool(sv)
     base["site_enabled"] = site_enabled
+    try:
+        base["backup_msg_id"] = int(polling.get("backup_msg_id", 0) or 0)
+    except (ValueError, TypeError):
+        base["backup_msg_id"] = 0
     return base
 
 
@@ -725,6 +730,189 @@ def get_site_poll_stats(state: dict | None, site_key: str) -> dict:
         "last_dups_skipped": 0,
         "last_error": "",
     }
+
+
+def set_state_backup_meta(*, msg_id: int) -> None:
+    """Persist pinned state backup message ID inside bot_state.json."""
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        polling = _normalize_polling_dict(state.get("polling"))
+        polling["backup_msg_id"] = int(msg_id or 0)
+        state["polling"] = polling
+        _save_json(BOT_STATE_FILE, state)
+
+
+def get_watchlist() -> list[dict]:
+    """Return list of saved watchlist items ({id, site_key, url, label, type, added_at})."""
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        items = state.get("watchlist")
+        if not isinstance(items, list):
+            return []
+        out: list[dict] = []
+        for it in items:
+            if isinstance(it, dict) and it.get("url") and it.get("site_key"):
+                out.append({
+                    "id": str(it.get("id") or ""),
+                    "site_key": str(it["site_key"]).strip().lower(),
+                    "url": str(it["url"]).strip(),
+                    "label": str(it.get("label") or it["url"]).strip(),
+                    "type": str(it.get("type") or "model").strip().lower(),
+                    "added_at": str(it.get("added_at") or ""),
+                })
+        return out
+
+
+def add_watchlist_item(site_key: str, url: str, label: str = "", item_type: str = "model") -> bool:
+    """Add a model/forum URL to the watchlist (idempotent). Returns True if newly added."""
+    import hashlib
+    sk = str(site_key or "").strip().lower()
+    u = str(url or "").strip()
+    if not sk or not u:
+        return False
+    wid = hashlib.md5(f"{sk}:{u.lower()}".encode("utf-8")).hexdigest()[:10]
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        items = state.get("watchlist")
+        if not isinstance(items, list):
+            items = []
+        for it in items:
+            if isinstance(it, dict) and (it.get("id") == wid or str(it.get("url") or "").strip().lower() == u.lower()):
+                return False
+        items.append({
+            "id": wid,
+            "site_key": sk,
+            "url": u,
+            "label": (label or u).strip()[:60],
+            "type": item_type or "model",
+            "added_at": datetime.now(timezone.utc).isoformat(),
+        })
+        state["watchlist"] = items
+        _save_json(BOT_STATE_FILE, state)
+    return True
+
+
+def remove_watchlist_item(item_id_or_url: str) -> bool:
+    """Remove a watchlist item by short ID or exact URL. Returns True if removed."""
+    target = str(item_id_or_url or "").strip().lower()
+    if not target:
+        return False
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        items = state.get("watchlist")
+        if not isinstance(items, list):
+            return False
+        new_items = [
+            it for it in items
+            if isinstance(it, dict)
+            and str(it.get("id") or "").lower() != target
+            and str(it.get("url") or "").strip().lower() != target
+        ]
+        if len(new_items) == len(items):
+            return False
+        state["watchlist"] = new_items
+        _save_json(BOT_STATE_FILE, state)
+    return True
+
+
+def export_backup_state(*, max_sent: int = 120) -> dict:
+    """Export compact state snapshot for Telegram pinned-message backup."""
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        polling = _normalize_polling_dict(state.get("polling"))
+        wl = state.get("watchlist") if isinstance(state.get("watchlist"), list) else []
+        sent_raw = _load_json(SENT_POSTS_FILE, [])
+        if isinstance(sent_raw, list):
+            sent_list = [str(x) for x in sent_raw[-max_sent:]]
+        elif isinstance(sent_raw, dict):
+            sent_list = [str(k) for k in list(sent_raw.keys())[-max_sent:]]
+        else:
+            sent_list = []
+        return {
+            "v": 1,
+            "en": bool(polling.get("enabled", False)),
+            "cid": str(polling.get("chat_id") or ""),
+            "sc": str(polling.get("scope") or POLL_SCOPE),
+            "se": dict(polling.get("site_enabled") or {}),
+            "wl": [
+                {
+                    "id": str(it.get("id") or ""),
+                    "s": str(it.get("site_key") or ""),
+                    "u": str(it.get("url") or ""),
+                    "l": str(it.get("label") or "")[:50],
+                    "t": str(it.get("type") or "model"),
+                }
+                for it in wl
+                if isinstance(it, dict) and it.get("url") and it.get("site_key")
+            ],
+            "sent": sent_list,
+        }
+
+
+def import_backup_state(data: dict) -> int:
+    """Merge backup snapshot into local JSON files (never wipes newer local entries)."""
+    if not isinstance(data, dict):
+        return 0
+    merged = 0
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        polling = _normalize_polling_dict(state.get("polling"))
+        if not polling.get("chat_id") and data.get("cid"):
+            polling["chat_id"] = str(data["cid"])
+            merged += 1
+        if not polling.get("enabled") and data.get("en"):
+            polling["enabled"] = True
+            merged += 1
+        if data.get("sc") in ("site", "single") and not state.get("polling"):
+            polling["scope"] = str(data["sc"])
+        if isinstance(data.get("se"), dict):
+            se = dict(polling.get("site_enabled") or {})
+            for sk, sv in data["se"].items():
+                if sk not in se:
+                    se[str(sk).lower()] = bool(sv)
+                    merged += 1
+            polling["site_enabled"] = se
+        state["polling"] = polling
+
+        wl = state.get("watchlist")
+        if not isinstance(wl, list):
+            wl = []
+        existing_urls = {str(it.get("url") or "").strip().lower() for it in wl if isinstance(it, dict)}
+        for raw_it in (data.get("wl") or []):
+            if not isinstance(raw_it, dict) or not raw_it.get("u") or not raw_it.get("s"):
+                continue
+            u = str(raw_it["u"]).strip()
+            if u.lower() in existing_urls:
+                continue
+            wl.append({
+                "id": str(raw_it.get("id") or ""),
+                "site_key": str(raw_it["s"]).strip().lower(),
+                "url": u,
+                "label": str(raw_it.get("l") or u).strip()[:60],
+                "type": str(raw_it.get("t") or "model"),
+                "added_at": datetime.now(timezone.utc).isoformat(),
+            })
+            existing_urls.add(u.lower())
+            merged += 1
+        state["watchlist"] = wl
+        _save_json(BOT_STATE_FILE, state)
+
+        sent_keys = data.get("sent")
+        if isinstance(sent_keys, list) and sent_keys:
+            sent_raw = _load_json(SENT_POSTS_FILE, [])
+            if isinstance(sent_raw, list):
+                sset = set(str(x) for x in sent_raw)
+                added = 0
+                for k in sent_keys:
+                    ks = str(k)
+                    if ks and ks not in sset:
+                        sent_raw.append(ks)
+                        sset.add(ks)
+                        added += 1
+                if added:
+                    _save_json(SENT_POSTS_FILE, sent_raw)
+                    merged += added
+    return merged
 
 
 def is_site_polling_enabled(site_key: str, state: dict | None = None) -> bool:

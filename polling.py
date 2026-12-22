@@ -1142,6 +1142,16 @@ async def poll_new_posts(context) -> None:
                 site_results,
                 run_start=run_start,
             )
+            try:
+                from watchlist_handlers import poll_watchlist
+                await poll_watchlist(bot, target_chat_id)
+            except Exception as wl_err:
+                logger.debug(f"Watchlist poll error: {wl_err}")
+            try:
+                from state_backup import sync_state_to_pinned
+                await sync_state_to_pinned(bot)
+            except Exception as bk_err:
+                logger.debug(f"Pinned state backup error: {bk_err}")
     finally:
         finish_poll_runtime()
         _poll_running = False
