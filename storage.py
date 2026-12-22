@@ -625,6 +625,7 @@ _WL_NOISE_TOKENS = {
     "1080p", "720p", "480p", "360p", "4k", "watch", "free", "full", "new",
     "aka", "porn", "sex", "tape", "sextape", "clip", "clips", "mp4", "online",
     "viral", "exclusive", "premium", "ppv", "official", "real", "raw",
+    "leakedzone", "ripcams", "thotchicks", "hornysapiens", "viralxxxporn", "xvideo",
     "in", "on", "at", "of", "to", "for", "and", "the", "a", "an", "with", "her", "his", "my",
 }
 _KVS_VID_ID_RE = re.compile(r"/videos?/(\d+)(?:/|$)", re.I)
@@ -695,10 +696,12 @@ def is_watchlist_duplicate(
     *,
     model_name: str = "",
     duration_s: int = 0,
+    extra_ids: set[str] | None = None,
+    extra_entries: list[dict] | None = None,
 ) -> str | None:
     """
-    Check isolated watchlist_fingerprints.json.
-    Returns matched layer name ('media_id' | 'title' | 'duration+title') or None.
+    Check isolated watchlist_fingerprints.json (+ optional in-memory batch seen sets).
+    Returns matched layer name ('media_id' | 'title' | 'duration' | 'duration+title') or None.
     """
     from difflib import SequenceMatcher
     mid = extract_wl_media_id(site_key, url)
@@ -707,31 +710,46 @@ def is_watchlist_duplicate(
     t_tokens = set(norm_t.split())
     dur = int(duration_s or 0)
 
+    def _match_entry(e: dict) -> str | None:
+        if not isinstance(e, dict):
+            return None
+        et = str(e.get("t") or "")
+        em = str(e.get("m") or "")
+        ed = int(e.get("d") or 0)
+        if norm_t and et and len(norm_t) >= 10 and len(et) >= 10:
+            if norm_t == et or SequenceMatcher(None, norm_t, et).ratio() >= 0.85:
+                return "title"
+        if dur > 0 and ed > 0 and norm_m and em == norm_m and abs(dur - ed) <= 2:
+            # Long videos (>=3m) with identical duration for the same model are duplicates
+            # even when another site rewrote the SEO title completely (e.g. 1894s x3).
+            if dur >= 180:
+                return "duration"
+            if t_tokens:
+                e_tokens = set(et.split())
+                if e_tokens:
+                    overlap = len(t_tokens & e_tokens) / max(1, min(len(t_tokens), len(e_tokens)))
+                    if overlap >= 0.50:
+                        return "duration+title"
+        return None
+
+    # Check in-memory batch items first (catches duplicates arriving in the SAME poll cycle)
+    if mid and extra_ids and mid in extra_ids:
+        return "media_id"
+    if extra_entries:
+        for e in extra_entries:
+            hit = _match_entry(e)
+            if hit:
+                return hit
+
     with _lock:
         fp = _load_wl_fingerprints_unlocked()
-        # Layer 0: exact / shared KVS media ID
         if mid and mid in fp["ids"]:
             return "media_id"
-        # Layer 1 & Layer 2
         if norm_t or (dur > 0 and norm_m):
             for e in fp["entries"]:
-                if not isinstance(e, dict):
-                    continue
-                et = str(e.get("t") or "")
-                em = str(e.get("m") or "")
-                ed = int(e.get("d") or 0)
-                if norm_t and et and len(norm_t) >= 10 and len(et) >= 10:
-                    if norm_t == et:
-                        return "title"
-                    if SequenceMatcher(None, norm_t, et).ratio() >= 0.85:
-                        return "title"
-                if dur > 0 and ed > 0 and norm_m and em == norm_m and abs(dur - ed) <= 2:
-                    if t_tokens:
-                        e_tokens = set(et.split())
-                        if e_tokens:
-                            overlap = len(t_tokens & e_tokens) / max(1, min(len(t_tokens), len(e_tokens)))
-                            if overlap >= 0.50:
-                                return "duration+title"
+                hit = _match_entry(e)
+                if hit:
+                    return hit
     return None
 
 

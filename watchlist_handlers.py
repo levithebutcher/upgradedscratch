@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import html
 import logging
+import re
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
@@ -29,11 +30,13 @@ from media_engine.direct_runner import run_direct_job
 from rich_messages import format_watchlist_rich_markdown, send_rich_message_safe
 from storage import (
     add_watchlist_item,
+    extract_wl_media_id,
     get_user_settings,
     get_watchlist,
     is_post_sent,
     is_watchlist_duplicate,
     mark_post_sent,
+    normalize_wl_title,
     record_watchlist_fingerprint,
     remove_watchlist_item,
 )
@@ -208,6 +211,9 @@ async def _deliver_watchlist_posts(
     fallback_links: list[dict] = []
     done_urls: set[str] = set()
     dups_skipped = 0
+    batch_ids: set[str] = set()
+    batch_entries: list[dict] = []
+    norm_m = re.sub(r"[^a-z0-9]+", "", str(model_name or "").lower())
 
     for p in posts:
         sk_eff = site_key or detect_watchlist_site_key(p["url"]) or ""
@@ -220,13 +226,16 @@ async def _deliver_watchlist_posts(
                 p.get("dt_ist"),
             )
             dur_s = int(det.get("duration_s") or 0)
+            eff_title = det.get("title") or p.get("title") or ""
             if is_polling:
                 dup_layer = is_watchlist_duplicate(
                     sk_eff,
                     p["url"],
-                    det.get("title") or p.get("title") or "",
+                    eff_title,
                     model_name=model_name,
                     duration_s=dur_s,
+                    extra_ids=batch_ids,
+                    extra_entries=batch_entries,
                 )
                 if dup_layer:
                     dups_skipped += 1
@@ -235,9 +244,15 @@ async def _deliver_watchlist_posts(
                         "Watchlist [%s]: skipped dup (%s) '%s'",
                         sk_eff,
                         dup_layer,
-                        (det.get("title") or p.get("title") or "")[:80],
+                        eff_title[:80],
                     )
                     continue
+                mid = extract_wl_media_id(sk_eff, p["url"])
+                if mid:
+                    batch_ids.add(mid)
+                norm_t = normalize_wl_title(eff_title, model_name)
+                if norm_t or dur_s > 0:
+                    batch_entries.append({"t": norm_t[:140], "m": norm_m[:40], "d": dur_s})
             det["_wl_orig_url"] = p["url"]
             det["_wl_site_key"] = sk_eff
             det["_wl_model_name"] = model_name
@@ -312,9 +327,8 @@ async def _deliver_watchlist_posts(
                     status_msg=status_msg,
                     reply_markup=build_stop_keyboard(),
                     cancel_check=cancel_fn,
+                    # Only record delivered posts — never block skipped/failed downloads permanently.
                     on_post_done=_mark_cb,
-                    on_post_skip=_mark_cb,
-                    on_post_ignore=_mark_cb,
                     message_thread_id=message_thread_id,
                 )
 
@@ -526,7 +540,7 @@ async def poll_watchlist(
         murl = it["url"]
         mlabel = it["label"]
         try:
-            posts = await asyncio.to_thread(get_watchlist_model_posts, sk, murl, 6)
+            posts = await asyncio.to_thread(get_watchlist_model_posts, sk, murl, 12)
         except Exception as e:
             logger.debug(f"Watchlist fetch failed ({sk} {mlabel}): {e}")
             continue
@@ -931,8 +945,26 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         if not entry:
             await query.answer("Expired — try again", show_alert=True)
             return
-        added = add_watchlist_item(entry["site_key"], entry["url"], label=entry["label"])
-        await query.answer(f"Following {entry['label']}" if added else "Already following")
+        sk = entry["site_key"]
+        added = add_watchlist_item(sk, entry["url"], label=entry["label"])
+        if not added:
+            await query.answer("Already following")
+            return
+        # Mark existing videos as baseline so polling only sends FUTURE new uploads.
+        baseline_cnt = 0
+        try:
+            existing = await asyncio.to_thread(get_watchlist_model_posts, sk, entry["url"], 12)
+            for p in existing:
+                mark_post_sent(f"wl:{sk}:{p['url']}")
+                baseline_cnt += 1
+        except Exception as e:
+            logger.debug(f"Watchlist baseline seed failed ({sk} {entry['label']}): {e}")
+        await query.answer(
+            f"Following {entry['label']} (baseline: {baseline_cnt} skipped)"
+            if baseline_cnt
+            else f"Following {entry['label']}",
+            show_alert=True,
+        )
         return
 
     if data.startswith("wl:mf:"):
