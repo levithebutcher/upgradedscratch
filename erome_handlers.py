@@ -731,18 +731,30 @@ async def send_erome_resume_prompts(bot) -> None:
             InlineKeyboardButton(f"▶️ Resume All ({len(jobs)})", callback_data="er:resall"),
             InlineKeyboardButton("🗑 Discard", callback_data="er:resdrop"),
         ]])
+        msg_txt = (
+            f"<blockquote>🔄 <b>Interrupted Erome Jobs Found ({len(jobs)})</b>\n"
+            f"• {', '.join(labels)}{extra}</blockquote>"
+        )
         try:
             await bot.send_message(
                 cid,
-                (
-                    f"<blockquote>🔄 <b>Interrupted Erome Jobs Found ({len(jobs)})</b>\n"
-                    f"• {', '.join(labels)}{extra}</blockquote>"
-                ),
+                msg_txt,
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb,
             )
         except Exception as e:
-            logger.warning(f"Could not send Erome resume prompt to {cid}: {e}")
+            retry_s = getattr(e, "retry_after", None)
+            if retry_s:
+                logger.warning(f"Erome resume prompt for {cid} hit FloodWait ({retry_s}s); scheduling background retry.")
+                async def _delayed_resume(c=cid, t=msg_txt, k=kb, wait_s=float(retry_s)):
+                    try:
+                        await asyncio.sleep(wait_s + 2.0)
+                        await send_message_safe(bot, c, t, parse_mode=ParseMode.HTML, reply_markup=k)
+                    except Exception as ex:
+                        logger.warning(f"Delayed Erome resume prompt failed for {c}: {ex}")
+                asyncio.create_task(_delayed_resume())
+            else:
+                logger.warning(f"Could not send Erome resume prompt to {cid}: {e}")
 
 
 async def _deliver_erome_albums(
