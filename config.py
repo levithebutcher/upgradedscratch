@@ -422,6 +422,7 @@ DATA_DIR = os.environ.get("DATA_DIR", "").strip()   # Khali = current folder
 
 SENT_POSTS_FILE = "sent_posts.json"
 SENT_FINGERPRINTS_FILE = "sent_fingerprints.json"
+WATCHLIST_FINGERPRINTS_FILE = "watchlist_fingerprints.json"
 USER_SETTINGS_FILE = "user_settings.json"
 BOT_STATE_FILE = "bot_state.json"
 

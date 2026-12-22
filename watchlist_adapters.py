@@ -14,6 +14,7 @@
 #   - Full post_details extraction for Mode 1 & Mode 2 delivery
 # ---------------------------------------------------------------
 
+import json
 import logging
 import re
 from urllib.parse import quote_plus, urljoin, urlparse
@@ -22,6 +23,7 @@ from bs4 import BeautifulSoup
 
 from config import DEFAULT_PRIORITY
 import scraper_common as _base
+from time_filters import parse_iso_to_ist
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +119,100 @@ _SKIP_SLUGS = {
 }
 
 _MP4_M3U8_RE = re.compile(r'https?://[^\s"\'<>\\)]+\.(?:mp4|m3u8)(?:\?[^\s"\'<>\\)]*)?', re.I)
+_ISO_DUR_RE = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$", re.I)
+
+
+def _parse_duration_seconds(raw) -> int:
+    """Parse ISO 8601 duration (PT12M4S), MM:SS / HH:MM:SS, or numeric seconds into int."""
+    if raw is None:
+        return 0
+    s = str(raw).strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        return int(s)
+    m = _ISO_DUR_RE.fullmatch(s)
+    if m:
+        days = int(m.group(1) or 0)
+        hrs = int(m.group(2) or 0)
+        mins = int(m.group(3) or 0)
+        secs = int(float(m.group(4) or 0))
+        return days * 86400 + hrs * 3600 + mins * 60 + secs
+    if ":" in s:
+        parts = s.split(":")
+        if all(p.isdigit() for p in parts):
+            vals = [int(p) for p in parts]
+            if len(vals) == 2:
+                return vals[0] * 60 + vals[1]
+            if len(vals) == 3:
+                return vals[0] * 3600 + vals[1] * 60 + vals[2]
+    return 0
+
+
+def _extract_ld_meta(soup: BeautifulSoup) -> tuple[object | None, int]:
+    """Extract (dt_ist, duration_s) from JSON-LD scripts (@graph aware)."""
+    def _walk(obj):
+        if isinstance(obj, dict):
+            yield obj
+            g = obj.get("@graph")
+            if isinstance(g, list):
+                for it in g:
+                    yield from _walk(it)
+        elif isinstance(obj, list):
+            for it in obj:
+                yield from _walk(it)
+
+    dt_val = None
+    dur_val = 0
+    for sc in soup.select('script[type="application/ld+json"]'):
+        raw = sc.string or sc.get_text() or ""
+        if not raw.strip():
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        for node in _walk(data):
+            if dt_val is None:
+                for k in ("uploadDate", "datePublished", "dateCreated"):
+                    v = node.get(k)
+                    if isinstance(v, str) and v.strip():
+                        parsed = parse_iso_to_ist(v.strip())
+                        if parsed is not None:
+                            dt_val = parsed
+                            break
+            if dur_val <= 0 and node.get("duration"):
+                dur_val = _parse_duration_seconds(node.get("duration"))
+            if dt_val is not None and dur_val > 0:
+                return dt_val, dur_val
+    return dt_val, dur_val
+
+
+def _extract_post_datetime_and_duration(soup: BeautifulSoup) -> tuple[object | None, int]:
+    """Extract upload dt_ist and duration_s from meta tags, JSON-LD, and <time>."""
+    dt_val = None
+    dur_val = 0
+    meta_pub = soup.select_one(
+        'meta[property="article:published_time"], '
+        'meta[itemprop="uploadDate"], '
+        'meta[property="video:release_date"]'
+    )
+    if meta_pub and meta_pub.get("content"):
+        dt_val = parse_iso_to_ist(str(meta_pub["content"]).strip())
+    meta_dur = soup.select_one('meta[itemprop="duration"], meta[property="video:duration"]')
+    if meta_dur and meta_dur.get("content"):
+        dur_val = _parse_duration_seconds(meta_dur["content"])
+    if dt_val is None or dur_val <= 0:
+        ld_dt, ld_dur = _extract_ld_meta(soup)
+        if dt_val is None:
+            dt_val = ld_dt
+        if dur_val <= 0:
+            dur_val = ld_dur
+    if dt_val is None:
+        t_el = soup.select_one("time[datetime]")
+        if t_el and t_el.get("datetime"):
+            dt_val = parse_iso_to_ist(str(t_el["datetime"]).strip())
+    return dt_val, dur_val
 
 
 def detect_watchlist_site_key(url: str) -> str | None:
@@ -342,6 +438,9 @@ def get_watchlist_post_details(
     title = " ".join(h1.get_text(" ", strip=True).split()) if h1 else _base._extract_title(soup)
     title = (title or "Video")[:140]
 
+    parsed_dt, duration_s = _extract_post_datetime_and_duration(soup)
+    final_dt = dt_ist or parsed_dt
+
     thumb_cands: list[str] = []
     og = soup.select_one('meta[property="og:image"]')
     if og and og.get("content"):
@@ -390,7 +489,8 @@ def get_watchlist_post_details(
     base_payload = {
         "title": title,
         "forum_name": forum_name or meta.get("label", sk or "Watchlist"),
-        "dt_ist": dt_ist,
+        "dt_ist": final_dt,
+        "duration_s": duration_s,
         "thumbnail": thumb_cands[0] if thumb_cands else None,
         "thumbnail_candidates": thumb_cands,
         "post_url": resolved,
@@ -399,4 +499,6 @@ def get_watchlist_post_details(
         "comment_all_grouped": {},
         "related_topics": [],
     }
-    return _base._build_post_details_payload(base_payload, priority, forum_name, dt_ist)
+    out = _base._build_post_details_payload(base_payload, priority, forum_name, final_dt)
+    out["duration_s"] = duration_s
+    return out

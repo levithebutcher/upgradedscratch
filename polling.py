@@ -572,6 +572,9 @@ def _format_combined_poll_line(res: dict) -> str:
 
     if dups > 0:
         parts.append(f"<code>{dups}</code> dup skipped")
+    lo = int(res.get("link_only") or 0)
+    if lo > 0:
+        parts.append(f"<code>{lo}</code> link-only")
     return f"• {label}: " + " • ".join(parts)
 
 
@@ -1142,29 +1145,40 @@ async def poll_new_posts(context) -> None:
             site_results.append(res)
             if res.get("cancelled"):
                 break
-        if site_results and not any(r.get("cancelled") for r in site_results):
-            await _send_combined_poll_completion_notice(
-                bot,
-                target_chat_id,
-                site_results,
-                run_start=run_start,
-            )
         if watchlist_on and not any(r.get("cancelled") for r in site_results):
             wl_t0 = time.monotonic()
             wl_started_iso = now_ist().isoformat()
             logger.info("Polling [watchlist]: checking %d followed model(s)...", len(watchlist_items))
             try:
                 from watchlist_handlers import poll_watchlist
-                wl_sent = await poll_watchlist(bot, target_chat_id)
+                wl_res = await poll_watchlist(bot, target_chat_id, suppress_summary=True)
+                wl_sent = int(wl_res.get("sent_count") or 0)
+                wl_total = int(wl_res.get("total_found") or wl_sent)
+                wl_dups = int(wl_res.get("dups_skipped") or 0)
+                wl_links = int(wl_res.get("link_only") or 0)
                 wl_dur = time.monotonic() - wl_t0
-                logger.info("Polling [watchlist]: done (sent=%d, %.1fs).", int(wl_sent or 0), wl_dur)
+                logger.info(
+                    "Polling [watchlist]: done (sent=%d, dups=%d, links=%d, %.1fs).",
+                    wl_sent, wl_dups, wl_links, wl_dur,
+                )
                 record_poll_result(
                     status="ok",
                     poll_started_iso=wl_started_iso,
-                    new_count=int(wl_sent or 0),
+                    new_count=wl_sent,
                     duration_s=wl_dur,
+                    dups_skipped=wl_dups,
                     site_key="watchlist",
                 )
+                site_results.append({
+                    "site_key": "watchlist",
+                    "site_label": "Watchlist",
+                    "sent_count": wl_sent,
+                    "total_found": wl_total,
+                    "dups_skipped": wl_dups,
+                    "link_only": wl_links,
+                    "failed": False,
+                    "cancelled": False,
+                })
             except Exception as wl_err:
                 logger.warning(f"Polling [watchlist] error: {wl_err}")
                 record_poll_result(
@@ -1175,6 +1189,22 @@ async def poll_new_posts(context) -> None:
                     error=str(wl_err)[:180],
                     site_key="watchlist",
                 )
+                site_results.append({
+                    "site_key": "watchlist",
+                    "site_label": "Watchlist",
+                    "sent_count": 0,
+                    "total_found": 0,
+                    "dups_skipped": 0,
+                    "failed": True,
+                    "cancelled": False,
+                })
+        if site_results and not any(r.get("cancelled") for r in site_results):
+            await _send_combined_poll_completion_notice(
+                bot,
+                target_chat_id,
+                site_results,
+                run_start=run_start,
+            )
     finally:
         finish_poll_runtime()
         _poll_running = False

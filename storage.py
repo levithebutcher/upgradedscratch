@@ -22,6 +22,7 @@ from config import (
     DATA_DIR,
     SENT_POSTS_FILE,
     SENT_FINGERPRINTS_FILE,
+    WATCHLIST_FINGERPRINTS_FILE,
     USER_SETTINGS_FILE,
     BOT_STATE_FILE,
     DEFAULT_MODE,
@@ -608,6 +609,158 @@ def record_sent_fingerprint(title: str = "", urls: list[str] | None = None) -> N
             }
         else:
             _fp_cache = None
+
+
+# ===============================================================
+# ISOLATED WATCHLIST DEDUPLICATION (watchlist_fingerprints.json)
+# Completely separate from /forums sent_fingerprints.json
+#   Layer 0: exact / shared KVS video ID (e.g. kvs:578139)
+#   Layer 1: normalized title exact or >=85% fuzzy match (model name stripped)
+#   Layer 2: same model + duration within +/-2s + >=50% token overlap
+# ===============================================================
+
+_WL_FP_MAX_ENTRIES = 2000
+_WL_NOISE_TOKENS = {
+    "onlyfans", "leaked", "leak", "video", "videos", "hd", "fhd", "uhd",
+    "1080p", "720p", "480p", "360p", "4k", "watch", "free", "full", "new",
+    "aka", "porn", "sex", "tape", "sextape", "clip", "clips", "mp4", "online",
+    "viral", "exclusive", "premium", "ppv", "official", "real", "raw",
+    "in", "on", "at", "of", "to", "for", "and", "the", "a", "an", "with", "her", "his", "my",
+}
+_KVS_VID_ID_RE = re.compile(r"/videos?/(\d+)(?:/|$)", re.I)
+_LZ_VID_ID_RE = re.compile(r"/video/(\d+)(?:/|$)", re.I)
+_RC_VID_ID_RE = re.compile(r"/watch/(\d+)(?:/|$)", re.I)
+_WL_DATE_NOISE_RE = re.compile(r"\b(?:\d{2,4}[-_/.]\d{2}[-_/.]\d{2,4}|\d{8})\b")
+_wl_fp_cache: dict | None = None
+
+
+def _load_wl_fingerprints_unlocked() -> dict:
+    global _wl_fp_cache
+    if _wl_fp_cache is not None:
+        return _wl_fp_cache
+    data = _load_json(WATCHLIST_FINGERPRINTS_FILE, {})
+    if not isinstance(data, dict):
+        data = {}
+    ids = data.get("ids") if isinstance(data.get("ids"), list) else []
+    entries = data.get("entries") if isinstance(data.get("entries"), list) else []
+    _wl_fp_cache = {"ids": ids, "entries": entries}
+    return _wl_fp_cache
+
+
+def extract_wl_media_id(site_key: str, url: str) -> str:
+    """Extract canonical video ID token; shares 'kvs:<id>' across hornysapiens/viralxxxporn."""
+    sk = str(site_key or "").strip().lower()
+    path = ""
+    try:
+        path = urlparse(str(url or "")).path or ""
+    except Exception:
+        pass
+    if sk in ("hornysapiens", "viralxxxporn"):
+        m = _KVS_VID_ID_RE.search(path)
+        if m:
+            return f"kvs:{m.group(1)}"
+    elif sk == "xvideo":
+        m = _KVS_VID_ID_RE.search(path)
+        if m:
+            return f"xvideo:{m.group(1)}"
+    elif sk == "leakedzone":
+        m = _LZ_VID_ID_RE.search(path)
+        if m:
+            return f"leakedzone:{m.group(1)}"
+    elif sk == "ripcams":
+        m = _RC_VID_ID_RE.search(path)
+        if m:
+            return f"ripcams:{m.group(1)}"
+    return ""
+
+
+def normalize_wl_title(title: str, model_name: str = "") -> str:
+    """Normalize a watchlist video title, stripping noise words, dates, and model name tokens."""
+    raw = _WL_DATE_NOISE_RE.sub(" ", str(title or "").lower())
+    model_parts = [t for t in re.split(r"[^a-z0-9]+", str(model_name or "").lower()) if len(t) >= 2]
+    model_tokens = set(model_parts)
+    if len(model_parts) >= 2:
+        model_tokens.add("".join(model_parts))
+    tokens = [
+        t for t in re.split(r"[^a-z0-9]+", raw)
+        if len(t) >= 2 and t not in _WL_NOISE_TOKENS and t not in model_tokens
+    ]
+    return " ".join(tokens)
+
+
+def is_watchlist_duplicate(
+    site_key: str,
+    url: str,
+    title: str,
+    *,
+    model_name: str = "",
+    duration_s: int = 0,
+) -> str | None:
+    """
+    Check isolated watchlist_fingerprints.json.
+    Returns matched layer name ('media_id' | 'title' | 'duration+title') or None.
+    """
+    from difflib import SequenceMatcher
+    mid = extract_wl_media_id(site_key, url)
+    norm_t = normalize_wl_title(title, model_name)
+    norm_m = re.sub(r"[^a-z0-9]+", "", str(model_name or "").lower())
+    t_tokens = set(norm_t.split())
+    dur = int(duration_s or 0)
+
+    with _lock:
+        fp = _load_wl_fingerprints_unlocked()
+        # Layer 0: exact / shared KVS media ID
+        if mid and mid in fp["ids"]:
+            return "media_id"
+        # Layer 1 & Layer 2
+        if norm_t or (dur > 0 and norm_m):
+            for e in fp["entries"]:
+                if not isinstance(e, dict):
+                    continue
+                et = str(e.get("t") or "")
+                em = str(e.get("m") or "")
+                ed = int(e.get("d") or 0)
+                if norm_t and et and len(norm_t) >= 10 and len(et) >= 10:
+                    if norm_t == et:
+                        return "title"
+                    if SequenceMatcher(None, norm_t, et).ratio() >= 0.85:
+                        return "title"
+                if dur > 0 and ed > 0 and norm_m and em == norm_m and abs(dur - ed) <= 2:
+                    if t_tokens:
+                        e_tokens = set(et.split())
+                        if e_tokens:
+                            overlap = len(t_tokens & e_tokens) / max(1, min(len(t_tokens), len(e_tokens)))
+                            if overlap >= 0.50:
+                                return "duration+title"
+    return None
+
+
+def record_watchlist_fingerprint(
+    site_key: str,
+    url: str,
+    title: str,
+    *,
+    model_name: str = "",
+    duration_s: int = 0,
+) -> None:
+    """Persist a delivered watchlist video's fingerprint in watchlist_fingerprints.json."""
+    mid = extract_wl_media_id(site_key, url)
+    norm_t = normalize_wl_title(title, model_name)
+    norm_m = re.sub(r"[^a-z0-9]+", "", str(model_name or "").lower())
+    dur = int(duration_s or 0)
+    if not mid and not norm_t:
+        return
+    with _lock:
+        fp = _load_wl_fingerprints_unlocked()
+        if mid and mid not in fp["ids"]:
+            fp["ids"].append(mid)
+            if len(fp["ids"]) > _WL_FP_MAX_ENTRIES:
+                fp["ids"] = fp["ids"][-_WL_FP_MAX_ENTRIES:]
+        if norm_t:
+            fp["entries"].append({"t": norm_t[:140], "m": norm_m[:40], "d": dur})
+            if len(fp["entries"]) > _WL_FP_MAX_ENTRIES:
+                fp["entries"] = fp["entries"][-_WL_FP_MAX_ENTRIES:]
+        _save_json(WATCHLIST_FINGERPRINTS_FILE, fp)
 
 
 # ===============================================================

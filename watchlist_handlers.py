@@ -31,9 +31,10 @@ from storage import (
     add_watchlist_item,
     get_user_settings,
     get_watchlist,
-    is_duplicate_title,
     is_post_sent,
+    is_watchlist_duplicate,
     mark_post_sent,
+    record_watchlist_fingerprint,
     remove_watchlist_item,
 )
 from transfer_coordinator import (
@@ -169,19 +170,27 @@ async def _deliver_watchlist_posts(
     *,
     title: str,
     site_label: str,
+    site_key: str = "",
+    model_name: str = "",
     message_thread_id: int | None = None,
     is_polling: bool = False,
-) -> tuple[int, set[str]]:
+    suppress_summary: bool = False,
+) -> dict:
     """
     Deliver watchlist posts respecting user's saved Mode 1 (card) or Mode 2 (download+upload).
-    Returns (delivered_count, completed_urls_set) so callers only mark delivered items as sent.
+    - Videos go to `message_thread_id` (e.g. Models Watchlist topic 1066).
+    - Progress bar & final completion card go to General (thread=None) when inside POLL_FORUM_CHAT_ID.
+    - Isolated 3-layer Watchlist dedup (media_id -> title -> duration+title) runs before upload.
     """
+    empty_res = {"delivered": 0, "done_urls": set(), "dups_skipped": 0, "link_only": 0}
     if not posts:
-        return 0, set()
+        return empty_res
     settings = get_user_settings(user_id)
     mode = settings.get("mode", "link")
     priority = settings.get("priority") or ["streamtape", "streamfiles", "vidara", "lplaygo"]
-    tkw = {"message_thread_id": message_thread_id} if message_thread_id else {}
+    video_tkw = {"message_thread_id": message_thread_id} if message_thread_id else {}
+    in_forum_group = bool(POLL_FORUM_CHAT_ID and str(chat_id) == str(POLL_FORUM_CHAT_ID))
+    notif_tkw = {} if in_forum_group else video_tkw
 
     if mode == "direct" and not is_polling and isinstance(chat_id, int) and is_chat_busy(chat_id):
         try:
@@ -189,15 +198,19 @@ async def _deliver_watchlist_posts(
                 chat_id=chat_id,
                 text="<blockquote>⚠️ Another scrape/upload is already running in this chat. Use /stop first.</blockquote>",
                 parse_mode=ParseMode.HTML,
-                **tkw,
+                **notif_tkw,
             )
         except Exception:
             pass
-        return 0, set()
+        return empty_res
 
     details_list: list[dict] = []
     fallback_links: list[dict] = []
+    done_urls: set[str] = set()
+    dups_skipped = 0
+
     for p in posts:
+        sk_eff = site_key or detect_watchlist_site_key(p["url"]) or ""
         try:
             det = await asyncio.to_thread(
                 get_watchlist_post_details,
@@ -206,25 +219,65 @@ async def _deliver_watchlist_posts(
                 p.get("forum_name") or site_label,
                 p.get("dt_ist"),
             )
+            dur_s = int(det.get("duration_s") or 0)
+            if is_polling:
+                dup_layer = is_watchlist_duplicate(
+                    sk_eff,
+                    p["url"],
+                    det.get("title") or p.get("title") or "",
+                    model_name=model_name,
+                    duration_s=dur_s,
+                )
+                if dup_layer:
+                    dups_skipped += 1
+                    done_urls.add(p["url"])
+                    logger.info(
+                        "Watchlist [%s]: skipped dup (%s) '%s'",
+                        sk_eff,
+                        dup_layer,
+                        (det.get("title") or p.get("title") or "")[:80],
+                    )
+                    continue
+            det["_wl_orig_url"] = p["url"]
+            det["_wl_site_key"] = sk_eff
+            det["_wl_model_name"] = model_name
+            det["_wl_duration_s"] = dur_s
             if det.get("all_grouped"):
-                # Keep original listing URL for accurate per-post sent tracking
                 det.setdefault("post_url", p["url"])
-                det["_wl_orig_url"] = p["url"]
                 details_list.append(det)
             else:
-                fallback_links.append(p)
+                # Preserve parsed date/time on fallback link card too
+                p_copy = dict(p)
+                if det.get("date_str"):
+                    p_copy["date_str"] = det["date_str"]
+                if det.get("time_str"):
+                    p_copy["time_str"] = det["time_str"]
+                p_copy["_wl_site_key"] = sk_eff
+                p_copy["_wl_duration_s"] = dur_s
+                if det.get("title"):
+                    p_copy["title"] = det["title"]
+                fallback_links.append(p_copy)
         except Exception as e:
             logger.debug(f"Watchlist details fetch failed ({p['url']}): {e}")
             fallback_links.append(p)
 
-    url_map = {str(d.get("post_url") or ""): str(d.get("_wl_orig_url") or d.get("post_url") or "") for d in details_list}
-    completed_urls: set[str] = set()
+    det_by_url = {str(d.get("post_url") or ""): d for d in details_list}
     delivered = 0
+    link_only = 0
 
     def _mark_cb(post_url: str, *_args) -> None:
-        orig = url_map.get(str(post_url or ""), str(post_url or ""))
+        det_ref = det_by_url.get(str(post_url or ""))
+        orig = str((det_ref or {}).get("_wl_orig_url") or post_url or "")
         if orig:
-            completed_urls.add(orig)
+            done_urls.add(orig)
+        if det_ref and is_polling:
+            record_watchlist_fingerprint(
+                det_ref.get("_wl_site_key") or site_key,
+                orig,
+                det_ref.get("title") or "",
+                model_name=det_ref.get("_wl_model_name") or model_name,
+                duration_s=int(det_ref.get("_wl_duration_s") or 0),
+            )
 
     if details_list:
         if mode == "direct":
@@ -237,6 +290,7 @@ async def _deliver_watchlist_posts(
             async def _run_direct(cancel_fn) -> dict:
                 nonlocal status_msg
                 try:
+                    # Progress bar goes to General (notif_tkw), NOT the video topic!
                     status_msg = await bot.send_message(
                         chat_id=chat_id,
                         text=(
@@ -245,7 +299,7 @@ async def _deliver_watchlist_posts(
                         ),
                         parse_mode=ParseMode.HTML,
                         reply_markup=build_stop_keyboard(),
-                        **tkw,
+                        **notif_tkw,
                     )
                 except Exception as e:
                     logger.debug(f"Watchlist status_msg send failed: {e}")
@@ -306,21 +360,23 @@ async def _deliver_watchlist_posts(
                     await status_msg.delete()
                 except Exception:
                     pass
-            try:
-                head = "🛑 <b>Watchlist Upload Stopped</b>" if was_stopped else "✅ <b>Watchlist Upload Complete</b>"
-                skip_part = f" • Skipped: <code>{skip_n}</code>" if skip_n else ""
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=(
-                        f"<blockquote>{head}\n"
-                        f"📂 <b>{html.escape(site_label)}</b> • <code>{html.escape(title[:60])}</code>\n"
-                        f"📊 Posts: <code>{sent_n}/{len(details_list)}</code> • Videos: <code>{vids_n}</code>{skip_part}</blockquote>"
-                    ),
-                    parse_mode=ParseMode.HTML,
-                    **tkw,
-                )
-            except Exception as e:
-                logger.debug(f"Watchlist completion card failed: {e}")
+            if not suppress_summary:
+                try:
+                    head = "🛑 <b>Watchlist Upload Stopped</b>" if was_stopped else "✅ <b>Watchlist Upload Complete</b>"
+                    skip_part = f" • Skipped: <code>{skip_n}</code>" if skip_n else ""
+                    dup_part = f" • Dup: <code>{dups_skipped}</code>" if dups_skipped else ""
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=(
+                            f"<blockquote>{head}\n"
+                            f"📂 <b>{html.escape(site_label)}</b> • <code>{html.escape(title[:60])}</code>\n"
+                            f"📊 Posts: <code>{sent_n}/{len(details_list)}</code> • Videos: <code>{vids_n}</code>{skip_part}{dup_part}</blockquote>"
+                        ),
+                        parse_mode=ParseMode.HTML,
+                        **notif_tkw,
+                    )
+                except Exception as e:
+                    logger.debug(f"Watchlist completion card failed: {e}")
         else:
             # Lazy import avoids polling <-> watchlist_handlers circular import
             from polling import send_formatted_post
@@ -337,14 +393,21 @@ async def _deliver_watchlist_posts(
                     _mark_cb(det.get("post_url", ""))
                 except Exception as e:
                     logger.warning(f"Watchlist Mode 1 send failed: {e}")
-                    fallback_links.append({"title": det.get("title") or "Video", "url": det.get("_wl_orig_url") or det.get("post_url") or ""})
+                    fallback_links.append({
+                        "title": det.get("title") or "Video",
+                        "url": det.get("_wl_orig_url") or det.get("post_url") or "",
+                        "date_str": det.get("date_str"),
+                        "time_str": det.get("time_str"),
+                    })
 
     if fallback_links:
         lines = [f"<blockquote>👁 <b>{html.escape(title)}</b> • <code>{html.escape(site_label)}</code>"]
         for i, p in enumerate(fallback_links[:10], 1):
             u = html.escape(p["url"], quote=True)
             t = html.escape((p.get("title") or "Video")[:90])
-            lines.append(f"{i}. <a href=\"{u}\">{t}</a>")
+            dt_bits = [x for x in (p.get("date_str"), p.get("time_str")) if x]
+            dt_suffix = f"\n   📅 <code>{' • '.join(dt_bits)}</code>" if dt_bits else ""
+            lines.append(f"{i}. <a href=\"{u}\">{t}</a>{dt_suffix}")
         lines.append("<i>Direct stream not found — opened as links.</i></blockquote>")
         try:
             await bot.send_message(
@@ -352,15 +415,30 @@ async def _deliver_watchlist_posts(
                 text="\n".join(lines),
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
-                **tkw,
+                **video_tkw,
             )
-            delivered += len(fallback_links[:10])
+            link_only = len(fallback_links[:10])
+            delivered += link_only
             for p in fallback_links[:10]:
                 if p.get("url"):
-                    completed_urls.add(p["url"])
+                    done_urls.add(p["url"])
+                    if is_polling:
+                        record_watchlist_fingerprint(
+                            p.get("_wl_site_key") or site_key,
+                            p["url"],
+                            p.get("title") or "",
+                            model_name=model_name,
+                            duration_s=int(p.get("_wl_duration_s") or 0),
+                        )
         except Exception as e:
             logger.warning(f"Watchlist fallback send failed: {e}")
-    return delivered, completed_urls
+
+    return {
+        "delivered": delivered,
+        "done_urls": done_urls,
+        "dups_skipped": dups_skipped,
+        "link_only": link_only,
+    }
 
 
 async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT_TYPE, scope_sk: str) -> None:
@@ -426,14 +504,23 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
         )
 
 
-async def poll_watchlist(bot, target_chat_id: int | str) -> int:
-    """Check all followed models/creators and send only delivered new videos using saved Mode 1/2."""
+async def poll_watchlist(
+    bot,
+    target_chat_id: int | str,
+    *,
+    suppress_summary: bool = False,
+) -> dict:
+    """Check all followed models/creators using isolated 3-layer Watchlist dedup."""
     items = get_watchlist()
     if not items:
-        return 0
+        return {"sent_count": 0, "total_found": 0, "dups_skipped": 0, "link_only": 0}
     thread_id = _resolve_watchlist_thread_id(target_chat_id)
     uid = int(OWNER_ID or 0)
     sent_count = 0
+    total_found = 0
+    dups_skipped = 0
+    link_only = 0
+
     for it in items:
         sk = it["site_key"]
         murl = it["url"]
@@ -448,29 +535,49 @@ async def poll_watchlist(bot, target_chat_id: int | str) -> int:
             key = f"wl:{sk}:{p['url']}"
             if is_post_sent(key):
                 continue
-            if is_duplicate_title(p.get("title", "")):
+            # Pre-download fast dedup: Layer 0 (shared KVS/site ID) & Layer 1 (normalized title)
+            dup_layer = is_watchlist_duplicate(sk, p["url"], p.get("title", ""), model_name=mlabel)
+            if dup_layer:
+                dups_skipped += 1
                 mark_post_sent(key)
-                logger.info(f"Watchlist [{sk}]: skipped duplicate title '{p.get('title', '')}'")
+                logger.info(
+                    "Watchlist [%s]: skipped dup (%s) '%s'",
+                    sk,
+                    dup_layer,
+                    (p.get("title") or "")[:80],
+                )
                 continue
             new_posts.append(p)
         if not new_posts:
             continue
         batch = new_posts[:5]
-        delivered, done_urls = await _deliver_watchlist_posts(
+        batch.reverse()  # Oldest -> newest chronological order
+        total_found += len(batch)
+        res = await _deliver_watchlist_posts(
             bot,
             target_chat_id,
             batch,
             uid,
             title=mlabel,
             site_label=_site_label(sk),
+            site_key=sk,
+            model_name=mlabel,
             message_thread_id=thread_id,
             is_polling=True,
+            suppress_summary=suppress_summary,
         )
-        # Only mark posts that were actually delivered/handled (never drop item #6+ or failed uploads)
-        for u in done_urls:
+        for u in res["done_urls"]:
             mark_post_sent(f"wl:{sk}:{u}")
-        sent_count += delivered
-    return sent_count
+        sent_count += int(res["delivered"] or 0)
+        dups_skipped += int(res["dups_skipped"] or 0)
+        link_only += int(res["link_only"] or 0)
+
+    return {
+        "sent_count": sent_count,
+        "total_found": total_found,
+        "dups_skipped": dups_skipped,
+        "link_only": link_only,
+    }
 
 
 async def handle_direct_watchlist_url(
@@ -887,9 +994,10 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
 
     if data == "wl:check":
         await query.answer("Checking followed models...")
-        cnt = await poll_watchlist(context.bot, query.message.chat_id)
+        res = await poll_watchlist(context.bot, query.message.chat_id)
+        dup_txt = f" • <b>{res['dups_skipped']}</b> dup skipped" if res.get("dups_skipped") else ""
         await query.message.reply_text(
-            f"<blockquote>👁 Watchlist check complete: <b>{cnt}</b> new video(s).</blockquote>",
+            f"<blockquote>👁 Watchlist check complete: <b>{res['sent_count']}</b> new video(s){dup_txt}.</blockquote>",
             parse_mode=ParseMode.HTML,
         )
         return
