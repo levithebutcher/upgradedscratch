@@ -11,12 +11,22 @@
 
 from datetime import datetime
 
-from config import DESIBABE_ENABLED, DESIHUB_ENABLED, MMSBEE_ENABLED, MMSTOWN_ENABLED, VIDEMMS_ENABLED
+from config import (
+    DESIBABE_ENABLED,
+    DESIHUB_ENABLED,
+    DESIJUGAR_ENABLED,
+    MMSBEE_ENABLED,
+    MMSMAZA_ENABLED,
+    MMSTOWN_ENABLED,
+    OMAAL63_ENABLED,
+    VIDEMMS_ENABLED,
+)
 import dropmms_scraper as _dropmms
 import mmsbee_scraper as _mmsbee
 import mmstown_scraper as _mmstown
 import next_direct_scraper as _next_direct
 import videmms_scraper as _videmms
+import wp_stream_scraper as _wp_stream
 from time_filters import FilterSpec
 
 SITE_LABELS = {
@@ -26,6 +36,9 @@ SITE_LABELS = {
     "mmsbee": "MmsBee",
     "desihub": "DesiHub",
     "desibabe": "DesiBabe",
+    "mmsmaza": "MmsMaza",
+    "desijugar": "DesiJugar",
+    "omaal63": "Omaal63",
 }
 
 SUPPORTED_SITES = tuple(
@@ -37,6 +50,9 @@ SUPPORTED_SITES = tuple(
         ("mmsbee", MMSBEE_ENABLED),
         ("desihub", DESIHUB_ENABLED),
         ("desibabe", DESIBABE_ENABLED),
+        ("mmsmaza", MMSMAZA_ENABLED),
+        ("desijugar", DESIJUGAR_ENABLED),
+        ("omaal63", OMAAL63_ENABLED),
     )
     if en
 )
@@ -58,6 +74,9 @@ def detect_site_key(url: str) -> str | None:
     next_sk = _next_direct.detect_next_site_key(url)
     if next_sk:
         return next_sk
+    wp_sk = _wp_stream.detect_wp_stream_site_key(url)
+    if wp_sk:
+        return wp_sk
     if _dropmms.is_valid_dropmms_url(url):
         return "dropmms"
     return None
@@ -76,6 +95,8 @@ def get_usable_forums_for_site(site_key: str = "dropmms", force_refresh: bool = 
         return _mmsbee.get_mmsbee_usable_forums(force_refresh=force_refresh)
     if site_key in _next_direct.NEXT_SITES:
         return _next_direct.get_next_usable_forums(site_key, force_refresh=force_refresh)
+    if site_key in _wp_stream.WP_STREAM_SITES:
+        return _wp_stream.get_wp_stream_usable_forums(site_key, force_refresh=force_refresh)
     return _dropmms.get_usable_forums(force_refresh=force_refresh)
 
 
@@ -102,6 +123,10 @@ def get_filtered_forum_posts_for_site(
         )
     if sk in _next_direct.NEXT_SITES:
         return _next_direct.get_next_filtered_forum_posts(
+            sk, forum_url, filter_spec, on_progress=on_progress, cancel_check=cancel_check
+        )
+    if sk in _wp_stream.WP_STREAM_SITES:
+        return _wp_stream.get_wp_stream_filtered_forum_posts(
             sk, forum_url, filter_spec, on_progress=on_progress, cancel_check=cancel_check
         )
     return _dropmms.get_filtered_forum_posts(
@@ -151,6 +176,15 @@ def get_post_details_for_site(
             dt_ist=dt_ist,
             force_refresh=force_refresh,
         )
+    if sk in _wp_stream.WP_STREAM_SITES:
+        return _wp_stream.get_wp_stream_post_details(
+            sk,
+            post_url,
+            priority=priority,
+            forum_name=forum_name,
+            dt_ist=dt_ist,
+            force_refresh=force_refresh,
+        )
     return _dropmms.get_post_details(
         post_url,
         priority=priority,
@@ -179,6 +213,23 @@ def search_site_topics_for_site(
 ) -> dict:
     if site_key in _next_direct.NEXT_SITES:
         return {"posts": [], "pages_scanned": 0, "total_pages": 0, "truncated": False, "cancelled": False}
+    if site_key in _wp_stream.WP_STREAM_SITES:
+        return _wp_stream.search_wp_stream_topics(
+            site_key,
+            query,
+            node_ids=node_ids,
+            search_in=search_in,
+            match_mode=match_mode,
+            sortby=sortby,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            exclude_words=exclude_words,
+            limit=limit,
+            max_pages=max_pages,
+            exclude_url_fn=exclude_url_fn,
+            on_progress=on_progress,
+            cancel_check=cancel_check,
+        )
     if site_key == "videmms":
         fn = _videmms.search_videmms_topics
     elif site_key == "mmstown":
@@ -227,6 +278,10 @@ def get_site_recent_posts_for_site(
         return _next_direct.get_next_site_recent_posts(
             site_key, limit=limit, per_forum_limit=max(per_forum_limit, 12)
         )
+    if site_key in _wp_stream.WP_STREAM_SITES:
+        return _wp_stream.get_wp_stream_site_recent_posts(
+            site_key, limit=limit, per_forum_limit=max(per_forum_limit, 24)
+        )
     return _dropmms.get_site_recent_posts(
         limit=limit, per_forum_limit=per_forum_limit, fallback_forum_url=fallback_forum_url
     )
@@ -252,6 +307,8 @@ def get_site_filtered_posts_for_site(
         )
     if site_key in _next_direct.NEXT_SITES:
         return _next_direct.get_next_site_filtered_posts(site_key, filter_spec)
+    if site_key in _wp_stream.WP_STREAM_SITES:
+        return _wp_stream.get_wp_stream_site_filtered_posts(site_key, filter_spec)
     return _dropmms.get_site_filtered_posts(
         filter_spec, fallback_forum_url=fallback_forum_url
     )

@@ -144,6 +144,25 @@ DESIBABE_MIRROR_DOMAINS = [
 DESIBABE_BASE_URL = (os.environ.get("DESIBABE_BASE_URL") or "https://desibabe.co").strip().rstrip("/")
 DESIBABE_ENABLED = os.environ.get("DESIBABE_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 
+MMSMAZA_MIRROR_DOMAINS = [
+    "mmsmaza.watch",
+    "mmsmaza.im",
+]
+MMSMAZA_BASE_URL = (os.environ.get("MMSMAZA_BASE_URL") or "https://mmsmaza.watch").strip().rstrip("/")
+MMSMAZA_ENABLED = os.environ.get("MMSMAZA_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+DESIJUGAR_MIRROR_DOMAINS = [
+    "desijugar.me",
+]
+DESIJUGAR_BASE_URL = (os.environ.get("DESIJUGAR_BASE_URL") or "https://desijugar.me").strip().rstrip("/")
+DESIJUGAR_ENABLED = os.environ.get("DESIJUGAR_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+OMAAL63_MIRROR_DOMAINS = [
+    "omaal63.net",
+]
+OMAAL63_BASE_URL = (os.environ.get("OMAAL63_BASE_URL") or "https://omaal63.net").strip().rstrip("/")
+OMAAL63_ENABLED = os.environ.get("OMAAL63_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
 ALL_SITE_DOMAINS = (
     SITE_DOMAINS
     + VIDEMMS_MIRROR_DOMAINS
@@ -151,6 +170,9 @@ ALL_SITE_DOMAINS = (
     + MMSBEE_MIRROR_DOMAINS
     + DESIHUB_MIRROR_DOMAINS
     + DESIBABE_MIRROR_DOMAINS
+    + MMSMAZA_MIRROR_DOMAINS
+    + DESIJUGAR_MIRROR_DOMAINS
+    + OMAAL63_MIRROR_DOMAINS
 )
 
 # Forum page / post page ke URL patterns
@@ -328,6 +350,7 @@ FILELOCKER_DOMAINS = (
 # Ad / tracker / filelocker domains jo ignore kiye jayenge
 EXCLUDED_STREAMING_DOMAINS = (
     "frdl.io",
+    "frdl.my",
     "ottlinks.top",
     "a-ads.com",
     "tsyndicate.com",
@@ -386,6 +409,9 @@ POLL_MMSTOWN_THREAD_ID = _parse_int(os.environ.get("POLL_MMSTOWN_THREAD_ID"), 89
 POLL_MMSBEE_THREAD_ID = _parse_int(os.environ.get("POLL_MMSBEE_THREAD_ID"), 899)
 POLL_DESIHUB_THREAD_ID = _parse_int(os.environ.get("POLL_DESIHUB_THREAD_ID"), 907)
 POLL_DESIBABE_THREAD_ID = _parse_int(os.environ.get("POLL_DESIBABE_THREAD_ID"), 908)
+POLL_MMSMAZA_THREAD_ID = _parse_int(os.environ.get("POLL_MMSMAZA_THREAD_ID"), 1034)
+POLL_DESIJUGAR_THREAD_ID = _parse_int(os.environ.get("POLL_DESIJUGAR_THREAD_ID"), 1035)
+POLL_OMAAL63_THREAD_ID = _parse_int(os.environ.get("POLL_OMAAL63_THREAD_ID"), 1036)
 
 
 # ===============================================================

@@ -18,8 +18,11 @@ from config import (
     DEFAULT_PRIORITY,
     DESIBABE_ENABLED,
     DESIHUB_ENABLED,
+    DESIJUGAR_ENABLED,
     MMSBEE_ENABLED,
+    MMSMAZA_ENABLED,
     MMSTOWN_ENABLED,
+    OMAAL63_ENABLED,
     POLL_INTERVAL_SECONDS,
     POLL_SCOPE,
     POLL_TARGET_CHAT_ID,
@@ -123,13 +126,16 @@ def _polling_site_env_enabled(site_key: str) -> bool:
         "mmsbee": bool(MMSBEE_ENABLED),
         "desihub": bool(DESIHUB_ENABLED),
         "desibabe": bool(DESIBABE_ENABLED),
+        "mmsmaza": bool(MMSMAZA_ENABLED),
+        "desijugar": bool(DESIJUGAR_ENABLED),
+        "omaal63": bool(OMAAL63_ENABLED),
     }.get(site_key, False)
 
 
 def _polling_site_states() -> list[tuple[str, str, bool]]:
     state = get_polling_state()
     rows: list[tuple[str, str, bool]] = []
-    for sk in ("dropmms", "videmms", "mmstown", "mmsbee", "desihub", "desibabe"):
+    for sk in ("dropmms", "videmms", "mmstown", "mmsbee", "desihub", "desibabe", "mmsmaza", "desijugar", "omaal63"):
         label = SITE_LABELS.get(sk, sk)
         env_on = _polling_site_env_enabled(sk)
         rows.append((sk, label, env_on and is_site_polling_enabled(sk, state)))
@@ -412,7 +418,14 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     from storage import get_site_poll_stats
     extra_site_rows: list[tuple[str, str]] = []
-    for _sk, _lbl in (("mmsbee", "MmsBee"), ("desihub", "DesiHub"), ("desibabe", "DesiBabe")):
+    for _sk, _lbl in (
+        ("mmsbee", "MmsBee"),
+        ("desihub", "DesiHub"),
+        ("desibabe", "DesiBabe"),
+        ("mmsmaza", "MmsMaza"),
+        ("desijugar", "DesiJugar"),
+        ("omaal63", "Omaal63"),
+    ):
         _st = get_site_poll_stats(state, _sk)
         _ok_dt = parse_iso_to_ist(_st.get("last_success_at"))
         _err = _st.get("last_error") or ""
@@ -718,7 +731,7 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
             await _answer_query_safe(query, "Admin only", show_alert=True)
             return
         sk = data.split(":", 2)[2].strip().lower()
-        if sk not in ("dropmms", "videmms", "mmstown", "mmsbee", "desihub", "desibabe"):
+        if sk not in ("dropmms", "videmms", "mmstown", "mmsbee", "desihub", "desibabe", "mmsmaza", "desijugar", "omaal63"):
             await _answer_query_safe(query, "Unknown site", show_alert=True)
             return
         if not _polling_site_env_enabled(sk):

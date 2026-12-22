@@ -279,7 +279,16 @@ def _forum_store(context: ContextTypes.DEFAULT_TYPE) -> dict[str, dict]:
 
 def _site_forum_cb_id(raw_id: str, site_key: str) -> str:
     rid = str(raw_id)
-    prefixes = {"videmms": "v", "mmstown": "m", "mmsbee": "b", "desihub": "h", "desibabe": "d"}
+    prefixes = {
+        "videmms": "v",
+        "mmstown": "m",
+        "mmsbee": "b",
+        "desihub": "h",
+        "desibabe": "d",
+        "mmsmaza": "z",
+        "desijugar": "j",
+        "omaal63": "o",
+    }
     pref = prefixes.get(site_key, "")
     if pref and not rid.startswith(pref):
         return f"{pref}{rid}"
@@ -316,6 +325,9 @@ def register_custom_forum_url(context: ContextTypes.DEFAULT_TYPE, forum_url: str
             "mmsbee": "bc",
             "desihub": "hc",
             "desibabe": "dc",
+            "mmsmaza": "zc",
+            "desijugar": "jc",
+            "omaal63": "oc",
         }.get(site_key, "c")
         fid = prefix + hashlib.md5(forum_url.encode("utf-8")).hexdigest()[:8]
 
@@ -479,7 +491,7 @@ async def _show_site_forums(
         )
         return
     forums = register_forums(context, raw_forums, site_key=sk)
-    if len(forums) == 1 and sk in ("desihub", "desibabe"):
+    if len(forums) == 1 and sk in ("desihub", "desibabe", "mmsmaza", "desijugar", "omaal63"):
         sole = forums[0]
         track_ephemeral_msg(context, chat_id, getattr(target_msg, "message_id", None) or getattr(getattr(target_msg, "message", None), "message_id", None))
         _set_awaiting_filter(context, sole["id"], expected_kind=None, menu_msg_id=getattr(getattr(target_msg, "message", target_msg), "message_id", None))
@@ -1448,6 +1460,9 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 else "mmsbee" if fid.startswith("b")
                 else "desihub" if fid.startswith("h")
                 else "desibabe" if fid.startswith("d")
+                else "mmsmaza" if fid.startswith("z")
+                else "desijugar" if fid.startswith("j")
+                else "omaal63" if fid.startswith("o")
                 else "dropmms"
             )
             try:

@@ -29,8 +29,11 @@ from config import (
     POLL_SCOPE,
     DESIBABE_MIRROR_DOMAINS,
     DESIHUB_MIRROR_DOMAINS,
+    DESIJUGAR_MIRROR_DOMAINS,
     MMSBEE_MIRROR_DOMAINS,
+    MMSMAZA_MIRROR_DOMAINS,
     MMSTOWN_MIRROR_DOMAINS,
+    OMAAL63_MIRROR_DOMAINS,
     VIDEMMS_MIRROR_DOMAINS,
 )
 
@@ -205,13 +208,23 @@ def _next_site_prefix(url: str) -> str:
         return "desihub"
     if any(host == d or host.endswith("." + d) for d in DESIBABE_MIRROR_DOMAINS):
         return "desibabe"
+    if any(host == d or host.endswith("." + d) for d in MMSMAZA_MIRROR_DOMAINS):
+        return "mmsmaza"
+    if any(host == d or host.endswith("." + d) for d in DESIJUGAR_MIRROR_DOMAINS):
+        return "desijugar"
+    if any(host == d or host.endswith("." + d) for d in OMAAL63_MIRROR_DOMAINS):
+        return "omaal63"
     return ""
 
 
 def _canonical_post_key(post_url: str) -> str:
     """Mirror-independent canonical key for every supported site."""
     raw = str(post_url or "").strip()
-    if raw.startswith(("topic:", "videmms:topic:", "mmstown:topic:", "mmsbee:", "desihub:", "desibabe:")):
+    if raw.startswith((
+        "topic:", "videmms:topic:", "mmstown:topic:",
+        "mmsbee:", "desihub:", "desibabe:",
+        "mmsmaza:", "desijugar:", "omaal63:",
+    )):
         return raw
     try:
         parsed = urlparse(raw)

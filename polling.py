@@ -23,18 +23,24 @@ from telegram.error import RetryAfter, TelegramError
 from config import (
     DESIBABE_ENABLED,
     DESIHUB_ENABLED,
+    DESIJUGAR_ENABLED,
     MMSBEE_ENABLED,
+    MMSMAZA_ENABLED,
     MMSTOWN_ENABLED,
+    OMAAL63_ENABLED,
     OWNER_ID,
     POLL_DESIBABE_THREAD_ID,
     POLL_DESIHUB_THREAD_ID,
+    POLL_DESIJUGAR_THREAD_ID,
     POLL_DROPMMS_THREAD_ID,
     POLL_FORUM_CHAT_ID,
     POLL_FORUM_URL,
     POLL_INTERVAL_SECONDS,
     POLL_MAX_POSTS,
     POLL_MMSBEE_THREAD_ID,
+    POLL_MMSMAZA_THREAD_ID,
     POLL_MMSTOWN_THREAD_ID,
+    POLL_OMAAL63_THREAD_ID,
     POLL_SCOPE,
     POLL_TARGET_CHAT_ID,
     POLL_VIDEMMS_THREAD_ID,
@@ -129,6 +135,12 @@ def _resolve_site_thread_id(target_chat_id: int | str, site_key: str) -> int | N
         return POLL_DESIHUB_THREAD_ID
     if site_key == "desibabe":
         return POLL_DESIBABE_THREAD_ID
+    if site_key == "mmsmaza":
+        return POLL_MMSMAZA_THREAD_ID
+    if site_key == "desijugar":
+        return POLL_DESIJUGAR_THREAD_ID
+    if site_key == "omaal63":
+        return POLL_OMAAL63_THREAD_ID
     return POLL_DROPMMS_THREAD_ID
 
 
@@ -1094,6 +1106,12 @@ async def poll_new_posts(context) -> None:
         candidates.append(("desihub", "site"))
     if DESIBABE_ENABLED:
         candidates.append(("desibabe", "site"))
+    if MMSMAZA_ENABLED:
+        candidates.append(("mmsmaza", "site"))
+    if DESIJUGAR_ENABLED:
+        candidates.append(("desijugar", "site"))
+    if OMAAL63_ENABLED:
+        candidates.append(("omaal63", "site"))
     poll_plan = [(sk, sk_scope) for sk, sk_scope in candidates if is_site_polling_enabled(sk, state)]
     if not poll_plan:
         logger.info("Polling skipped: all sites toggled OFF.")
@@ -1153,6 +1171,12 @@ def mark_existing_posts_as_sent(limit: int = 20) -> None:
             sites_to_seed.append(("desihub", "site"))
         if DESIBABE_ENABLED:
             sites_to_seed.append(("desibabe", "site"))
+        if MMSMAZA_ENABLED:
+            sites_to_seed.append(("mmsmaza", "site"))
+        if DESIJUGAR_ENABLED:
+            sites_to_seed.append(("desijugar", "site"))
+        if OMAAL63_ENABLED:
+            sites_to_seed.append(("omaal63", "site"))
 
         total_marked = 0
         for site_key, s_scope in sites_to_seed:
