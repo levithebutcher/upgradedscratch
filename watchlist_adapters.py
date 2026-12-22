@@ -119,6 +119,11 @@ _SKIP_SLUGS = {
 }
 
 _MP4_M3U8_RE = re.compile(r'https?://[^\s"\'<>\\)]+\.(?:mp4|m3u8)(?:\?[^\s"\'<>\\)]*)?', re.I)
+_AD_IFRAME_HINTS = (
+    "a-ads.com", "doubleclick", "googlesyndication", "exoclick", "juicyads",
+    "trafficjunky", "popads", "nelvoroq", "adserver", "banner", "tsyndicate",
+    "realsrv", "magsrv", "hilltopads", "clickadu", "propellerads",
+)
 _ISO_DUR_RE = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$", re.I)
 
 
@@ -149,8 +154,8 @@ def _parse_duration_seconds(raw) -> int:
     return 0
 
 
-def _extract_ld_meta(soup: BeautifulSoup) -> tuple[object | None, int]:
-    """Extract (dt_ist, duration_s) from JSON-LD scripts (@graph aware)."""
+def _extract_ld_meta(soup: BeautifulSoup) -> tuple[object | None, int, list[str]]:
+    """Extract (dt_ist, duration_s, embed_urls) from JSON-LD scripts (@graph aware)."""
     def _walk(obj):
         if isinstance(obj, dict):
             yield obj
@@ -164,6 +169,8 @@ def _extract_ld_meta(soup: BeautifulSoup) -> tuple[object | None, int]:
 
     dt_val = None
     dur_val = 0
+    embed_urls: list[str] = []
+    seen_e: set[str] = set()
     for sc in soup.select('script[type="application/ld+json"]'):
         raw = sc.string or sc.get_text() or ""
         if not raw.strip():
@@ -183,13 +190,19 @@ def _extract_ld_meta(soup: BeautifulSoup) -> tuple[object | None, int]:
                             break
             if dur_val <= 0 and node.get("duration"):
                 dur_val = _parse_duration_seconds(node.get("duration"))
-            if dt_val is not None and dur_val > 0:
-                return dt_val, dur_val
-    return dt_val, dur_val
+            eu = node.get("embedUrl")
+            if isinstance(eu, str) and eu.strip().startswith(("http://", "https://", "//")):
+                eu_clean = eu.strip()
+                if eu_clean.startswith("//"):
+                    eu_clean = "https:" + eu_clean
+                if eu_clean not in seen_e and not any(a in eu_clean.lower() for a in _AD_IFRAME_HINTS):
+                    seen_e.add(eu_clean)
+                    embed_urls.append(eu_clean)
+    return dt_val, dur_val, embed_urls
 
 
-def _extract_post_datetime_and_duration(soup: BeautifulSoup) -> tuple[object | None, int]:
-    """Extract upload dt_ist and duration_s from meta tags, JSON-LD, and <time>."""
+def _extract_post_datetime_and_duration(soup: BeautifulSoup) -> tuple[object | None, int, list[str]]:
+    """Extract upload dt_ist, duration_s, and JSON-LD embedUrls."""
     dt_val = None
     dur_val = 0
     meta_pub = soup.select_one(
@@ -202,17 +215,76 @@ def _extract_post_datetime_and_duration(soup: BeautifulSoup) -> tuple[object | N
     meta_dur = soup.select_one('meta[itemprop="duration"], meta[property="video:duration"]')
     if meta_dur and meta_dur.get("content"):
         dur_val = _parse_duration_seconds(meta_dur["content"])
-    if dt_val is None or dur_val <= 0:
-        ld_dt, ld_dur = _extract_ld_meta(soup)
-        if dt_val is None:
-            dt_val = ld_dt
-        if dur_val <= 0:
-            dur_val = ld_dur
+    ld_dt, ld_dur, ld_embeds = _extract_ld_meta(soup)
+    if dt_val is None:
+        dt_val = ld_dt
+    if dur_val <= 0:
+        dur_val = ld_dur
     if dt_val is None:
         t_el = soup.select_one("time[datetime]")
         if t_el and t_el.get("datetime"):
             dt_val = parse_iso_to_ist(str(t_el["datetime"]).strip())
-    return dt_val, dur_val
+    return dt_val, dur_val, ld_embeds
+
+
+def _classify_embed_provider(url: str) -> str:
+    low = (url or "").lower()
+    if "thotplay" in low:
+        return "thotplay"
+    if "uqload" in low:
+        return "uqload"
+    if "streamtape" in low or "strtape" in low or "shavetape" in low or "tpead" in low:
+        return "streamtape"
+    if "streamfile" in low:
+        return "streamfiles"
+    if "vidara" in low or "sufgbva" in low:
+        return "vidara"
+    if "lplaygo" in low or "luplaylu" in low or "luluvid" in low:
+        return "lplaygo"
+    if "dood" in low or "ds2play" in low:
+        return "doodstream"
+    if "streamwish" in low or "wishembed" in low:
+        return "streamwish"
+    if "filelions" in low:
+        return "filelions"
+    if "mixdrop" in low:
+        return "mixdrop"
+    if "dropload" in low:
+        return "dropload"
+    return "embed"
+
+
+def _extract_embed_links(soup: BeautifulSoup, resolved: str, ld_embeds: list[str]) -> dict[str, list[str]]:
+    """Collect JSON-LD embedUrls and non-ad player iframes (e.g. RipCams uqload, ThotChicks thotplay)."""
+    grouped: dict[str, list[str]] = {}
+    seen: set[str] = set()
+
+    def _add(raw_u: str) -> None:
+        u = (raw_u or "").strip()
+        if not u or u.startswith(("about:", "javascript:", "data:")):
+            return
+        if u.startswith("//"):
+            u = "https:" + u
+        else:
+            u = urljoin(resolved, u)
+        if not u.startswith(("http://", "https://")):
+            return
+        low = u.lower()
+        if any(a in low for a in _AD_IFRAME_HINTS):
+            return
+        if u in seen:
+            return
+        seen.add(u)
+        prov = _classify_embed_provider(u)
+        grouped.setdefault(prov, []).append(u)
+
+    for eu in ld_embeds:
+        _add(eu)
+    for ifr in soup.select("iframe"):
+        src = ifr.get("src") or ifr.get("data-src") or ""
+        if src:
+            _add(str(src))
+    return grouped
 
 
 def detect_watchlist_site_key(url: str) -> str | None:
@@ -438,7 +510,7 @@ def get_watchlist_post_details(
     title = " ".join(h1.get_text(" ", strip=True).split()) if h1 else _base._extract_title(soup)
     title = (title or "Video")[:140]
 
-    parsed_dt, duration_s = _extract_post_datetime_and_duration(soup)
+    parsed_dt, duration_s, ld_embeds = _extract_post_datetime_and_duration(soup)
     final_dt = dt_ist or parsed_dt
 
     thumb_cands: list[str] = []
@@ -448,7 +520,40 @@ def get_watchlist_post_details(
         if u.startswith(("http://", "https://")) and _base._is_valid_thumb_url(u):
             thumb_cands.append(u)
 
-    grouped, _secs, _cgrp, _rel = _base._extract_streaming_links(soup, resolved)
+    # Site-specific Tier-0 resolver routing (matches media_engine/extractors/video_hosts.py!)
+    if sk == "xvideo":
+        # resolve_xvideotube() parses signed flashvars video_url (?v-acctoken=...) & picks best quality
+        grouped = {"xvideotube": [resolved]}
+    elif sk == "leakedzone":
+        # resolve_leakedzone() decrypts JWPlayer file: f("...") into signed HLS .m3u8
+        grouped = {"leakedzone": [resolved]}
+    elif sk == "thotchicks":
+        # ThotChicks embeds thotplay.com/e/<id> in iframe; resolve_thotplay() AES-decrypts index.m3u8
+        embed_grp = _extract_embed_links(soup, resolved, ld_embeds)
+        if "thotplay" in embed_grp:
+            grouped = {"thotplay": embed_grp["thotplay"][:1]}
+        elif embed_grp:
+            first_k = next(iter(embed_grp))
+            grouped = {first_k: embed_grp[first_k][:1]}
+        else:
+            grouped, _secs, _cgrp, _rel = _base._extract_streaming_links(soup, resolved)
+    elif sk == "ripcams":
+        # RipCams puts uqload/player URL in JSON-LD embedUrl (or iframe)
+        embed_grp = _extract_embed_links(soup, resolved, ld_embeds)
+        if "uqload" in embed_grp:
+            grouped = {"uqload": embed_grp["uqload"][:1]}
+        elif embed_grp:
+            first_k = next(iter(embed_grp))
+            grouped = {first_k: embed_grp[first_k][:1]}
+        else:
+            grouped, _secs, _cgrp, _rel = _base._extract_streaming_links(soup, resolved)
+    else:
+        grouped, _secs, _cgrp, _rel = _base._extract_streaming_links(soup, resolved)
+        if not grouped:
+            embed_grp = _extract_embed_links(soup, resolved, ld_embeds)
+            if embed_grp:
+                first_k = next(iter(embed_grp))
+                grouped = {first_k: embed_grp[first_k][:1]}
 
     # Also pick up direct MP4/M3U8 (KVS /get_file/..., HTML5 <video>, non-trailer MP4s)
     if not grouped:
