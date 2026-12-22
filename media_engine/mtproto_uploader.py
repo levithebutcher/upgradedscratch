@@ -1022,6 +1022,38 @@ async def upload_video_hybrid(
     if not file_path.exists() or file_path.stat().st_size <= 0:
         raise FileNotFoundError(f"Empty or missing file: {file_path}")
 
+    from flood_guard import acquire_upload_slot
+
+    async with acquire_upload_slot(chat_id, cancel_event=cancel_event, pacing=1.5):
+        return await _upload_video_hybrid_unlocked(
+            bot,
+            chat_id,
+            file_path,
+            caption=caption,
+            duration=duration,
+            width=width,
+            height=height,
+            thumb_path=thumb_path,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
+            message_thread_id=message_thread_id,
+        )
+
+
+async def _upload_video_hybrid_unlocked(
+    bot: Bot | None,
+    chat_id: int | str,
+    file_path: Path,
+    *,
+    caption: str,
+    duration: int,
+    width: int,
+    height: int,
+    thumb_path: Path | None = None,
+    progress_callback=None,
+    cancel_event: asyncio.Event | None = None,
+    message_thread_id: int | None = None,
+) -> str:
     size = file_path.stat().st_size
     if bot is not None and size <= _BOT_API_SAFE_BYTES:
         try:
@@ -1419,6 +1451,8 @@ async def _upload_group_via_mtproto(
                 kurigram_err = fw
                 break
             wait_s = int(getattr(fw, "value", 5) or 5) + 2
+            from flood_guard import note_flood_wait
+            note_flood_wait(chat_id, wait_s)
             logger.warning(f"MTProto FloodWait in send_media_group: sleeping {wait_s}s")
             await asyncio.sleep(wait_s)
         except asyncio.CancelledError:
@@ -1477,41 +1511,44 @@ async def upload_video_group_hybrid(
     chunk = items[:_MAX_ALBUM_SIZE]
     total_bytes = sum(Path(it["path"]).stat().st_size for it in chunk if Path(it["path"]).exists())
 
-    if bot is not None and total_bytes <= _BOT_API_SAFE_BYTES:
-        try:
-            await _upload_group_via_bot_api(bot, chat_id, chunk, caption, message_thread_id=message_thread_id)
-            return "bot_api_group"
-        except (TelegramError, *_TRANSIENT_BOT_ERRORS) as e:
-            logger.warning(f"Bot API album upload failed ({type(e).__name__}: {e}); switching to MTProto album.")
+    from flood_guard import acquire_upload_slot
 
-    try:
-        await _upload_group_via_mtproto(
-            chat_id,
-            chunk,
-            caption,
-            progress_callback=progress_callback,
-            cancel_event=cancel_event,
-            message_thread_id=message_thread_id,
-        )
-        return "mtproto_group"
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        logger.warning(f"Album send_media_group failed ({e}); falling back to individual uploads.")
-        for idx, it in enumerate(chunk):
-            if cancel_event and cancel_event.is_set():
-                raise asyncio.CancelledError("Upload cancelled by user")
-            await upload_video_hybrid(
-                bot,
+    async with acquire_upload_slot(chat_id, cancel_event=cancel_event, pacing=1.5):
+        if bot is not None and total_bytes <= _BOT_API_SAFE_BYTES:
+            try:
+                await _upload_group_via_bot_api(bot, chat_id, chunk, caption, message_thread_id=message_thread_id)
+                return "bot_api_group"
+            except (TelegramError, *_TRANSIENT_BOT_ERRORS) as e:
+                logger.warning(f"Bot API album upload failed ({type(e).__name__}: {e}); switching to MTProto album.")
+
+        try:
+            await _upload_group_via_mtproto(
                 chat_id,
-                it["path"],
-                caption=caption if idx == 0 else "",
-                duration=int(it.get("duration") or 0),
-                width=int(it.get("width") or 0),
-                height=int(it.get("height") or 0),
-                thumb_path=it.get("thumb"),
+                chunk,
+                caption,
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
                 message_thread_id=message_thread_id,
             )
-        return "fallback_individual"
+            return "mtproto_group"
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Album send_media_group failed ({e}); falling back to individual uploads.")
+            for idx, it in enumerate(chunk):
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Upload cancelled by user")
+                await _upload_video_hybrid_unlocked(
+                    bot,
+                    chat_id,
+                    it["path"],
+                    caption=caption if idx == 0 else "",
+                    duration=int(it.get("duration") or 0),
+                    width=int(it.get("width") or 0),
+                    height=int(it.get("height") or 0),
+                    thumb_path=it.get("thumb"),
+                    progress_callback=progress_callback,
+                    cancel_event=cancel_event,
+                    message_thread_id=message_thread_id,
+                )
+            return "fallback_individual"

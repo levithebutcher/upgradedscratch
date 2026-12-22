@@ -178,6 +178,11 @@ class ProgressCard:
     async def set_text(self, text: str, *, force: bool = False) -> None:
         if self.status_msg is None:
             return
+        from flood_guard import flood_remaining, note_flood_wait
+
+        cid = getattr(self.status_msg, "chat_id", None)
+        if cid is not None and flood_remaining(cid) > 1.0:
+            return
         async with self._lock:
             now = time.monotonic()
             if now < self._retry_after_until:
@@ -197,6 +202,8 @@ class ProgressCard:
                 self._last_edit_ts = now
             except RetryAfter as fw:
                 wait_s = int(getattr(fw, "retry_after", 3)) + 1
+                if cid is not None:
+                    note_flood_wait(cid, wait_s)
                 self._retry_after_until = now + wait_s
                 self._last_edit_ts = now + wait_s
             except BadRequest as e:

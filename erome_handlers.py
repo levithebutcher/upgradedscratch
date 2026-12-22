@@ -26,6 +26,13 @@ from erome_adapter import (
     get_erome_profile_albums,
     is_erome_profile_url,
 )
+from flood_guard import (
+    acquire_upload_slot,
+    edit_message_safe,
+    send_media_group_safe,
+    send_message_safe,
+    send_photo_safe,
+)
 from forum_handlers import (
     cleanup_ephemeral_msg,
     delete_message_safe,
@@ -233,52 +240,58 @@ async def send_erome_photos_for_posts(
                 continue
 
             post_sent = 0
-            for b_idx in range(0, len(downloaded), 10):
-                if cancel_check and cancel_check():
-                    break
-                batch = downloaded[b_idx : b_idx + 10]
-                if len(batch) == 1:
-                    try:
-                        await bot.send_photo(
-                            chat_id=chat_id,
-                            photo=io.BytesIO(batch[0]),
-                            caption=caption_txt if b_idx == 0 else None,
-                            parse_mode=ParseMode.HTML if b_idx == 0 else None,
-                            reply_to_message_id=reply_to if b_idx == 0 else None,
-                        )
-                        post_sent += 1
-                    except Exception as e:
-                        logger.warning(f"Erome single send_photo failed: {e}")
-                    continue
-
-                media = [
-                    InputMediaPhoto(
-                        media=io.BytesIO(raw_b),
-                        caption=caption_txt if (b_idx == 0 and i == 0) else None,
-                        parse_mode=ParseMode.HTML if (b_idx == 0 and i == 0) else None,
-                    )
-                    for i, raw_b in enumerate(batch)
-                ]
-                try:
-                    await bot.send_media_group(
-                        chat_id=chat_id,
-                        media=media,
-                        reply_to_message_id=reply_to if b_idx == 0 else None,
-                    )
-                    post_sent += len(batch)
-                except Exception as e:
-                    logger.warning(f"Erome photo send_media_group failed ({e}); falling back individually.")
-                    for i, raw_b in enumerate(batch):
+            async with acquire_upload_slot(chat_id, pacing=1.5):
+                for b_idx in range(0, len(downloaded), 10):
+                    if cancel_check and cancel_check():
+                        break
+                    batch = downloaded[b_idx : b_idx + 10]
+                    if len(batch) == 1:
                         try:
-                            await bot.send_photo(
-                                chat_id=chat_id,
-                                photo=io.BytesIO(raw_b),
-                                caption=caption_txt if (b_idx == 0 and i == 0) else None,
-                                parse_mode=ParseMode.HTML if (b_idx == 0 and i == 0) else None,
+                            await send_photo_safe(
+                                bot,
+                                chat_id,
+                                lambda raw_b=batch[0]: io.BytesIO(raw_b),
+                                caption=caption_txt if b_idx == 0 else None,
+                                parse_mode=ParseMode.HTML if b_idx == 0 else None,
+                                reply_to_message_id=reply_to if b_idx == 0 else None,
                             )
                             post_sent += 1
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            logger.warning(f"Erome single send_photo failed: {e}")
+                        continue
+
+                    def _make_media(b=batch, bi=b_idx):
+                        return [
+                            InputMediaPhoto(
+                                media=io.BytesIO(raw_b),
+                                caption=caption_txt if (bi == 0 and i == 0) else None,
+                                parse_mode=ParseMode.HTML if (bi == 0 and i == 0) else None,
+                            )
+                            for i, raw_b in enumerate(b)
+                        ]
+
+                    try:
+                        await send_media_group_safe(
+                            bot,
+                            chat_id,
+                            _make_media,
+                            reply_to_message_id=reply_to if b_idx == 0 else None,
+                        )
+                        post_sent += len(batch)
+                    except Exception as e:
+                        logger.warning(f"Erome photo send_media_group failed ({e}); falling back individually.")
+                        for i, raw_b in enumerate(batch):
+                            try:
+                                await send_photo_safe(
+                                    bot,
+                                    chat_id,
+                                    lambda rb=raw_b: io.BytesIO(rb),
+                                    caption=caption_txt if (b_idx == 0 and i == 0) else None,
+                                    parse_mode=ParseMode.HTML if (b_idx == 0 and i == 0) else None,
+                                )
+                                post_sent += 1
+                            except Exception:
+                                pass
 
             total_sent += post_sent
             if post_sent > 0 and post_url:
@@ -383,7 +396,8 @@ async def _run_erome_job_worker(
         else:
             init_txt = f"<blockquote>⏳ Preparing <b>{total_count}</b> Erome album(s) for <b>{html.escape(label)}</b>...</blockquote>"
 
-        status_msg = await bot.send_message(
+        status_msg = await send_message_safe(
+            bot,
             chat_id,
             init_txt,
             parse_mode=ParseMode.HTML,
@@ -408,7 +422,8 @@ async def _run_erome_job_worker(
         if cancelled_flag:
             remove_erome_job_checkpoint(job_id)
             await delete_message_safe(status_msg)
-            await bot.send_message(
+            await send_message_safe(
+                bot,
                 chat_id,
                 f"<blockquote>🛑 <b>Cancelled queued job:</b> {html.escape(label)}</blockquote>",
                 parse_mode=ParseMode.HTML,
@@ -416,14 +431,12 @@ async def _run_erome_job_worker(
             return {"ok": 0, "skipped": 0, "videos": 0, "cancelled": True}
 
         job["status"] = "running"
-        try:
-            await status_msg.edit_text(
-                f"<blockquote>⚡ Running <b>{html.escape(label)}</b> ({total_count} album(s))...</blockquote>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=stop_kb,
-            )
-        except Exception:
-            pass
+        await edit_message_safe(
+            status_msg,
+            f"<blockquote>⚡ Running <b>{html.escape(label)}</b> ({total_count} album(s))...</blockquote>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=stop_kb,
+        )
 
         if preloaded_details is not None:
             details_list = list(preloaded_details)
@@ -548,14 +561,16 @@ async def _run_erome_job_worker(
             remove_erome_job_checkpoint(job_id)
             await delete_message_safe(status_msg)
             if cancelled_flag:
-                await bot.send_message(
+                await send_message_safe(
+                    bot,
                     chat_id,
                     f"<blockquote>🛑 <b>Stopped</b> • {html.escape(label)} ({photos_sent} photo(s), {outcome['videos']} video(s))</blockquote>",
                     parse_mode=ParseMode.HTML,
                 )
             elif len(details_list) > 1 or (photos_sent > 0 and not video_details) or outcome["dup_skipped"]:
                 dup_str = f" • Dup skipped: <b>{outcome['dup_skipped']}</b>" if outcome["dup_skipped"] else ""
-                await bot.send_message(
+                await send_message_safe(
+                    bot,
                     chat_id,
                     (
                         f"<blockquote>✅ <b>{html.escape(label)}</b> complete\n"
