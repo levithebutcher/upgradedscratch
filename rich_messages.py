@@ -96,3 +96,34 @@ def format_status_rich_markdown(
         for b in extra_bullets:
             parts.append(f"- {html.unescape(b)}")
     return "\n".join(parts)
+
+
+def format_watchlist_rich_markdown(
+    title: str,
+    site_counts: list[tuple[str, int]],
+    items: list[dict],
+) -> str:
+    """Build Bot API 10.5 Rich Message markdown for /watch Following lists."""
+    parts = [f"### {html.unescape(title)}"]
+    if site_counts:
+        parts.append("")
+        parts.append("| Site | Following |")
+        parts.append("| :--- | :---: |")
+        for label, cnt in site_counts:
+            parts.append(f"| **{label}** | {cnt} |")
+    if items:
+        parts.append("")
+        for i, it in enumerate(items[:25], 1):
+            lbl = html.escape(str(it.get("label") or "Model"))
+            site_lbl = html.escape(str(it.get("site_label") or it.get("site_key") or ""))
+            url = str(it.get("url") or "").strip()
+            if url.startswith(("http://", "https://")):
+                parts.append(f"{i}. [{lbl}]({url}) — `{site_lbl}`")
+            else:
+                parts.append(f"{i}. **{lbl}** — `{site_lbl}`")
+        if len(items) > 25:
+            parts.append(f"\n_+{len(items) - 25} more_")
+    else:
+        parts.append("")
+        parts.append("_No followed models yet._")
+    return "\n".join(parts)

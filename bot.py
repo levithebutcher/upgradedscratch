@@ -97,8 +97,7 @@ from search_handlers import (
     try_handle_search_text,
 )
 from extra_sites_test import cmd_testsite, handle_testsite_callback
-from state_backup import restore_state_from_pinned
-from watchlist_handlers import cmd_watch, handle_watchlist_callback
+from watchlist_handlers import cmd_watch, handle_watchlist_callback, try_handle_watchlist_input
 from media_engine.aria2_manager import aria2_manager
 from media_engine.mtproto_uploader import close_mtproto_client
 from media_engine.staging import clean_stale_direct_jobs
@@ -251,6 +250,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # 0. Forwarded channel/group or ID input for polling target setup
     if await try_handle_poll_target_input(update, context):
+        return
+
+    # 0b. Active /watch prompt (model search, video keyword search, or URL)
+    if await try_handle_watchlist_input(update, context):
         return
 
     if not message.text:
@@ -553,16 +556,9 @@ async def post_init(app: Application) -> None:
 
     if not has_sent_posts_file():
         try:
-            restored = await restore_state_from_pinned(app.bot)
-            if not restored:
-                await asyncio.to_thread(mark_existing_posts_as_sent, 20)
+            await asyncio.to_thread(mark_existing_posts_as_sent, 20)
         except Exception as e:
-            logger.warning(f"Could not restore/mark existing posts: {e}")
-    else:
-        try:
-            await restore_state_from_pinned(app.bot)
-        except Exception as e:
-            logger.debug(f"Pinned state merge skipped: {e}")
+            logger.warning(f"Could not mark existing posts: {e}")
 
     synced_target = sync_env_polling_target(ENV_POLL_TARGET_CHAT_ID)
     if synced_target:

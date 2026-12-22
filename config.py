@@ -412,6 +412,7 @@ POLL_DESIBABE_THREAD_ID = _parse_int(os.environ.get("POLL_DESIBABE_THREAD_ID"), 
 POLL_MMSMAZA_THREAD_ID = _parse_int(os.environ.get("POLL_MMSMAZA_THREAD_ID"), 1034)
 POLL_DESIJUGAR_THREAD_ID = _parse_int(os.environ.get("POLL_DESIJUGAR_THREAD_ID"), 1035)
 POLL_OMAAL63_THREAD_ID = _parse_int(os.environ.get("POLL_OMAAL63_THREAD_ID"), 1036)
+POLL_WATCHLIST_THREAD_ID = _parse_int(os.environ.get("POLL_WATCHLIST_THREAD_ID"), 1066)
 
 
 # ===============================================================
