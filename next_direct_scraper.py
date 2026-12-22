@@ -10,6 +10,7 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import json
 import logging
 import re
 import threading
@@ -154,7 +155,8 @@ def _extract_listing_items(soup: BeautifulSoup, resolved_url: str, site_key: str
     label = NEXT_SITES[site_key]["label"]
     items: list[dict] = []
     seen: set[str] = set()
-    for a in soup.select('a[href*="/post/"]'):
+    root = soup.find("main") or soup
+    for a in root.select('a[href*="/post/"]'):
         full_url = urljoin(resolved_url, (a.get("href") or "").strip()).split("?")[0].split("#")[0]
         if not is_valid_next_url(full_url, site_key) or not is_next_post_url(full_url):
             continue
@@ -185,7 +187,52 @@ def _extract_listing_items(soup: BeautifulSoup, resolved_url: str, site_key: str
     return items
 
 
-def _extract_published_ist(raw_html: str) -> datetime | None:
+def _extract_ld_json_date(soup: BeautifulSoup | None) -> datetime | None:
+    if soup is None:
+        return None
+    preferred_types = {"VideoObject", "Article", "BlogPosting", "NewsArticle", "WebPage"}
+
+    def _walk(obj):
+        if isinstance(obj, dict):
+            yield obj
+            graph = obj.get("@graph")
+            if isinstance(graph, list):
+                for item in graph:
+                    yield from _walk(item)
+        elif isinstance(obj, list):
+            for item in obj:
+                yield from _walk(item)
+
+    fallback_dt: datetime | None = None
+    for script in soup.select('script[type="application/ld+json"]'):
+        raw_json = script.string or script.get_text() or ""
+        if not raw_json.strip():
+            continue
+        try:
+            data = json.loads(raw_json)
+        except Exception:
+            continue
+        for node in _walk(data):
+            raw_type = node.get("@type")
+            types = set(raw_type) if isinstance(raw_type, list) else ({raw_type} if isinstance(raw_type, str) else set())
+            for key in ("uploadDate", "datePublished"):
+                val = node.get(key)
+                if not val or not isinstance(val, str):
+                    continue
+                dt = parse_iso_to_ist(val)
+                if dt is None:
+                    continue
+                if types & preferred_types:
+                    return dt
+                if fallback_dt is None:
+                    fallback_dt = dt
+    return fallback_dt
+
+
+def _extract_published_ist(raw_html: str, soup: BeautifulSoup | None = None) -> datetime | None:
+    dt = _extract_ld_json_date(soup)
+    if dt is not None:
+        return dt
     unesc = (raw_html or "").replace('\\"', '"').replace("\\/", "/")
     for pat in _DATE_JSON_PATTERNS:
         for m in pat.finditer(unesc):
@@ -257,7 +304,9 @@ def get_next_post_details(
         title = _base._extract_title(soup)
     title = re.sub(r"\s*[-|]\s*(?:DesiHub|DesiBabe)[a-z0-9.]*\s*$", "", title, flags=re.I).strip() or title or "Untitled Post"
 
-    final_dt = _extract_published_ist(raw_html)
+    final_dt = _extract_published_ist(raw_html, soup)
+    if final_dt is None:
+        logger.debug(f"{site_key} missing publish date on {resolved_url}")
 
     thumb_cands: list[str] = []
     og = soup.select_one('meta[property="og:image"]')
