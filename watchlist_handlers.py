@@ -214,7 +214,7 @@ async def _deliver_watchlist_posts(
                         bot,
                         chat_id,
                         det,
-                        priority=priority,
+                        mode=mode,
                         message_thread_id=message_thread_id,
                     )
                     delivered += 1
