@@ -763,45 +763,6 @@ def record_watchlist_fingerprint(
         _save_json(WATCHLIST_FINGERPRINTS_FILE, fp)
 
 
-def clear_watchlist_history() -> tuple[int, int]:
-    """
-    Reset /watch sent history & isolated watchlist_fingerprints.json to zero
-    WITHOUT touching /forums sent_posts.json entries or followed models.
-    Returns (sent_removed_count, fp_removed_count).
-    """
-    global _sent_cache, _wl_fp_cache
-    wl_prefixes = tuple(f"{sk}:" for sk, _ in _WATCHLIST_KEY_DOMAINS) + ("wl:",)
-    with _lock:
-        sent_cur, _ = _load_sent_cached()
-        kept: dict = {}
-        removed_sent = 0
-        for k, v in sent_cur.items():
-            ks = str(k or "").strip().lower()
-            if ks.startswith(wl_prefixes) or bool(_watchlist_site_prefix(ks)):
-                removed_sent += 1
-            else:
-                kept[k] = v
-        if removed_sent:
-            _save_json(SENT_POSTS_FILE, kept)
-            path = _file_path(SENT_POSTS_FILE)
-            sig_after = _sent_file_sig(path)
-            if sig_after is not None:
-                _sent_cache = {
-                    "path": path,
-                    "sig": sig_after,
-                    "data": kept,
-                    "keys": _build_sent_keys(kept),
-                }
-            else:
-                _sent_cache = None
-
-        fp = _load_wl_fingerprints_unlocked()
-        removed_fp = len(fp.get("ids") or []) + len(fp.get("entries") or [])
-        _wl_fp_cache = {"ids": [], "entries": []}
-        _save_json(WATCHLIST_FINGERPRINTS_FILE, _wl_fp_cache)
-    return removed_sent, removed_fp
-
-
 # ===============================================================
 # BOT STATE (Polling persistence)
 # ===============================================================

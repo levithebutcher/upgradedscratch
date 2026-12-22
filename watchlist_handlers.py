@@ -29,7 +29,6 @@ from media_engine.direct_runner import run_direct_job
 from rich_messages import format_watchlist_rich_markdown, send_rich_message_safe
 from storage import (
     add_watchlist_item,
-    clear_watchlist_history,
     get_user_settings,
     get_watchlist,
     is_post_sent,
@@ -472,8 +471,6 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
     if filtered:
         nav.insert(0, InlineKeyboardButton("🔄 Check All", callback_data="wl:check"))
     rows.append(nav)
-    if scope_sk == "all":
-        rows.append([InlineKeyboardButton("🧹 Reset Watch History", callback_data="wl:reset_ask")])
     markup = InlineKeyboardMarkup(rows)
 
     fallback_lines = [f"<blockquote>📋 <b>{html.escape(title)}</b>"]
@@ -993,38 +990,6 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         removed = remove_watchlist_item(wid)
         await query.answer("Unfollowed" if removed else "Not found", show_alert=not removed)
         await _show_following_rich(query.message.chat_id, context, scope_sk)
-        return
-
-    if data == "wl:reset_ask":
-        await query.answer()
-        await query.message.reply_text(
-            "<blockquote>🧹 <b>Reset Watchlist History?</b>\n"
-            "This clears only <b>/watch</b> sent keys &amp; fingerprints on Drive.\n"
-            "• Your <b>6+ followed models</b> stay safe.\n"
-            "• All <b>/forums</b> history stays untouched.</blockquote>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("✅ Yes, Reset", callback_data="wl:reset_do"),
-                    InlineKeyboardButton("❌ Cancel", callback_data="wl:close"),
-                ]
-            ]),
-        )
-        return
-
-    if data == "wl:reset_do":
-        removed_sent, removed_fp = clear_watchlist_history()
-        await query.answer("Watchlist history reset ✅")
-        try:
-            await query.message.edit_text(
-                f"<blockquote>✅ <b>Watchlist History Reset to Zero!</b>\n"
-                f"• Cleared sent keys: <code>{removed_sent}</code>\n"
-                f"• Cleared fingerprints: <code>{removed_fp}</code>\n"
-                f"<i>Next poll will re-check your followed models fresh.</i></blockquote>",
-                parse_mode=ParseMode.HTML,
-            )
-        except Exception:
-            pass
         return
 
     if data == "wl:check":
