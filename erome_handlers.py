@@ -10,9 +10,10 @@
 
 import asyncio
 import html
+import io
 import logging
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
@@ -134,6 +135,118 @@ def _find_profile_by_id(pid: str) -> dict | None:
     return None
 
 
+async def _fetch_photo_bytes(session, url: str) -> bytes | None:
+    try:
+        r = await session.get(
+            url,
+            headers={"Referer": "https://www.erome.com/"},
+            timeout=30,
+            allow_redirects=True,
+        )
+        ct = (r.headers.get("content-type") or "").lower()
+        if r.status_code == 200 and r.content and "text/html" not in ct:
+            return bytes(r.content)
+    except Exception as e:
+        logger.debug(f"Erome photo fetch failed ({url}): {e}")
+    return None
+
+
+async def send_erome_photos_for_posts(
+    bot,
+    chat_id: int,
+    details_list: list[dict],
+    *,
+    reply_to: int | None = None,
+    cancel_check=None,
+) -> tuple[int, list[str]]:
+    """Download and send Erome album photos first (batches of 10), returning (sent_count, delivered_album_ids)."""
+    posts_with_photos = [d for d in details_list if d.get("photos")]
+    if not posts_with_photos:
+        return 0, []
+
+    from curl_cffi.requests import AsyncSession
+
+    total_sent = 0
+    delivered_ids: list[str] = []
+    async with AsyncSession(impersonate="chrome124", max_clients=8) as session:
+        for det in posts_with_photos:
+            if cancel_check and cancel_check():
+                break
+            photo_urls = list(det.get("photos") or [])
+            title = str(det.get("title") or "Erome Album")[:160]
+            post_url = str(det.get("post_url") or "")
+            caption_txt = f"🖼️ <b>{html.escape(title)}</b>\n🔗 {html.escape(post_url)}" if post_url else f"🖼️ <b>{html.escape(title)}</b>"
+
+            downloaded: list[bytes] = []
+            for idx in range(0, len(photo_urls), 6):
+                if cancel_check and cancel_check():
+                    break
+                chunk_urls = photo_urls[idx : idx + 6]
+                results = await asyncio.gather(*(_fetch_photo_bytes(session, u) for u in chunk_urls))
+                for b in results:
+                    if b:
+                        downloaded.append(b)
+
+            if not downloaded:
+                continue
+
+            post_sent = 0
+            for b_idx in range(0, len(downloaded), 10):
+                if cancel_check and cancel_check():
+                    break
+                batch = downloaded[b_idx : b_idx + 10]
+                if len(batch) == 1:
+                    try:
+                        await bot.send_photo(
+                            chat_id=chat_id,
+                            photo=io.BytesIO(batch[0]),
+                            caption=caption_txt if b_idx == 0 else None,
+                            parse_mode=ParseMode.HTML if b_idx == 0 else None,
+                            reply_to_message_id=reply_to if b_idx == 0 else None,
+                        )
+                        post_sent += 1
+                    except Exception as e:
+                        logger.warning(f"Erome single send_photo failed: {e}")
+                    continue
+
+                media = [
+                    InputMediaPhoto(
+                        media=io.BytesIO(raw_b),
+                        caption=caption_txt if (b_idx == 0 and i == 0) else None,
+                        parse_mode=ParseMode.HTML if (b_idx == 0 and i == 0) else None,
+                    )
+                    for i, raw_b in enumerate(batch)
+                ]
+                try:
+                    await bot.send_media_group(
+                        chat_id=chat_id,
+                        media=media,
+                        reply_to_message_id=reply_to if b_idx == 0 else None,
+                    )
+                    post_sent += len(batch)
+                except Exception as e:
+                    logger.warning(f"Erome photo send_media_group failed ({e}); falling back individually.")
+                    for i, raw_b in enumerate(batch):
+                        try:
+                            await bot.send_photo(
+                                chat_id=chat_id,
+                                photo=io.BytesIO(raw_b),
+                                caption=caption_txt if (b_idx == 0 and i == 0) else None,
+                                parse_mode=ParseMode.HTML if (b_idx == 0 and i == 0) else None,
+                            )
+                            post_sent += 1
+                        except Exception:
+                            pass
+
+            total_sent += post_sent
+            if post_sent > 0 and post_url:
+                aid = extract_erome_album_id(post_url)
+                if aid:
+                    delivered_ids.append(aid)
+
+    return total_sent, delivered_ids
+
+
 async def _save_and_baseline_profile(profile_url: str) -> tuple[bool, dict, int]:
     username = extract_erome_username(profile_url)
     if not username:
@@ -216,7 +329,7 @@ async def _deliver_erome_albums(
             )
             try:
                 det = await asyncio.to_thread(get_erome_post_details, alb["url"], priority=priority)
-                if has_post_actionable_content(det):
+                if has_post_actionable_content(det) or bool(det.get("photos")):
                     details_list.append(det)
                 else:
                     outcome["skipped"] += 1
@@ -249,32 +362,47 @@ async def _deliver_erome_albums(
                 update_manual_status(chat_id, stage="Queued (polling finishing)")
 
             delivered_ids: list[str] = []
-
-            def _on_done(post_url: str, _v_ok: int, _v_skip: int) -> None:
-                aid = extract_erome_album_id(post_url)
-                if aid:
-                    delivered_ids.append(aid)
-
-            async with acquire_manual_direct_slot(
-                chat_id, label=label, is_cancelled_fn=cancel_fn
-            ):
-                run_res = await run_direct_job(
+            photos_sent = 0
+            if any(d.get("photos") for d in details_list):
+                update_manual_status(chat_id, stage="Sending photos first")
+                photos_sent, photo_aids = await send_erome_photos_for_posts(
                     bot,
                     chat_id,
                     details_list,
-                    priority,
-                    label=label,
-                    status_msg=status_msg,
-                    reply_markup=build_stop_keyboard(),
+                    reply_to=reply_to,
                     cancel_check=cancel_fn,
-                    on_post_done=_on_done,
-                    on_status_update=on_stage,
                 )
+                delivered_ids.extend(photo_aids)
+
+            video_details = [d for d in details_list if has_post_actionable_content(d)]
+
+            def _on_done(post_url: str, _v_ok: int, _v_skip: int) -> None:
+                aid = extract_erome_album_id(post_url)
+                if aid and aid not in delivered_ids:
+                    delivered_ids.append(aid)
+
+            run_res = {"posts_succeeded": 0, "posts_failed": 0, "videos_uploaded": 0, "cancelled": cancel_fn()}
+            if video_details and not cancel_fn():
+                async with acquire_manual_direct_slot(
+                    chat_id, label=label, is_cancelled_fn=cancel_fn
+                ):
+                    run_res = await run_direct_job(
+                        bot,
+                        chat_id,
+                        video_details,
+                        priority,
+                        label=label,
+                        status_msg=status_msg,
+                        reply_markup=build_stop_keyboard(),
+                        cancel_check=cancel_fn,
+                        on_post_done=_on_done,
+                        on_status_update=on_stage,
+                    )
 
             if username_for_seen and delivered_ids:
                 mark_erome_seen_ids(username_for_seen, delivered_ids, update_checked_at=True)
 
-            outcome["done_ok"] = int(run_res.get("posts_succeeded", 0))
+            outcome["done_ok"] = int(run_res.get("posts_succeeded", 0)) or (1 if photos_sent > 0 and not video_details else 0)
             outcome["skipped"] += int(run_res.get("posts_failed", 0))
             outcome["videos"] = int(run_res.get("videos_uploaded", 0))
             cancelled_flag = bool(run_res.get("cancelled") or cancel_fn())
@@ -283,7 +411,7 @@ async def _deliver_erome_albums(
                 outcome["outcome"] = "stopped"
                 await bot.send_message(
                     chat_id,
-                    f"<blockquote>🛑 <b>Stopped</b> • {outcome['videos']} video(s) uploaded.</blockquote>",
+                    f"<blockquote>🛑 <b>Stopped</b> • {photos_sent} photo(s), {outcome['videos']} video(s) uploaded.</blockquote>",
                     parse_mode=ParseMode.HTML,
                 )
             else:
@@ -291,7 +419,7 @@ async def _deliver_erome_albums(
                     chat_id,
                     (
                         f"<blockquote>✅ <b>{html.escape(label)}</b> complete\n"
-                        f"Albums: <b>{outcome['done_ok']}/{len(details_list)}</b> • Videos: <b>{outcome['videos']}</b></blockquote>"
+                        f"Albums: <b>{len(delivered_ids)}/{len(details_list)}</b> • Photos: <b>{photos_sent}</b> • Videos: <b>{outcome['videos']}</b></blockquote>"
                     ),
                     parse_mode=ParseMode.HTML,
                 )

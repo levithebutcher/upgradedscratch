@@ -205,8 +205,29 @@ def get_erome_post_details(url: str, priority: list | None = None) -> dict:
             thumb_cands.append(u)
 
     videos: list[str] = []
+    photos: list[str] = []
     seen_v: set[str] = set()
+    seen_p: set[str] = set()
     for group in soup.select(".media-group"):
+        player = group.select_one("video.player") or group.select_one("video")
+        if not player:
+            # Photo group (or image inside .media-group without video)
+            for img in group.select("img.img-front, .img[data-src], img[data-src], img[src]"):
+                cand_p = (img.get("data-src") or img.get("src") or "").strip()
+                if not cand_p or cand_p.startswith("data:"):
+                    continue
+                pu = urljoin(final_url, cand_p)
+                if not pu.startswith(("http://", "https://")):
+                    continue
+                if any(skip in pu.lower() for skip in ("/assets/", "avatar", "favicon", "logo")):
+                    continue
+                if pu not in seen_p:
+                    seen_p.add(pu)
+                    photos.append(pu)
+                if len(thumb_cands) < 3 and _base._is_valid_thumb_url(pu) and pu not in thumb_cands:
+                    thumb_cands.append(pu)
+            continue
+
         if not thumb_cands:
             img = group.select_one(".img[data-src], img[data-src], img[src]")
             if img:
@@ -215,9 +236,6 @@ def get_erome_post_details(url: str, priority: list | None = None) -> dict:
                     tu = urljoin(final_url, cand_t)
                     if tu.startswith(("http://", "https://")) and _base._is_valid_thumb_url(tu):
                         thumb_cands.append(tu)
-        player = group.select_one("video.player") or group.select_one("video")
-        if not player:
-            continue
         sources = [
             tag for tag in player.select("source[src]")
             if ".mp4" in (tag.get("src") or "").lower()
@@ -251,4 +269,6 @@ def get_erome_post_details(url: str, priority: list | None = None) -> dict:
         "comment_all_grouped": {},
         "related_topics": [],
     }
-    return _base._build_post_details_payload(base_payload, eff_prio, "Erome", None)
+    payload = _base._build_post_details_payload(base_payload, eff_prio, "Erome", None)
+    payload["photos"] = photos
+    return payload

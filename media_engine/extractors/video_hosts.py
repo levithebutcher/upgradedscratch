@@ -2362,7 +2362,6 @@ async def resolve_leakedzone(url: str, custom_title: str = None) -> dict:
                     "headers": {
                         "User-Agent": DEFAULT_USER_AGENT,
                         "Referer": f"{parsed.scheme or 'https'}://{parsed.netloc}/",
-                        "Origin": f"{parsed.scheme or 'https'}://{parsed.netloc}"
                     }
                 }
         except Exception as e:
