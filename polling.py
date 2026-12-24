@@ -1056,18 +1056,23 @@ async def _poll_single_site(
             site_key=site_key,
             dups_skipped=dups_skipped,
         )
-        logger.exception(f"Polling [{site_key}] error: {e}")
-        try:
-            err_msg = (
-                f"<blockquote>⚠️ <b>Poll Error • {html.escape(site_label)}</b>\n"
-                f"<code>{html.escape(str(e)[:250])}</code>\n"
-                "<i>Will retry from last checkpoint next cycle.</i></blockquote>"
-            )
-            await _call_with_retry_after(
-                lambda: bot.send_message(chat_id=target_chat_id, text=err_msg, parse_mode=ParseMode.HTML)
-            )
-        except TelegramError:
-            pass
+        err_str = str(e)
+        is_waf_403 = getattr(e, "status_code", 0) == 403 or "HTTP Error 403" in err_str
+        if is_waf_403:
+            logger.warning(f"Polling [{site_key}]: blocked by host WAF/Cloudflare (HTTP 403); skipping this cycle.")
+        else:
+            logger.exception(f"Polling [{site_key}] error: {e}")
+            try:
+                err_msg = (
+                    f"<blockquote>⚠️ <b>Poll Error • {html.escape(site_label)}</b>\n"
+                    f"<code>{html.escape(err_str[:250])}</code>\n"
+                    "<i>Will retry from last checkpoint next cycle.</i></blockquote>"
+                )
+                await _call_with_retry_after(
+                    lambda: bot.send_message(chat_id=target_chat_id, text=err_msg, parse_mode=ParseMode.HTML)
+                )
+            except TelegramError:
+                pass
         return _make_site_poll_result(
             site_key,
             site_label,

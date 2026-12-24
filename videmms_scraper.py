@@ -704,7 +704,7 @@ def get_videmms_site_recent_posts(
     fallback_forum_url: str | None = None,
 ) -> list[dict]:
     """Scan usable VideMMS24 forums at low concurrency to avoid curl(35) resets."""
-    forums = get_videmms_usable_forums(force_refresh=True)
+    forums = get_videmms_usable_forums(force_refresh=False)
     if not forums and fallback_forum_url:
         forums = [{"id": "default", "title": "VideMMS Forum", "url": fallback_forum_url}]
     if not forums:
@@ -766,7 +766,7 @@ def get_videmms_site_filtered_posts(
     fallback_forum_url: str | None = None,
 ) -> dict:
     """Scan usable VideMMS24 forums for catch-up posts within filter_spec window."""
-    forums = get_videmms_usable_forums(force_refresh=True)
+    forums = get_videmms_usable_forums(force_refresh=False)
     if not forums and fallback_forum_url:
         forums = [{"id": "default", "title": "VideMMS Forum", "url": fallback_forum_url}]
     if not forums:
