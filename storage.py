@@ -959,6 +959,7 @@ def get_watchlist() -> list[dict]:
                     "last_new_dt": str(it.get("last_new_dt") or ""),
                     "last_error": str(it.get("last_error") or ""),
                     "head_hash": str(it.get("head_hash") or ""),
+                    "post_count": int(it.get("post_count") or 0),
                 })
         return out
 
@@ -969,8 +970,9 @@ def update_watchlist_item_health(
     last_new_dt: str | None = None,
     last_error: str = "",
     head_hash: str | None = None,
+    post_count: int | None = None,
 ) -> None:
-    """Update per-model poll timestamp, newest video date anchor, head_hash, and error status."""
+    """Update per-model poll timestamp, newest video date anchor, head_hash, post_count, and error status."""
     tid = str(item_id or "").strip()
     if not tid:
         return
@@ -989,6 +991,8 @@ def update_watchlist_item_health(
                     it["last_new_dt"] = str(last_new_dt)
                 if head_hash is not None:
                     it["head_hash"] = str(head_hash)
+                if post_count is not None and post_count >= 0:
+                    it["post_count"] = int(post_count)
                 changed = True
                 break
         if changed:

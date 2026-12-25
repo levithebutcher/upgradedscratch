@@ -111,26 +111,30 @@ def format_watchlist_rich_markdown(
     site_counts: list[tuple[str, int]],
     items: list[dict],
 ) -> str:
-    """Build Bot API 10.5 Rich Message markdown for /watch Following lists."""
+    """Build clean 3-column Bot API 10.5 Rich Message markdown for /watch Following lists."""
     parts = [f"### {_escape_md_cell(title)}"]
-    if site_counts:
-        parts.append("")
-        parts.append("| Site | Following |")
-        parts.append("| :--- | :---: |")
-        for label, cnt in site_counts:
-            parts.append(f"| **{_escape_md_cell(label)}** | {cnt} |")
     if items:
         parts.append("")
-        for i, it in enumerate(items[:25], 1):
+        parts.append("| # • Model | Site | Count |")
+        parts.append("| :--- | :--- | :---: |")
+        for i, it in enumerate(items[:30], 1):
             lbl = _escape_md_cell(it.get("label") or "Model")
             site_lbl = _escape_md_cell(it.get("site_label") or it.get("site_key") or "")
+            cnt_val = it.get("post_count")
+            cnt_str = str(cnt_val) if (isinstance(cnt_val, int) and cnt_val > 0) else "-"
             url = str(it.get("url") or "").strip().replace(")", "%29").replace("(", "%28")
-            if url.startswith(("http://", "https://")):
-                parts.append(f"{i}. [{lbl}]({url}) — `{site_lbl}`")
-            else:
-                parts.append(f"{i}. **{lbl}** — `{site_lbl}`")
-        if len(items) > 25:
-            parts.append(f"\n_+{len(items) - 25} more_")
+            model_cell = f"{i}. [{lbl}]({url})" if url.startswith(("http://", "https://")) else f"{i}. **{lbl}**"
+            parts.append(f"| {model_cell} | {site_lbl} | {cnt_str} |")
+        if len(items) > 30:
+            parts.append(f"\n_+{len(items) - 30} more_")
+        parts.extend([
+            "",
+            "**Chat Commands:**",
+            "- `3` or `name` → manually poll that model",
+            "- `all` → manually poll all models",
+            "- `unfollow 3` (or `del 3`) → remove #3",
+            "- `cancel` → exit",
+        ])
     else:
         parts.append("")
         parts.append("_No followed models yet._")
