@@ -14,32 +14,41 @@
 # ---------------------------------------------------------------
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import hashlib
 import html
 import logging
 import re
+import uuid
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import ContextTypes
 
 from config import OWNER_ID, POLL_FORUM_CHAT_ID, POLL_WATCHLIST_THREAD_ID, is_admin
+from flood_guard import send_message_safe
 from forum_handlers import end_scrape, is_chat_busy, is_scrape_cancelled, start_scrape
 from keyboards import build_stop_keyboard
 from media_engine.direct_runner import run_direct_job
 from rich_messages import format_watchlist_rich_markdown, send_rich_message_safe
 from storage import (
     add_watchlist_item,
+    clear_watchlist_job_checkpoints,
     extract_wl_media_id,
     get_user_settings,
     get_watchlist,
     is_post_sent,
     is_watchlist_duplicate,
+    list_watchlist_job_checkpoints,
     mark_post_sent,
     normalize_wl_title,
     record_watchlist_fingerprint,
     remove_watchlist_item,
+    remove_watchlist_job_checkpoint,
+    save_watchlist_job_checkpoint,
+    update_watchlist_item_health,
 )
+from time_filters import parse_iso_to_ist
 from transfer_coordinator import (
     acquire_direct_slot,
     acquire_manual_direct_slot,
@@ -47,10 +56,14 @@ from transfer_coordinator import (
     unregister_poll_cancel,
 )
 from watchlist_adapters import (
+    SORT_LABELS,
     WATCHLIST_SITES,
     WATCHLIST_SITE_ORDER,
+    compute_head_hash,
     detect_watchlist_site_key,
+    get_watchlist_model_inventory,
     get_watchlist_model_posts,
+    get_watchlist_model_range,
     get_watchlist_post_details,
     is_watchlist_video_url,
     search_watchlist_models,
@@ -149,6 +162,69 @@ def _search_menu_keyboard(sk: str) -> InlineKeyboardMarkup:
         ],
         [InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{sk}")],
     ])
+
+
+def _model_action_keyboard(ck: str, sk: str, is_followed: bool = False) -> InlineKeyboardMarkup:
+    fol_btn = (
+        InlineKeyboardButton("🗑 Unfollow", callback_data=f"wl:unfol:{ck}")
+        if is_followed
+        else InlineKeyboardButton("➕ Follow (Auto)", callback_data=f"wl:add:{ck}")
+    )
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(SORT_LABELS["newest"], callback_data=f"wl:flt:{ck}:newest"),
+            InlineKeyboardButton(SORT_LABELS["views"], callback_data=f"wl:flt:{ck}:views"),
+        ],
+        [
+            InlineKeyboardButton(SORT_LABELS["longest"], callback_data=f"wl:flt:{ck}:longest"),
+            InlineKeyboardButton(SORT_LABELS["oldest"], callback_data=f"wl:flt:{ck}:oldest"),
+        ],
+        [
+            fol_btn,
+            InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{sk}"),
+        ],
+    ])
+
+
+def _is_model_followed(site_key: str, url: str) -> bool:
+    u_low = str(url or "").strip().rstrip("/").lower()
+    return any(
+        it["site_key"] == site_key and it["url"].strip().rstrip("/").lower() == u_low
+        for it in get_watchlist()
+    )
+
+
+def _format_health_badge(it: dict) -> str:
+    err = (it.get("last_error") or "").strip()
+    if err:
+        return f"⚠️ {err[:22]}"
+    chk = it.get("last_checked_at") or ""
+    if not chk:
+        return "🆕 pending"
+    dt = parse_iso_to_ist(chk)
+    if not dt:
+        return "✅"
+    mins = max(0, int((datetime.now(dt.tzinfo) - dt).total_seconds() // 60))
+    if mins < 60:
+        return f"✅ {mins}m ago"
+    hrs = mins // 60
+    return f"✅ {hrs}h ago" if hrs < 48 else f"✅ {hrs // 24}d ago"
+
+
+def _parse_range_input(raw: str) -> tuple[int, int, int | None] | None:
+    s = (raw or "").strip().lower()
+    m_p = re.fullmatch(r"p\s*(\d+)", s)
+    if m_p:
+        pg = max(1, min(500, int(m_p.group(1))))
+        return (1, 60, pg)
+    m_rng = re.fullmatch(r"(\d+)\s*[-:]\s*(\d+)", s)
+    if m_rng:
+        a, b = int(m_rng.group(1)), int(m_rng.group(2))
+        if a >= 1 and b >= a:
+            return (a, min(a + 99, b), None)
+    if s.isdigit() and int(s) >= 1:
+        return (1, min(100, int(s)), None)
+    return None
 
 
 def _result_limit_keyboard(cache_key: str, total: int, back_cb: str) -> InlineKeyboardMarkup:
@@ -476,8 +552,20 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
         title = f"{_site_label(scope_sk)} — Followed Models ({len(filtered)})"
         back_cb = f"wl:site:{scope_sk}"
 
-    enriched = [{**it, "site_label": _site_label(it["site_key"])} for it in filtered]
+    if context is not None and getattr(context, "user_data", None) is not None and filtered:
+        context.user_data["awaiting_watch"] = {
+            "kind": "following_cmd",
+            "scope_sk": scope_sk,
+            "items": filtered,
+        }
+
+    enriched = [
+        {**it, "site_label": f"{_site_label(it['site_key'])} ({_format_health_badge(it)})"}
+        for it in filtered
+    ]
     md = format_watchlist_rich_markdown(title, counts, enriched)
+    if filtered:
+        md += "\n\n_Type number (e.g. `3`) or name in chat to poll ONLY that model, or `unfollow 3`._"
 
     rows: list[list[InlineKeyboardButton]] = []
     for it in filtered[:10]:
@@ -503,6 +591,7 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
                 f"{i}. <a href=\"{html.escape(it['url'], quote=True)}\">{html.escape(it['label'][:40])}</a>"
                 f" — <code>{html.escape(it['site_label'])}</code>"
             )
+        fallback_lines.append("\n<i>Type a number (e.g. 3) or name to poll that model, or unfollow 3.</i>")
     else:
         fallback_lines.append("<i>No followed models yet.</i>")
     fallback_lines.append("</blockquote>")
@@ -523,73 +612,192 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
         )
 
 
+def _model_cutoff_dt(it: dict):
+    """Return cutoff IST datetime = max(last_new_dt, added_at) - 2m buffer (date-wise polling)."""
+    cands = []
+    for key in ("last_new_dt", "added_at"):
+        dt = parse_iso_to_ist(it.get(key) or "")
+        if dt is not None:
+            cands.append(dt)
+    if not cands:
+        return None
+    return max(cands) - timedelta(minutes=2)
+
+
+async def _poll_single_watchlist_item(
+    bot,
+    target_chat_id: int | str,
+    it: dict,
+    *,
+    thread_id: int | None,
+    uid: int,
+    suppress_summary: bool = True,
+    pre_posts: list[dict] | None = None,
+    fetch_err: str | None = None,
+) -> dict:
+    """Date-wise incremental poll for one followed model (no baseline URL marking required)."""
+    sk = it["site_key"]
+    murl = it["url"]
+    mlabel = it["label"]
+
+    if fetch_err:
+        update_watchlist_item_health(it["id"], last_error=fetch_err)
+        return {"sent": 0, "found": 0, "dups": 0, "links": 0, "error": fetch_err}
+
+    posts = pre_posts
+    if posts is None:
+        try:
+            posts = await asyncio.to_thread(get_watchlist_model_posts, sk, murl, 12, sort_key="newest")
+        except Exception as e:
+            err_s = str(e)[:120]
+            logger.warning(f"Watchlist fetch failed ({sk} {mlabel}): {err_s}")
+            update_watchlist_item_health(it["id"], last_error=err_s)
+            return {"sent": 0, "found": 0, "dups": 0, "links": 0, "error": err_s}
+
+    if not posts:
+        update_watchlist_item_health(it["id"], last_error="")
+        return {"sent": 0, "found": 0, "dups": 0, "links": 0, "error": ""}
+
+    new_hash = compute_head_hash(posts)
+    if it.get("head_hash") and new_hash == it.get("head_hash"):
+        update_watchlist_item_health(it["id"], last_error="", head_hash=new_hash)
+        return {"sent": 0, "found": 0, "dups": 0, "links": 0, "error": ""}
+
+    cutoff_dt = _model_cutoff_dt(it)
+    dups_skipped = 0
+    new_posts: list[dict] = []
+    max_dt_seen = None
+
+    # Sites without listing-card dates (xvideo, leakedzone, thotchicks) need a quick detail dt check
+    needs_detail_dt = sk in ("xvideo", "leakedzone", "thotchicks")
+    detail_checked = 0
+
+    for p in posts:
+        key = f"wl:{sk}:{p['url']}"
+        if is_post_sent(key):
+            continue
+
+        p_dt = p.get("dt_ist")
+        if p_dt is None and needs_detail_dt and cutoff_dt is not None and detail_checked < 6:
+            detail_checked += 1
+            try:
+                det = await asyncio.to_thread(get_watchlist_post_details, p["url"])
+                p_dt = det.get("dt_ist")
+                if p_dt is not None:
+                    p["dt_ist"] = p_dt
+                if det.get("duration_s") and not p.get("duration_s"):
+                    p["duration_s"] = det["duration_s"]
+            except Exception:
+                pass
+
+        if cutoff_dt is not None and p_dt is not None:
+            if p_dt <= cutoff_dt:
+                # Date-wise early stop: older than Follow/last-new anchor
+                break
+
+        if p_dt is not None and (max_dt_seen is None or p_dt > max_dt_seen):
+            max_dt_seen = p_dt
+
+        dup_layer = is_watchlist_duplicate(sk, p["url"], p.get("title", ""), model_name=mlabel)
+        if dup_layer:
+            dups_skipped += 1
+            mark_post_sent(key)
+            logger.info("Watchlist [%s]: skipped dup (%s) '%s'", sk, dup_layer, (p.get("title") or "")[:80])
+            continue
+        new_posts.append(p)
+
+    if not new_posts:
+        update_watchlist_item_health(
+            it["id"],
+            last_new_dt=max_dt_seen.isoformat() if max_dt_seen else None,
+            last_error="",
+            head_hash=new_hash,
+        )
+        return {"sent": 0, "found": 0, "dups": dups_skipped, "links": 0, "error": ""}
+
+    batch = new_posts[:5]
+    batch.reverse()  # Oldest -> newest chronological order
+    res = await _deliver_watchlist_posts(
+        bot,
+        target_chat_id,
+        batch,
+        uid,
+        title=mlabel,
+        site_label=_site_label(sk),
+        site_key=sk,
+        model_name=mlabel,
+        message_thread_id=thread_id,
+        is_polling=True,
+        suppress_summary=suppress_summary,
+    )
+    for u in res["done_urls"]:
+        mark_post_sent(f"wl:{sk}:{u}")
+    delivered_n = int(res["delivered"] or 0)
+    update_watchlist_item_health(
+        it["id"],
+        last_new_dt=max_dt_seen.isoformat() if (max_dt_seen and delivered_n > 0) else None,
+        last_error="",
+        head_hash=new_hash if (delivered_n > 0 or not res.get("link_only")) else None,
+    )
+    return {
+        "sent": delivered_n,
+        "found": len(batch),
+        "dups": dups_skipped + int(res["dups_skipped"] or 0),
+        "links": int(res["link_only"] or 0),
+        "error": "",
+    }
+
+
 async def poll_watchlist(
     bot,
     target_chat_id: int | str,
     *,
     suppress_summary: bool = False,
 ) -> dict:
-    """Check all followed models/creators using isolated 3-layer Watchlist dedup."""
+    """Check all followed models/creators in parallel (4x) using date-wise anchors & 3-layer dedup."""
     items = get_watchlist()
     if not items:
         return {"sent_count": 0, "total_found": 0, "dups_skipped": 0, "link_only": 0}
     thread_id = _resolve_watchlist_thread_id(target_chat_id)
     uid = int(OWNER_ID or 0)
+
+    # Parallel HTML fetch across followed models (4x concurrency, 12s timeout each)
+    sem = asyncio.Semaphore(4)
+
+    async def _fetch_one(it: dict) -> tuple[dict, list[dict] | None, str | None]:
+        async with sem:
+            try:
+                posts = await asyncio.wait_for(
+                    asyncio.to_thread(get_watchlist_model_posts, it["site_key"], it["url"], 12, sort_key="newest"),
+                    timeout=12.0,
+                )
+                return it, posts, None
+            except Exception as e:
+                err_s = str(e)[:120] or type(e).__name__
+                logger.warning(f"Watchlist fetch failed ({it['site_key']} {it['label']}): {err_s}")
+                return it, None, err_s
+
+    fetched = await asyncio.gather(*(_fetch_one(it) for it in items))
+
     sent_count = 0
     total_found = 0
     dups_skipped = 0
     link_only = 0
-
-    for it in items:
-        sk = it["site_key"]
-        murl = it["url"]
-        mlabel = it["label"]
-        try:
-            posts = await asyncio.to_thread(get_watchlist_model_posts, sk, murl, 12)
-        except Exception as e:
-            logger.debug(f"Watchlist fetch failed ({sk} {mlabel}): {e}")
-            continue
-        new_posts: list[dict] = []
-        for p in posts:
-            key = f"wl:{sk}:{p['url']}"
-            if is_post_sent(key):
-                continue
-            # Pre-download fast dedup: Layer 0 (shared KVS/site ID) & Layer 1 (normalized title)
-            dup_layer = is_watchlist_duplicate(sk, p["url"], p.get("title", ""), model_name=mlabel)
-            if dup_layer:
-                dups_skipped += 1
-                mark_post_sent(key)
-                logger.info(
-                    "Watchlist [%s]: skipped dup (%s) '%s'",
-                    sk,
-                    dup_layer,
-                    (p.get("title") or "")[:80],
-                )
-                continue
-            new_posts.append(p)
-        if not new_posts:
-            continue
-        batch = new_posts[:5]
-        batch.reverse()  # Oldest -> newest chronological order
-        total_found += len(batch)
-        res = await _deliver_watchlist_posts(
+    for it, posts, ferr in fetched:
+        r = await _poll_single_watchlist_item(
             bot,
             target_chat_id,
-            batch,
-            uid,
-            title=mlabel,
-            site_label=_site_label(sk),
-            site_key=sk,
-            model_name=mlabel,
-            message_thread_id=thread_id,
-            is_polling=True,
+            it,
+            thread_id=thread_id,
+            uid=uid,
             suppress_summary=suppress_summary,
+            pre_posts=posts,
+            fetch_err=ferr,
         )
-        for u in res["done_urls"]:
-            mark_post_sent(f"wl:{sk}:{u}")
-        sent_count += int(res["delivered"] or 0)
-        dups_skipped += int(res["dups_skipped"] or 0)
-        link_only += int(res["link_only"] or 0)
+        sent_count += r["sent"]
+        total_found += r["found"]
+        dups_skipped += r["dups"]
+        link_only += r["links"]
 
     return {
         "sent_count": sent_count,
@@ -597,6 +805,64 @@ async def poll_watchlist(
         "dups_skipped": dups_skipped,
         "link_only": link_only,
     }
+
+
+async def _run_watchlist_manual_job(
+    bot,
+    chat_id: int | str,
+    posts: list[dict],
+    user_id: int,
+    *,
+    title: str,
+    site_key: str,
+    job_id: str | None = None,
+) -> dict:
+    """Deliver a manual /watch job with restart checkpointing."""
+    jid = job_id or uuid.uuid4().hex[:8]
+    save_watchlist_job_checkpoint(jid, int(chat_id), int(user_id), title, site_key, posts)
+    res = await _deliver_watchlist_posts(
+        bot,
+        chat_id,
+        posts,
+        user_id,
+        title=title,
+        site_label=_site_label(site_key),
+        site_key=site_key,
+        model_name=title,
+    )
+    remove_watchlist_job_checkpoint(jid)
+    return res
+
+
+async def send_watchlist_resume_prompts(bot) -> None:
+    """On bot restart, prompt each chat with interrupted /watch manual jobs to Resume or Discard."""
+    cps = list_watchlist_job_checkpoints()
+    if not cps:
+        return
+    by_chat: dict[int, list[dict]] = {}
+    for cp in cps:
+        cid = int(cp.get("chat_id", 0))
+        if cid:
+            by_chat.setdefault(cid, []).append(cp)
+    for cid, jobs in by_chat.items():
+        labels = [html.escape(str(j.get("label") or "Watchlist")) for j in jobs[:5]]
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton(f"▶️ Resume All ({len(jobs)})", callback_data="wl:resall"),
+            InlineKeyboardButton("🗑 Discard", callback_data="wl:resdrop"),
+        ]])
+        try:
+            await send_message_safe(
+                bot,
+                cid,
+                (
+                    f"<blockquote>🔄 <b>Interrupted /watch Jobs Found ({len(jobs)})</b>\n"
+                    f"• {', '.join(labels)}</blockquote>"
+                ),
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        except Exception as e:
+            logger.warning(f"Could not send watchlist resume prompt to {cid}: {e}")
 
 
 async def handle_direct_watchlist_url(
@@ -640,15 +906,10 @@ async def handle_direct_watchlist_url(
     ck = _stable_key("u", f"{site_key}:{url}")
     _put_cache(context, "wl_cache", ck, {"site_key": site_key, "label": label, "url": url})
     await msg.reply_text(
-        f"<blockquote>👤 <b>{html.escape(label)}</b> • <code>{html.escape(_site_label(site_key))}</code>\nChoose an action:</blockquote>",
+        f"<blockquote>👤 <b>{html.escape(label)}</b> • <code>{html.escape(_site_label(site_key))}</code>\n"
+        f"Choose a sort filter for manual job, or Follow:</blockquote>",
         parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("➕ Follow (Auto)", callback_data=f"wl:add:{ck}"),
-                InlineKeyboardButton("📥 Fetch Latest 5", callback_data=f"wl:mf:{ck}"),
-            ],
-            [InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{site_key}")],
-        ]),
+        reply_markup=_model_action_keyboard(ck, site_key, _is_model_followed(site_key, url)),
     )
 
 
@@ -752,6 +1013,112 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
             f"Found: <b>{len(posts)}</b> videos — choose how many to send:</blockquote>",
             parse_mode=ParseMode.HTML,
             reply_markup=_result_limit_keyboard(ck, len(posts), f"wl:smenu:{sk}"),
+        )
+        return True
+
+    if kind == "model_range":
+        ck = pending.get("cache_key", "")
+        skey = pending.get("sort_key", "newest")
+        entry = (context.bot_data.get("wl_cache") or {}).get(ck)
+        if not entry:
+            await msg.reply_text("<blockquote>⚠️ Session expired — please pick the model again.</blockquote>", parse_mode=ParseMode.HTML)
+            return True
+        parsed = _parse_range_input(text)
+        if not parsed:
+            await msg.reply_text(
+                "<blockquote>⚠️ Send a number (<code>10</code>), range (<code>11-25</code>), or page (<code>p2</code>).</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return True
+        start_i, end_i, page_only = parsed
+        sk_e = entry["site_key"]
+        status = await msg.reply_text(
+            f"<blockquote>⏳ Fetching <b>{html.escape(entry['label'])}</b> ({html.escape(SORT_LABELS.get(skey, skey))})...</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        posts = await asyncio.to_thread(
+            get_watchlist_model_range,
+            sk_e,
+            entry["url"],
+            sort_key=skey,
+            start=start_i,
+            end=end_i,
+            page_only=page_only,
+        )
+        try:
+            await status.delete()
+        except Exception:
+            pass
+        if not posts:
+            await msg.reply_text("<blockquote>⚠️ No posts found for that range.</blockquote>", parse_mode=ParseMode.HTML)
+            return True
+        await _run_watchlist_manual_job(
+            context.bot,
+            msg.chat_id,
+            posts,
+            user.id,
+            title=entry["label"],
+            site_key=sk_e,
+        )
+        return True
+
+    if kind == "following_cmd":
+        items_list = pending.get("items") or get_watchlist()
+        scope_sk = pending.get("scope_sk", "all")
+        low = text.lower().strip()
+        if low.startswith("unfollow "):
+            arg = low.split(None, 1)[1].strip()
+            target_it = items_list[int(arg) - 1] if (arg.isdigit() and 1 <= int(arg) <= len(items_list)) else None
+            if target_it and remove_watchlist_item(target_it["id"]):
+                await msg.reply_text(f"<blockquote>🗑 Unfollowed <b>{html.escape(target_it['label'])}</b>.</blockquote>", parse_mode=ParseMode.HTML)
+                await _show_following_rich(msg.chat_id, context, scope_sk)
+                return True
+            await msg.reply_text("<blockquote>⚠️ Invalid number to unfollow.</blockquote>", parse_mode=ParseMode.HTML)
+            return True
+
+        targets: list[dict] = []
+        if low.isdigit():
+            idx = int(low)
+            if 1 <= idx <= len(items_list):
+                targets = [items_list[idx - 1]]
+        else:
+            targets = [
+                it for it in items_list
+                if low in it["label"].lower() or low in _site_label(it["site_key"]).lower()
+            ]
+        if not targets:
+            await msg.reply_text(
+                "<blockquote>⚠️ No matching followed model. Type a list number (e.g. <code>2</code>) or model name.</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return True
+
+        uid = int(user.id or OWNER_ID or 0)
+        thread_id = _resolve_watchlist_thread_id(msg.chat_id)
+        status = await msg.reply_text(
+            f"<blockquote>🔄 Checking <b>{len(targets)}</b> selected model(s)...</blockquote>",
+            parse_mode=ParseMode.HTML,
+        )
+        tot_sent, tot_dups = 0, 0
+        for it in targets:
+            r = await _poll_single_watchlist_item(
+                context.bot,
+                msg.chat_id,
+                it,
+                thread_id=thread_id,
+                uid=uid,
+                suppress_summary=False,
+            )
+            tot_sent += r["sent"]
+            tot_dups += r["dups"]
+        try:
+            await status.delete()
+        except Exception:
+            pass
+        dup_txt = f" • {tot_dups} dup skipped" if tot_dups else ""
+        await msg.reply_text(
+            f"<blockquote>✅ Manual poll done: <b>{tot_sent}</b> new video(s){dup_txt}.</blockquote>",
+            parse_mode=ParseMode.HTML,
         )
         return True
 
@@ -932,15 +1299,58 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         sk = entry["site_key"]
         await query.answer()
         await query.message.edit_text(
-            f"<blockquote>👤 <b>{html.escape(entry['label'])}</b> • <code>{html.escape(_site_label(sk))}</code>\nChoose an action:</blockquote>",
+            f"<blockquote>👤 <b>{html.escape(entry['label'])}</b> • <code>{html.escape(_site_label(sk))}</code>\n"
+            f"Choose a sort filter for manual job, or Follow:</blockquote>",
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("➕ Follow (Auto)", callback_data=f"wl:add:{ck}"),
-                    InlineKeyboardButton("📥 Fetch Latest 5", callback_data=f"wl:mf:{ck}"),
-                ],
-                [InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{sk}")],
-            ]),
+            reply_markup=_model_action_keyboard(ck, sk, _is_model_followed(sk, entry["url"])),
+        )
+        return
+
+    if data.startswith("wl:flt:"):
+        parts = data.split(":", 3)
+        if len(parts) != 4:
+            await query.answer("Invalid filter", show_alert=True)
+            return
+        ck, skey = parts[2], parts[3]
+        entry = (context.bot_data.get("wl_cache") or {}).get(ck)
+        if not entry:
+            await query.answer("Expired — search again", show_alert=True)
+            return
+        sk = entry["site_key"]
+        await query.answer("Loading pages & post count...")
+        try:
+            inv = await asyncio.to_thread(get_watchlist_model_inventory, sk, entry["url"], skey)
+        except Exception as e:
+            await query.message.edit_text(
+                f"<blockquote>❌ Could not load feed: <code>{html.escape(str(e)[:180])}</code></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        context.user_data["awaiting_watch"] = {"kind": "model_range", "cache_key": ck, "sort_key": skey}
+        await query.message.edit_text(
+            (
+                f"<blockquote>👤 <b>{html.escape(entry['label'])}</b> • <b>{html.escape(SORT_LABELS.get(skey, skey))}</b>\n"
+                f"📄 Pages Available: <b>{inv['total_pages']}</b>  •  🎬 Posts Available: <b>~{inv['est_total']}</b>\n\n"
+                f"✍️ Type in chat:\n"
+                f"• Number: <code>10</code> (top 10 posts)\n"
+                f"• Range: <code>11-25</code> (posts 11 to 25)\n"
+                f"• Page: <code>p2</code> (page 2 only)</blockquote>"
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:mpick:{ck}")]]),
+        )
+        return
+
+    if data.startswith("wl:unfol:"):
+        ck = data.split(":", 2)[2]
+        entry = (context.bot_data.get("wl_cache") or {}).get(ck)
+        if not entry:
+            await query.answer("Expired", show_alert=True)
+            return
+        remove_watchlist_item(entry["url"])
+        await query.answer("Unfollowed")
+        await query.message.edit_reply_markup(
+            reply_markup=_model_action_keyboard(ck, entry["site_key"], False)
         )
         return
 
@@ -955,21 +1365,40 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         if not added:
             await query.answer("Already following")
             return
-        # Mark existing videos as baseline so polling only sends FUTURE new uploads.
-        baseline_cnt = 0
+        # Date-wise polling uses added_at timestamp (no baseline URL marking needed).
+        await query.answer(f"Following {entry['label']} (date-wise polling from now)", show_alert=True)
         try:
-            existing = await asyncio.to_thread(get_watchlist_model_posts, sk, entry["url"], 12)
-            for p in existing:
-                mark_post_sent(f"wl:{sk}:{p['url']}")
-                baseline_cnt += 1
-        except Exception as e:
-            logger.debug(f"Watchlist baseline seed failed ({sk} {entry['label']}): {e}")
-        await query.answer(
-            f"Following {entry['label']} (baseline: {baseline_cnt} skipped)"
-            if baseline_cnt
-            else f"Following {entry['label']}",
-            show_alert=True,
-        )
+            await query.message.edit_reply_markup(reply_markup=_model_action_keyboard(ck, sk, True))
+        except Exception:
+            pass
+        return
+
+    if data == "wl:resdrop":
+        clear_watchlist_job_checkpoints(query.message.chat_id)
+        await query.answer("Discarded")
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        return
+
+    if data == "wl:resall":
+        cps = list_watchlist_job_checkpoints(query.message.chat_id)
+        clear_watchlist_job_checkpoints(query.message.chat_id)
+        await query.answer(f"Resuming {len(cps)} job(s)...")
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        for cp in cps:
+            await _run_watchlist_manual_job(
+                context.bot,
+                cp["chat_id"],
+                list(cp.get("remaining_items") or []),
+                int(cp.get("user_id") or user.id),
+                title=str(cp.get("label") or "Watchlist"),
+                site_key=str(cp.get("site_key") or ""),
+            )
         return
 
     if data.startswith("wl:mf:"):

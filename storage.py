@@ -939,7 +939,7 @@ def get_site_poll_stats(state: dict | None, site_key: str) -> dict:
 
 
 def get_watchlist() -> list[dict]:
-    """Return list of saved watchlist items ({id, site_key, url, label, type, added_at})."""
+    """Return list of saved watchlist items with per-model health/date state."""
     with _lock:
         state = _load_json(BOT_STATE_FILE, {})
         items = state.get("watchlist")
@@ -955,8 +955,130 @@ def get_watchlist() -> list[dict]:
                     "label": str(it.get("label") or it["url"]).strip(),
                     "type": str(it.get("type") or "model").strip().lower(),
                     "added_at": str(it.get("added_at") or ""),
+                    "last_checked_at": str(it.get("last_checked_at") or ""),
+                    "last_new_dt": str(it.get("last_new_dt") or ""),
+                    "last_error": str(it.get("last_error") or ""),
+                    "head_hash": str(it.get("head_hash") or ""),
                 })
         return out
+
+
+def update_watchlist_item_health(
+    item_id: str,
+    *,
+    last_new_dt: str | None = None,
+    last_error: str = "",
+    head_hash: str | None = None,
+) -> None:
+    """Update per-model poll timestamp, newest video date anchor, head_hash, and error status."""
+    tid = str(item_id or "").strip()
+    if not tid:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        items = state.get("watchlist")
+        if not isinstance(items, list):
+            return
+        changed = False
+        for it in items:
+            if isinstance(it, dict) and str(it.get("id") or "") == tid:
+                it["last_checked_at"] = now_iso
+                it["last_error"] = str(last_error or "")[:140]
+                if last_new_dt:
+                    it["last_new_dt"] = str(last_new_dt)
+                if head_hash is not None:
+                    it["head_hash"] = str(head_hash)
+                changed = True
+                break
+        if changed:
+            state["watchlist"] = items
+            _save_json(BOT_STATE_FILE, state)
+
+
+def save_watchlist_job_checkpoint(
+    job_id: str,
+    chat_id: int,
+    user_id: int,
+    label: str,
+    site_key: str,
+    remaining_items: list[dict],
+) -> None:
+    """Save or update an unfinished /watch manual job checkpoint for restart recovery."""
+    jid = str(job_id or "").strip()
+    if not jid:
+        return
+    if not remaining_items:
+        remove_watchlist_job_checkpoint(jid)
+        return
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("watchlist_jobs")
+        if not isinstance(jobs, dict):
+            jobs = {}
+        jobs[jid] = {
+            "id": jid,
+            "chat_id": int(chat_id),
+            "user_id": int(user_id),
+            "label": str(label or "")[:120],
+            "site_key": str(site_key or ""),
+            "remaining_items": [
+                {"url": str(it.get("url") or ""), "title": str(it.get("title") or "")[:120]}
+                for it in remaining_items
+                if isinstance(it, dict) and it.get("url")
+            ],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        state["watchlist_jobs"] = jobs
+        _save_json(BOT_STATE_FILE, state)
+
+
+def remove_watchlist_job_checkpoint(job_id: str) -> None:
+    jid = str(job_id or "").strip()
+    if not jid:
+        return
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("watchlist_jobs")
+        if isinstance(jobs, dict) and jid in jobs:
+            jobs.pop(jid, None)
+            state["watchlist_jobs"] = jobs
+            _save_json(BOT_STATE_FILE, state)
+
+
+def list_watchlist_job_checkpoints(chat_id: int | None = None) -> list[dict]:
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("watchlist_jobs")
+        if not isinstance(jobs, dict):
+            return []
+        out: list[dict] = []
+        for j in jobs.values():
+            if not isinstance(j, dict) or not j.get("remaining_items"):
+                continue
+            if chat_id is not None and int(j.get("chat_id", 0)) != int(chat_id):
+                continue
+            out.append(dict(j))
+        return out
+
+
+def clear_watchlist_job_checkpoints(chat_id: int | None = None) -> int:
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        jobs = state.get("watchlist_jobs")
+        if not isinstance(jobs, dict) or not jobs:
+            return 0
+        if chat_id is None:
+            cnt = len(jobs)
+            state["watchlist_jobs"] = {}
+            _save_json(BOT_STATE_FILE, state)
+            return cnt
+        rem = {k: v for k, v in jobs.items() if isinstance(v, dict) and int(v.get("chat_id", 0)) != int(chat_id)}
+        removed = len(jobs) - len(rem)
+        if removed:
+            state["watchlist_jobs"] = rem
+            _save_json(BOT_STATE_FILE, state)
+        return removed
 
 
 def add_watchlist_item(site_key: str, url: str, label: str = "", item_type: str = "model") -> bool:

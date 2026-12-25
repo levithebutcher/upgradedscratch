@@ -15,6 +15,8 @@
 #   - Full post_details extraction for Mode 1 & Mode 2 delivery
 # ---------------------------------------------------------------
 
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import logging
 import re
@@ -139,6 +141,80 @@ _AD_IFRAME_HINTS = (
     "realsrv", "magsrv", "hilltopads", "clickadu", "propellerads",
 )
 _ISO_DUR_RE = re.compile(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$", re.I)
+_REL_AGE_RE = re.compile(
+    r"\b(\d+)\s+(min|minute|minutes|hour|hours|day|days|week|weeks|month|months|year|years)\s+ago\b",
+    re.I,
+)
+_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+SORT_LABELS: dict[str, str] = {
+    "newest": "🆕 Latest / Newest",
+    "views": "🔥 Most Viewed",
+    "longest": "⏱ Longest",
+    "oldest": "📜 Oldest",
+}
+
+
+def parse_relative_date_to_ist(text: str | None):
+    """Parse '3 hours ago' / '2 days ago' into timezone-aware IST datetime."""
+    if not text:
+        return None
+    m = _REL_AGE_RE.search(str(text))
+    if not m:
+        return None
+    qty = int(m.group(1))
+    unit = m.group(2).lower()
+    if unit.startswith("min"):
+        delta = timedelta(minutes=qty)
+    elif unit.startswith("hour"):
+        delta = timedelta(hours=qty)
+    elif unit.startswith("day"):
+        delta = timedelta(days=qty)
+    elif unit.startswith("week"):
+        delta = timedelta(weeks=qty)
+    elif unit.startswith("month"):
+        delta = timedelta(days=qty * 30)
+    else:
+        delta = timedelta(days=qty * 365)
+    return datetime.now(_IST_TZ) - delta
+
+
+def build_sorted_model_url(site_key: str, model_url: str, sort_key: str = "newest", page: int = 1) -> str:
+    """Build native site-sorted & paginated URL for a watchlist model/creator."""
+    clean = str(model_url or "").split("?")[0].split("#")[0].rstrip("/")
+    sk = (site_key or "").lower()
+    skey = sort_key if sort_key in SORT_LABELS else "newest"
+    p = max(1, int(page))
+
+    if sk == "livecamrips":
+        base_m = re.sub(r"/\d+$", "", clean)
+        lcr_map = {"newest": "newest", "views": "most_viewed", "longest": "longest", "oldest": "oldest"}
+        page_part = f"/{p}" if p > 1 else ""
+        return f"{base_m}{page_part}?sort={lcr_map[skey]}"
+
+    if sk in ("hornysapiens", "viralxxxporn", "xvideo"):
+        base_m = re.sub(r"/\d+$", "", clean)
+        page_part = f"/{p}/" if p > 1 else "/"
+        if sk == "xvideo":
+            xv_map = {"newest": "post_date", "views": "views", "longest": "duration", "oldest": "post_date&sort_direction=asc"}
+            return f"{base_m}{page_part}?by={xv_map[skey]}"
+        kvs_map = {"newest": "post_date", "views": "video_viewed", "longest": "duration", "oldest": "post_date&sort_direction=asc"}
+        return f"{base_m}{page_part}?sort_by={kvs_map[skey]}"
+
+    if sk == "thotchicks":
+        base_m = re.sub(r"/page/\d+$", "", clean)
+        page_part = f"/page/{p}/" if p > 1 else "/"
+        tc_map = {"newest": "latest", "views": "views", "longest": "longest", "oldest": "oldest"}
+        return f"{base_m}{page_part}?orderby={tc_map[skey]}"
+
+    if sk in ("leakedzone", "ripcams"):
+        base_m = re.sub(r"/page/\d+$", "", clean)
+        sort_map = {"newest": "newest", "views": "views", "longest": "longest", "oldest": "oldest"}
+        if p > 1:
+            return f"{base_m}?page={p}&sort={sort_map[skey]}"
+        return f"{base_m}?sort={sort_map[skey]}"
+
+    return clean
 
 
 def _parse_duration_seconds(raw) -> int:
@@ -486,12 +562,20 @@ def _extract_video_cards(soup: BeautifulSoup, resolved: str, site_key: str, limi
             src = (img.get("data-src") or img.get("data-original") or img.get("src") or "").strip()
             if src and not src.startswith("data:"):
                 thumb = urljoin(resolved, src)
+        card_dt = None
+        if hasattr(card, "get_text"):
+            c_txt = card.get_text(" ", strip=True)
+            card_dt = parse_relative_date_to_ist(c_txt)
+            if card_dt is None and meta["kind"] == "rc":
+                m_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", c_txt)
+                if m_iso:
+                    card_dt = parse_iso_to_ist(f"{m_iso.group(1)}T00:00:00+00:00")
         items.append({
             "title": title[:120] or "Video",
             "url": clean_u,
             "card_thumb": thumb if thumb.startswith(("http://", "https://")) else "",
             "forum_name": meta["label"],
-            "dt_ist": None,
+            "dt_ist": card_dt,
         })
         if len(items) >= limit:
             break
@@ -637,16 +721,104 @@ def search_watchlist_videos(site_key: str, query: str, limit: int = 30) -> list[
     return _extract_video_cards(soup, resolved, site_key, limit=limit)
 
 
-def get_watchlist_model_posts(site_key: str, model_url: str, limit: int = 12) -> list[dict]:
-    """Fetch recent video post links from a followed model/creator profile URL."""
+def get_watchlist_model_posts(
+    site_key: str,
+    model_url: str,
+    limit: int = 12,
+    *,
+    sort_key: str = "newest",
+    page: int = 1,
+) -> list[dict]:
+    """Fetch video post links from a model/creator profile URL with native sort & page."""
     if site_key not in WATCHLIST_SITES:
         return []
-    target_u = model_url
-    if site_key == "livecamrips":
-        clean_base = re.sub(r"/\d+$", "", model_url.split("?")[0].split("#")[0].rstrip("/"))
-        target_u = f"{clean_base}?sort=newest"
+    target_u = build_sorted_model_url(site_key, model_url, sort_key=sort_key, page=page)
     soup, resolved, _ = _fetch_soup(target_u)
     return _extract_video_cards(soup, resolved, site_key, limit=limit)
+
+
+def _extract_max_page(soup: BeautifulSoup) -> int:
+    max_p = 1
+    for el in soup.select(".pagination a, ul.pagination a, .nav-links a, a.page-numbers, a[href*='page='], a[href*='/page/']"):
+        txt = (el.get_text(strip=True) or "")
+        if txt.isdigit():
+            max_p = max(max_p, int(txt))
+        href = el.get("href") or ""
+        for pat in (r"[?&]page=(\d+)", r"/page/(\d+)", r"/(\d+)(?:\?|$)"):
+            m = re.search(pat, href)
+            if m:
+                max_p = max(max_p, int(m.group(1)))
+    return min(500, max_p)
+
+
+def get_watchlist_model_inventory(
+    site_key: str,
+    model_url: str,
+    sort_key: str = "newest",
+) -> dict:
+    """Inspect page 1 of a sorted model feed and return total_pages, per_page, est_total, page1_items."""
+    if site_key not in WATCHLIST_SITES:
+        return {"sorted_url": model_url, "total_pages": 1, "per_page": 0, "est_total": 0, "page1_items": []}
+    target_u = build_sorted_model_url(site_key, model_url, sort_key=sort_key, page=1)
+    soup, resolved, _ = _fetch_soup(target_u)
+    p1_items = _extract_video_cards(soup, resolved, site_key, limit=60)
+    per_page = len(p1_items)
+    total_pages = _extract_max_page(soup) if per_page else 1
+    return {
+        "sorted_url": target_u,
+        "total_pages": total_pages,
+        "per_page": per_page,
+        "est_total": total_pages * per_page,
+        "page1_items": p1_items,
+    }
+
+
+def get_watchlist_model_range(
+    site_key: str,
+    model_url: str,
+    *,
+    sort_key: str = "newest",
+    start: int = 1,
+    end: int = 10,
+    page_only: int | None = None,
+) -> list[dict]:
+    """Fetch a specific count, 1-based range (start..end), or single page from a sorted model feed."""
+    if site_key not in WATCHLIST_SITES:
+        return []
+    if page_only is not None and page_only >= 1:
+        return get_watchlist_model_posts(site_key, model_url, limit=60, sort_key=sort_key, page=page_only)
+
+    start_i = max(1, int(start))
+    end_i = max(start_i, int(end))
+    inv = get_watchlist_model_inventory(site_key, model_url, sort_key=sort_key)
+    p1 = inv["page1_items"]
+    per_page = max(1, inv["per_page"] or len(p1) or 24)
+    total_pages = max(1, inv["total_pages"])
+
+    collected: list[dict] = []
+    seen: set[str] = set()
+    first_page = max(1, ((start_i - 1) // per_page) + 1)
+    last_page = min(total_pages, ((end_i - 1) // per_page) + 1)
+
+    for pg in range(first_page, last_page + 1):
+        items = p1 if pg == 1 else get_watchlist_model_posts(site_key, model_url, limit=60, sort_key=sort_key, page=pg)
+        if not items:
+            break
+        for it in items:
+            canon = it["url"].rstrip("/").lower()
+            if canon not in seen:
+                seen.add(canon)
+                collected.append(it)
+
+    offset_in_first = max(0, (start_i - 1) - (first_page - 1) * per_page)
+    need = end_i - start_i + 1
+    return collected[offset_in_first : offset_in_first + need]
+
+
+def compute_head_hash(posts: list[dict]) -> str:
+    """Compute a compact hash of the top-3 post URLs for fast unchanged-feed skip."""
+    top = "|".join(str(p.get("url") or "").rstrip("/").lower() for p in (posts or [])[:3])
+    return hashlib.md5(top.encode("utf-8")).hexdigest()[:12] if top else ""
 
 
 def get_watchlist_post_details(

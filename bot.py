@@ -114,6 +114,7 @@ from watchlist_handlers import (
     cmd_watch,
     handle_direct_watchlist_url,
     handle_watchlist_callback,
+    send_watchlist_resume_prompts,
     try_handle_watchlist_input,
 )
 from media_engine.aria2_manager import aria2_manager
@@ -676,6 +677,7 @@ async def post_init(app: Application) -> None:
             logger.debug(f"Could not send resume notice to {cid_str}: {e}")
 
     await send_erome_resume_prompts(app.bot)
+    await send_watchlist_resume_prompts(app.bot)
 
 
 async def post_shutdown(app: Application) -> None:
