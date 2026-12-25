@@ -30,7 +30,13 @@ from flood_guard import send_message_safe
 from forum_handlers import end_scrape, is_chat_busy, is_scrape_cancelled, start_scrape
 from keyboards import build_stop_keyboard
 from media_engine.direct_runner import run_direct_job
-from rich_messages import format_watchlist_rich_markdown, send_rich_message_with_id
+from rich_messages import (
+    SHORT_TO_SITE_KEY,
+    SITE_SHORT_CODES,
+    format_watchlist_rich_markdown,
+    group_watchlist_items,
+    send_rich_message_with_id,
+)
 from storage import (
     add_watchlist_item,
     clear_watchlist_job_checkpoints,
@@ -696,40 +702,67 @@ def _schedule_rich_card_autodelete(
         pass
 
 
-def _resolve_following_targets(arg: str, items_list: list[dict]) -> list[dict]:
-    """Parse single/multiple indices (1 3 5), ranges (1-3), 'all', or name fragments."""
+def _resolve_following_targets(
+    arg: str,
+    items_list: list[dict],
+    groups: list[dict] | None = None,
+) -> list[dict]:
+    """Parse group indices (1 3, 1-3), optional site codes (1 lc), 'all', or name fragments."""
     raw = (arg or "").strip().lower()
     if not raw or not items_list:
         return []
     if raw == "all":
         return list(items_list)
 
-    chosen: list[dict] = []
-    seen_ids: set[str] = set()
-
-    def _add(it: dict) -> None:
-        wid = str(it.get("id") or it.get("url") or "")
-        if wid not in seen_ids:
-            seen_ids.add(wid)
-            chosen.append(it)
-
+    grp_list = groups if groups is not None else group_watchlist_items(items_list)
     tokens = [t.strip() for t in re.split(r"[\s,]+", raw) if t.strip()]
+
+    idx_set: list[int] = []
+    site_filter: set[str] = set()
+    name_tokens: list[str] = []
+
     for tok in tokens:
         m_rng = re.fullmatch(r"(\d+)\s*[-:]\s*(\d+)", tok)
         if m_rng:
             a, b = int(m_rng.group(1)), int(m_rng.group(2))
             lo, hi = min(a, b), max(a, b)
-            for idx in range(max(1, lo), min(len(items_list), hi) + 1):
-                _add(items_list[idx - 1])
+            for idx in range(max(1, lo), min(len(grp_list), hi) + 1):
+                if idx not in idx_set:
+                    idx_set.append(idx)
             continue
         if tok.isdigit():
             idx = int(tok)
-            if 1 <= idx <= len(items_list):
-                _add(items_list[idx - 1])
+            if 1 <= idx <= len(grp_list) and idx not in idx_set:
+                idx_set.append(idx)
             continue
-        for it in items_list:
-            if tok in str(it.get("label") or "").lower() or tok in _site_label(it.get("site_key", "")).lower():
+        if tok in SHORT_TO_SITE_KEY:
+            site_filter.add(SHORT_TO_SITE_KEY[tok])
+            continue
+        name_tokens.append(tok)
+
+    chosen: list[dict] = []
+    seen_ids: set[str] = set()
+
+    def _add(it: dict) -> None:
+        if site_filter and it.get("site_key") not in site_filter:
+            return
+        wid = str(it.get("id") or it.get("url") or "")
+        if wid not in seen_ids:
+            seen_ids.add(wid)
+            chosen.append(it)
+
+    if idx_set:
+        for idx in idx_set:
+            for it in grp_list[idx - 1]["entries"]:
                 _add(it)
+    if name_tokens:
+        for tok in name_tokens:
+            for it in items_list:
+                if tok in str(it.get("label") or "").lower() or tok in _site_label(it.get("site_key", "")).lower():
+                    _add(it)
+    elif not idx_set and site_filter:
+        for it in items_list:
+            _add(it)
     return chosen
 
 
@@ -747,10 +780,17 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
             (f"{_site_emoji(sk)} {_site_label(sk)}", sum(1 for it in all_items if it["site_key"] == sk))
             for sk in WATCHLIST_SITE_ORDER
         ]
-        title = f"Followed Creators ({len(filtered)} total)"
     else:
         filtered = [it for it in all_items if it["site_key"] == scope_sk]
         counts = [(f"{_site_emoji(scope_sk)} {_site_label(scope_sk)}", len(filtered))]
+
+    groups = group_watchlist_items(filtered)
+    if scope_sk == "all":
+        if len(groups) == len(filtered):
+            title = f"Followed Creators ({len(filtered)})"
+        else:
+            title = f"Followed Creators ({len(groups)} models • {len(filtered)} links)"
+    else:
         title = f"{_site_label(scope_sk)} — Followed ({len(filtered)})"
 
     enriched = [
@@ -760,16 +800,19 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
     md = format_watchlist_rich_markdown(title, counts, enriched)
 
     fallback_lines = [f"<blockquote>📋 <b>{html.escape(title)}</b>"]
-    if enriched:
-        for i, it in enumerate(enriched[:30], 1):
-            cnt_v = it.get("post_count")
-            cnt_s = str(cnt_v) if (isinstance(cnt_v, int) and cnt_v > 0) else "-"
+    if groups:
+        for i, grp in enumerate(groups[:25], 1):
+            badges = " • ".join(
+                f"<a href=\"{html.escape(it['url'], quote=True)}\">{SITE_SHORT_CODES.get(it['site_key'], (it['site_key'][:2].upper(), ''))[0]}</a>"
+                for it in grp["entries"]
+            )
+            cnt_v = grp.get("total_count") or 0
+            cnt_s = str(cnt_v) if cnt_v > 0 else "-"
             fallback_lines.append(
-                f"{i}. <a href=\"{html.escape(it['url'], quote=True)}\">{html.escape(it['label'][:35])}</a>"
-                f" | <code>{html.escape(it['site_label'])}</code> | <b>{cnt_s}</b>"
+                f"{i}. <b>{html.escape(grp['label'][:20])}</b> | {badges} | <b>{cnt_s}</b>"
             )
         fallback_lines.append(
-            "\n<i>Chat: <code>1 3</code>/<code>1-3</code>/name (poll), <code>all</code>, <code>del 1 3</code>, <code>cancel</code> (auto-closes 60s)</i>"
+            "\n<i>Cmds: <code>1 3</code> / <code>1-3</code> / <code>1 lc</code> / name • <code>all</code> • <code>del 1 3</code> • <code>cancel</code> (60s)</i>"
         )
     else:
         fallback_lines.append("<i>No followed models yet.</i>")
@@ -790,6 +833,7 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
             "kind": "following_cmd",
             "scope_sk": scope_sk,
             "items": filtered,
+            "groups": groups,
             "card_chat_id": chat_id,
             "card_msg_id": card_msg_id,
         }
@@ -1320,6 +1364,7 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
 
     if kind == "following_cmd":
         items_list = pending.get("items") or get_watchlist()
+        groups_list = pending.get("groups") or group_watchlist_items(items_list)
         scope_sk = pending.get("scope_sk", "all")
         low = text.lower().strip()
         try:
@@ -1368,7 +1413,7 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
 
         if low.startswith(("unfollow ", "del ", "remove ")):
             arg = low.split(None, 1)[1].strip()
-            targets_del = _resolve_following_targets(arg, items_list)
+            targets_del = _resolve_following_targets(arg, items_list, groups_list)
             removed_labels: list[str] = []
             for it in targets_del:
                 if remove_watchlist_item(it["id"]):
@@ -1394,7 +1439,7 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
             )
             return True
 
-        targets = _resolve_following_targets(low, items_list)
+        targets = _resolve_following_targets(low, items_list, groups_list)
         if not targets:
             context.user_data["awaiting_watch"] = pending
             await _send_ephemeral_toast(

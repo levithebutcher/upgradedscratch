@@ -7,6 +7,7 @@
 import html
 import json
 import logging
+import re
 from typing import Any
 
 from telegram import Bot
@@ -126,34 +127,70 @@ def _escape_md_cell(val: Any) -> str:
     return s
 
 
+SITE_SHORT_CODES: dict[str, tuple[str, str]] = {
+    "hornysapiens": ("🔥HS", "hs"),
+    "viralxxxporn": ("🔞VX", "vx"),
+    "xvideo": ("🎬XV", "xv"),
+    "leakedzone": ("💧LZ", "lz"),
+    "ripcams": ("📹RC", "rc"),
+    "thotchicks": ("🎀TC", "tc"),
+    "livecamrips": ("🎥LC", "lc"),
+}
+
+SHORT_TO_SITE_KEY: dict[str, str] = {code: sk for sk, (_, code) in SITE_SHORT_CODES.items()}
+
+
+def group_watchlist_items(items: list[dict]) -> list[dict]:
+    """Group followed watchlist entries by normalized model label so one model takes one row."""
+    groups: list[dict] = []
+    by_key: dict[str, dict] = {}
+    for it in items or []:
+        lbl = str(it.get("label") or "Model").strip()
+        norm = re.sub(r"[^a-z0-9]+", "", lbl.lower()) or lbl.lower()
+        grp = by_key.get(norm)
+        if grp is None:
+            grp = {"label": lbl, "entries": [], "total_count": 0}
+            by_key[norm] = grp
+            groups.append(grp)
+        grp["entries"].append(it)
+        cnt_v = it.get("post_count")
+        if isinstance(cnt_v, int) and cnt_v > 0:
+            grp["total_count"] += cnt_v
+    return groups
+
+
 def format_watchlist_rich_markdown(
     title: str,
     site_counts: list[tuple[str, int]],
     items: list[dict],
 ) -> str:
-    """Build clean 3-column Bot API 10.5 Rich Message markdown for /watch Following lists."""
+    """Build compact 3-column Bot API 10.5 Rich Message markdown grouped by model."""
+    groups = group_watchlist_items(items)
     parts = [f"### {_escape_md_cell(title)}"]
-    if items:
+    if groups:
         parts.append("")
-        parts.append("| # • Model | Site | Count |")
+        parts.append("| # • Model | Sites | Cnt |")
         parts.append("| :--- | :--- | :---: |")
-        for i, it in enumerate(items[:30], 1):
-            lbl = _escape_md_cell(it.get("label") or "Model")
-            site_lbl = _escape_md_cell(it.get("site_label") or it.get("site_key") or "")
-            cnt_val = it.get("post_count")
-            cnt_str = str(cnt_val) if (isinstance(cnt_val, int) and cnt_val > 0) else "-"
-            url = str(it.get("url") or "").strip().replace(")", "%29").replace("(", "%28")
-            model_cell = f"{i}. [{lbl}]({url})" if url.startswith(("http://", "https://")) else f"{i}. **{lbl}**"
-            parts.append(f"| {model_cell} | {site_lbl} | {cnt_str} |")
-        if len(items) > 30:
-            parts.append(f"\n_+{len(items) - 30} more_")
+        for i, grp in enumerate(groups[:25], 1):
+            lbl = _escape_md_cell((grp.get("label") or "Model")[:20])
+            badges: list[str] = []
+            for it in grp["entries"]:
+                sk = str(it.get("site_key") or "")
+                badge = SITE_SHORT_CODES.get(sk, (sk[:2].upper() or "WEB", ""))[0]
+                url = str(it.get("url") or "").strip().replace(")", "%29").replace("(", "%28")
+                if url.startswith(("http://", "https://")):
+                    badges.append(f"[{badge}]({url})")
+                else:
+                    badges.append(badge)
+            sites_cell = " • ".join(badges)
+            cnt_val = grp.get("total_count") or 0
+            cnt_str = str(cnt_val) if cnt_val > 0 else "-"
+            parts.append(f"| {i}. **{lbl}** | {sites_cell} | {cnt_str} |")
+        if len(groups) > 25:
+            parts.append(f"\n_+{len(groups) - 25} more_")
         parts.extend([
             "",
-            "**Chat Commands:**",
-            "- `3`, `1 3 5`, `1-3`, or `name` → manually poll model(s)",
-            "- `all` → manually poll all models",
-            "- `unfollow 1 3`, `del 1-3`, or `unfollow all` → remove model(s)",
-            "- `cancel` → exit _(auto-closes in 60s)_",
+            "`Cmds:` `1 3` / `1-3` / `1 lc` / `name` (poll) • `all` • `del 1 3` / `del 1 lc` • `cancel` _(60s)_",
         ])
     else:
         parts.append("")
