@@ -264,6 +264,50 @@ def _result_limit_keyboard(cache_key: str, total: int, back_cb: str) -> InlineKe
     return InlineKeyboardMarkup(rows)
 
 
+async def _delete_msg_quiet(bot, chat_id: int | str | None, msg_id: int | None) -> None:
+    if not chat_id or not msg_id:
+        return
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+    except Exception:
+        pass
+
+
+async def _edit_card_or_reply(
+    bot,
+    msg,
+    card_chat_id: int | str | None,
+    card_msg_id: int | None,
+    text: str,
+    *,
+    reply_markup: InlineKeyboardMarkup | None = None,
+):
+    """Edit the existing single /watch card in-place, falling back to reply_text."""
+    if card_chat_id and card_msg_id:
+        try:
+            edited = await bot.edit_message_text(
+                chat_id=card_chat_id,
+                message_id=card_msg_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
+            )
+            if edited is True:
+                class _MsgRef:
+                    def __init__(self, cid, mid):
+                        self.chat_id = cid
+                        self.message_id = mid
+                    async def edit_text(self, t, **kw):
+                        return await bot.edit_message_text(chat_id=self.chat_id, message_id=self.message_id, text=t, **kw)
+                    async def delete(self):
+                        return await _delete_msg_quiet(bot, self.chat_id, self.message_id)
+                return _MsgRef(card_chat_id, card_msg_id)
+            return edited
+        except Exception:
+            pass
+    return await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
+
+
 async def _deliver_watchlist_posts(
     bot,
     chat_id: int | str,
@@ -277,6 +321,7 @@ async def _deliver_watchlist_posts(
     message_thread_id: int | None = None,
     is_polling: bool = False,
     suppress_summary: bool = False,
+    model_cache_key: str | None = None,
 ) -> dict:
     """
     Deliver watchlist posts respecting user's saved Mode 1 (card) or Mode 2 (download+upload).
@@ -510,6 +555,13 @@ async def _deliver_watchlist_posts(
                         "date_str": det.get("date_str"),
                         "time_str": det.get("time_str"),
                     })
+            if not suppress_summary:
+                dup_part = f" • Dup: <code>{dups_skipped}</code>" if dups_skipped else ""
+                summary_text = (
+                    f"<blockquote>✅ <b>Watchlist Job Complete</b>\n"
+                    f"📂 <b>{html.escape(site_label)}</b> • <code>{html.escape(title[:60])}</code>\n"
+                    f"📊 Posts: <code>{delivered}/{len(details_list)}</code>{dup_part}</blockquote>"
+                )
 
     if fallback_links:
         lines = [f"<blockquote>👁 <b>{html.escape(title)}</b> • <code>{html.escape(site_label)}</code>"]
@@ -544,13 +596,32 @@ async def _deliver_watchlist_posts(
         except Exception as e:
             logger.warning(f"Watchlist fallback send failed: {e}")
 
+    if not summary_text and not suppress_summary and fallback_links:
+        dup_part = f" • Dup: <code>{dups_skipped}</code>" if dups_skipped else ""
+        summary_text = (
+            f"<blockquote>✅ <b>Watchlist Job Complete</b>\n"
+            f"📂 <b>{html.escape(site_label)}</b> • <code>{html.escape(title[:60])}</code>\n"
+            f"🔗 Links: <code>{link_only}</code>{dup_part}</blockquote>"
+        )
+
     if summary_text:
+        summary_kb = None
+        if not is_polling:
+            kb_rows: list[list[InlineKeyboardButton]] = []
+            if model_cache_key:
+                kb_rows.append([InlineKeyboardButton(f"🔁 Back to {title[:22]}", callback_data=f"wl:mpick:{model_cache_key}")])
+            kb_rows.append([
+                InlineKeyboardButton("🏠 /watch", callback_data="wl:home"),
+                InlineKeyboardButton("✖ Close", callback_data="wl:close"),
+            ])
+            summary_kb = InlineKeyboardMarkup(kb_rows)
         try:
             await send_message_safe(
                 bot,
                 chat_id=chat_id,
                 text=summary_text,
                 parse_mode=ParseMode.HTML,
+                reply_markup=summary_kb,
                 **notif_tkw,
             )
         except Exception as e:
@@ -826,6 +897,7 @@ async def _run_watchlist_manual_job(
     title: str,
     site_key: str,
     job_id: str | None = None,
+    model_cache_key: str | None = None,
 ) -> dict:
     """Deliver a manual /watch job with restart checkpointing."""
     jid = job_id or uuid.uuid4().hex[:8]
@@ -839,6 +911,7 @@ async def _run_watchlist_manual_job(
         site_label=_site_label(site_key),
         site_key=site_key,
         model_name=title,
+        model_cache_key=model_cache_key,
     )
     remove_watchlist_job_checkpoint(jid)
     return res
@@ -880,6 +953,9 @@ async def handle_direct_watchlist_url(
     context: ContextTypes.DEFAULT_TYPE,
     url: str,
     site_key: str,
+    *,
+    card_chat_id: int | str | None = None,
+    card_msg_id: int | None = None,
 ) -> None:
     """Handle a watchlist-site URL pasted directly in chat (video or model profile)."""
     user = update.effective_user
@@ -892,7 +968,7 @@ async def handle_direct_watchlist_url(
             )
         return
     if is_watchlist_video_url(site_key, url):
-        status = await msg.reply_text("<blockquote>⏳ Fetching video...</blockquote>", parse_mode=ParseMode.HTML)
+        await _delete_msg_quiet(context.bot, card_chat_id, card_msg_id)
         try:
             await _deliver_watchlist_posts(
                 context.bot,
@@ -901,13 +977,10 @@ async def handle_direct_watchlist_url(
                 user.id,
                 title=_site_label(site_key),
                 site_label=_site_label(site_key),
+                site_key=site_key,
             )
-            try:
-                await status.delete()
-            except Exception:
-                pass
         except Exception as e:
-            await status.edit_text(
+            await msg.reply_text(
                 f"<blockquote>❌ Could not load video: <code>{html.escape(str(e)[:120])}</code></blockquote>",
                 parse_mode=ParseMode.HTML,
             )
@@ -915,10 +988,13 @@ async def handle_direct_watchlist_url(
     label = url.rstrip("/").split("/")[-1].replace("-", " ").replace("_", " ").title()[:50] or "Model"
     ck = _stable_key("u", f"{site_key}:{url}")
     _put_cache(context, "wl_cache", ck, {"site_key": site_key, "label": label, "url": url})
-    await msg.reply_text(
+    await _edit_card_or_reply(
+        context.bot,
+        msg,
+        card_chat_id,
+        card_msg_id,
         f"<blockquote>👤 <b>{html.escape(label)}</b> • <code>{html.escape(_site_label(site_key))}</code>\n"
         f"Choose a sort filter for manual job, or Follow:</blockquote>",
-        parse_mode=ParseMode.HTML,
         reply_markup=_model_action_keyboard(ck, site_key, _is_model_followed(site_key, url)),
     )
 
@@ -952,25 +1028,50 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
     text = msg.text.strip()
     kind = pending.get("kind")
     sk = pending.get("site_key", "")
+    card_chat_id = pending.get("card_chat_id")
+    card_msg_id = pending.get("card_msg_id")
     _clear_watch_input(context)
 
     if kind == "url":
+        try:
+            await msg.delete()
+        except Exception:
+            pass
         detected = detect_watchlist_site_key(text) or sk
         if not text.startswith(("http://", "https://")) or detected not in WATCHLIST_SITES:
-            await msg.reply_text(
-                "<blockquote>⚠️ Please send a valid URL from one of the supported watchlist sites.</blockquote>",
-                parse_mode=ParseMode.HTML,
+            context.user_data["awaiting_watch"] = pending
+            await _edit_card_or_reply(
+                context.bot,
+                msg,
+                card_chat_id,
+                card_msg_id,
+                "<blockquote>⚠️ Invalid URL. Send a valid URL from one of the supported watchlist sites:</blockquote>",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:site:{sk}" if sk in WATCHLIST_SITES else "wl:home")]]),
             )
             return True
-        await handle_direct_watchlist_url(update, context, text, detected)
+        await handle_direct_watchlist_url(
+            update,
+            context,
+            text,
+            detected,
+            card_chat_id=card_chat_id,
+            card_msg_id=card_msg_id,
+        )
         return True
 
     if kind == "search_model":
         if sk not in WATCHLIST_SITES:
             return False
-        status = await msg.reply_text(
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        status = await _edit_card_or_reply(
+            context.bot,
+            msg,
+            card_chat_id,
+            card_msg_id,
             f"<blockquote>🔎 Searching models on <b>{html.escape(_site_label(sk))}</b> for <code>{html.escape(text)}</code>...</blockquote>",
-            parse_mode=ParseMode.HTML,
         )
         results = await asyncio.to_thread(search_watchlist_models, sk, text, 6)
         if not results:
@@ -996,9 +1097,16 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
     if kind == "search_videos":
         if sk not in WATCHLIST_SITES:
             return False
-        status = await msg.reply_text(
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        status = await _edit_card_or_reply(
+            context.bot,
+            msg,
+            card_chat_id,
+            card_msg_id,
             f"<blockquote>🌐 Searching <b>{html.escape(_site_label(sk))}</b> for <code>{html.escape(text)}</code>...</blockquote>",
-            parse_mode=ParseMode.HTML,
         )
         try:
             posts = await asyncio.to_thread(search_watchlist_videos, sk, text, 30)
@@ -1006,6 +1114,7 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
             await status.edit_text(
                 f"<blockquote>❌ Search failed: <code>{html.escape(str(e)[:120])}</code></blockquote>",
                 parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:smenu:{sk}")]]),
             )
             return True
         if not posts:
@@ -1029,22 +1138,41 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
     if kind == "model_range":
         ck = pending.get("cache_key", "")
         skey = pending.get("sort_key", "newest")
+        try:
+            await msg.delete()
+        except Exception:
+            pass
         entry = (context.bot_data.get("wl_cache") or {}).get(ck)
         if not entry:
-            await msg.reply_text("<blockquote>⚠️ Session expired — please pick the model again.</blockquote>", parse_mode=ParseMode.HTML)
+            await _edit_card_or_reply(
+                context.bot,
+                msg,
+                card_chat_id,
+                card_msg_id,
+                "<blockquote>⚠️ Session expired — please search again.</blockquote>",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 /watch", callback_data="wl:home")]]),
+            )
             return True
         parsed = _parse_range_input(text)
         if not parsed:
-            await msg.reply_text(
+            context.user_data["awaiting_watch"] = pending
+            await _edit_card_or_reply(
+                context.bot,
+                msg,
+                card_chat_id,
+                card_msg_id,
                 "<blockquote>⚠️ Send a number (<code>10</code>), range (<code>11-25</code>), or page (<code>p2</code>).</blockquote>",
-                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:mpick:{ck}")]]),
             )
             return True
         start_i, end_i, page_only = parsed
         sk_e = entry["site_key"]
-        status = await msg.reply_text(
+        status = await _edit_card_or_reply(
+            context.bot,
+            msg,
+            card_chat_id,
+            card_msg_id,
             f"<blockquote>⏳ Fetching <b>{html.escape(entry['label'])}</b> ({html.escape(SORT_LABELS.get(skey, skey))})...</blockquote>",
-            parse_mode=ParseMode.HTML,
         )
         try:
             posts = await asyncio.to_thread(
@@ -1060,15 +1188,20 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
             await status.edit_text(
                 f"<blockquote>❌ Could not load posts: <code>{html.escape(str(e)[:180])}</code></blockquote>",
                 parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:mpick:{ck}")]]),
+            )
+            return True
+        if not posts:
+            await status.edit_text(
+                "<blockquote>⚠️ No posts found for that range.</blockquote>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:mpick:{ck}")]]),
             )
             return True
         try:
             await status.delete()
         except Exception:
             pass
-        if not posts:
-            await msg.reply_text("<blockquote>⚠️ No posts found for that range.</blockquote>", parse_mode=ParseMode.HTML)
-            return True
         await _run_watchlist_manual_job(
             context.bot,
             msg.chat_id,
@@ -1076,6 +1209,7 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
             user.id,
             title=entry["label"],
             site_key=sk_e,
+            model_cache_key=ck,
         )
         return True
 
@@ -1172,9 +1306,16 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
 
     if kind == "search_all_models":
         _clear_watch_input(context)
-        status = await msg.reply_text(
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        status = await _edit_card_or_reply(
+            context.bot,
+            msg,
+            card_chat_id,
+            card_msg_id,
             f"<blockquote>🔎 Searching <code>{html.escape(text)}</code> across all {len(WATCHLIST_SITE_ORDER)} sites...</blockquote>",
-            parse_mode=ParseMode.HTML,
         )
 
         async def _s_one(site_k: str) -> list[dict]:
@@ -1210,21 +1351,37 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
 
     if kind == "custom_send":
         ck = pending.get("cache_key", "")
+        try:
+            await msg.delete()
+        except Exception:
+            pass
         entry = (context.bot_data.get("wl_results") or {}).get(ck)
         if not entry:
-            await msg.reply_text("<blockquote>⚠️ Search expired — please search again.</blockquote>", parse_mode=ParseMode.HTML)
+            await _edit_card_or_reply(
+                context.bot,
+                msg,
+                card_chat_id,
+                card_msg_id,
+                "<blockquote>⚠️ Search expired — please search again.</blockquote>",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 /watch", callback_data="wl:home")]]),
+            )
             return True
         digits = "".join(ch for ch in text if ch.isdigit())
         n = int(digits) if digits else 0
         if n <= 0:
-            await msg.reply_text("<blockquote>⚠️ Please send a valid number (e.g. 7).</blockquote>", parse_mode=ParseMode.HTML)
+            context.user_data["awaiting_watch"] = pending
+            await _edit_card_or_reply(
+                context.bot,
+                msg,
+                card_chat_id,
+                card_msg_id,
+                f"<blockquote>⚠️ Send a valid number (1–{len(entry['posts'])}):</blockquote>",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:smenu:{entry['site_key']}")]]),
+            )
             return True
         selected = entry["posts"][: min(n, len(entry["posts"]))]
         sk_e = entry["site_key"]
-        status = await msg.reply_text(
-            f"<blockquote>⏳ Preparing <b>{len(selected)}</b> video(s) from <b>{html.escape(_site_label(sk_e))}</b>...</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
+        await _delete_msg_quiet(context.bot, card_chat_id, card_msg_id)
         await _deliver_watchlist_posts(
             context.bot,
             msg.chat_id,
@@ -1232,11 +1389,8 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
             user.id,
             title=entry["query"],
             site_label=_site_label(sk_e),
+            site_key=sk_e,
         )
-        try:
-            await status.delete()
-        except Exception:
-            pass
         return True
 
     return False
@@ -1304,7 +1458,12 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         if sk not in WATCHLIST_SITES:
             await query.answer("Unknown site", show_alert=True)
             return
-        context.user_data["awaiting_watch"] = {"kind": "search_model", "site_key": sk}
+        context.user_data["awaiting_watch"] = {
+            "kind": "search_model",
+            "site_key": sk,
+            "card_chat_id": query.message.chat_id,
+            "card_msg_id": query.message.message_id,
+        }
         await query.answer()
         await query.message.edit_text(
             f"<blockquote>👤 Send the model/creator name to search on <b>{html.escape(_site_label(sk))}</b>:</blockquote>",
@@ -1318,7 +1477,12 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         if sk not in WATCHLIST_SITES:
             await query.answer("Unknown site", show_alert=True)
             return
-        context.user_data["awaiting_watch"] = {"kind": "search_videos", "site_key": sk}
+        context.user_data["awaiting_watch"] = {
+            "kind": "search_videos",
+            "site_key": sk,
+            "card_chat_id": query.message.chat_id,
+            "card_msg_id": query.message.message_id,
+        }
         await query.answer()
         await query.message.edit_text(
             f"<blockquote>🌐 Send the keyword to search on <b>{html.escape(_site_label(sk))}</b>:</blockquote>",
@@ -1328,7 +1492,11 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         return
 
     if data == "wl:sall":
-        context.user_data["awaiting_watch"] = {"kind": "search_all_models"}
+        context.user_data["awaiting_watch"] = {
+            "kind": "search_all_models",
+            "card_chat_id": query.message.chat_id,
+            "card_msg_id": query.message.message_id,
+        }
         await query.answer()
         await query.message.edit_text(
             f"<blockquote>🔎 Send the creator/model name to search across all <b>{len(WATCHLIST_SITE_ORDER)}</b> sites:</blockquote>",
@@ -1379,11 +1547,17 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
             await query.answer("Search expired — please search again", show_alert=True)
             return
         if raw_n == "custom":
-            context.user_data["awaiting_watch"] = {"kind": "custom_send", "cache_key": ck}
+            context.user_data["awaiting_watch"] = {
+                "kind": "custom_send",
+                "cache_key": ck,
+                "card_chat_id": query.message.chat_id,
+                "card_msg_id": query.message.message_id,
+            }
             await query.answer()
             await query.message.edit_text(
                 f"<blockquote>🔢 Send how many videos to fetch (1–{len(entry['posts'])}):</blockquote>",
                 parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"wl:smenu:{entry['site_key']}")]]),
             )
             return
         if not raw_n.isdigit() or int(raw_n) <= 0:
@@ -1393,6 +1567,10 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         selected = entry["posts"][:n]
         sk_e = entry["site_key"]
         await query.answer(f"Fetching {n} video(s)...")
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
         await _deliver_watchlist_posts(
             context.bot,
             query.message.chat_id,
@@ -1400,6 +1578,7 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
             user.id,
             title=entry["query"],
             site_label=_site_label(sk_e),
+            site_key=sk_e,
         )
         return
 
@@ -1408,7 +1587,12 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         if sk not in WATCHLIST_SITES:
             await query.answer("Unknown site", show_alert=True)
             return
-        context.user_data["awaiting_watch"] = {"kind": "url", "site_key": sk}
+        context.user_data["awaiting_watch"] = {
+            "kind": "url",
+            "site_key": sk,
+            "card_chat_id": query.message.chat_id,
+            "card_msg_id": query.message.message_id,
+        }
         await query.answer()
         await query.message.edit_text(
             f"<blockquote>🔗 Send a <b>model profile URL</b> or <b>single video URL</b> from <b>{html.escape(_site_label(sk))}</b>:</blockquote>",
@@ -1450,7 +1634,13 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
                 parse_mode=ParseMode.HTML,
             )
             return
-        context.user_data["awaiting_watch"] = {"kind": "model_range", "cache_key": ck, "sort_key": skey}
+        context.user_data["awaiting_watch"] = {
+            "kind": "model_range",
+            "cache_key": ck,
+            "sort_key": skey,
+            "card_chat_id": query.message.chat_id,
+            "card_msg_id": query.message.message_id,
+        }
         await query.message.edit_text(
             (
                 f"<blockquote>👤 <b>{html.escape(entry['label'])}</b> • <b>{html.escape(SORT_LABELS.get(skey, skey))}</b>\n"
