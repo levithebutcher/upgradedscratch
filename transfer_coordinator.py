@@ -27,6 +27,8 @@ _poll_runtime: dict | None = None
 _manual_jobs: dict[str, dict] = {}
 _last_manual_by_chat: dict[str, dict] = {}
 _last_manual_global: dict | None = None
+_manual_skip_chats: set[str] = set()
+_polling_skip_chats: set[str] = set()
 
 
 def _get_direct_lock() -> asyncio.Lock:
@@ -248,6 +250,67 @@ def request_stop_polling_jobs(chat_id: int | str | None = None, *, is_admin_call
                 ev.set()
             cancelled_any = True
     return cancelled_any
+
+
+def request_skip_manual(chat_id: int | str) -> bool:
+    """Signal the active manual direct-mode job for chat_id to skip its current post."""
+    cid_str = str(chat_id)
+    active_manual = (
+        _active_direct_job is not None
+        and _active_direct_job.get("kind") != "polling"
+        and _active_direct_job.get("chat_id") == cid_str
+    )
+    if active_manual or cid_str in _manual_jobs:
+        _manual_skip_chats.add(cid_str)
+        return True
+    return False
+
+
+def request_skip_polling(chat_id: int | str | None = None, *, is_admin_caller: bool = False) -> bool:
+    """Signal active direct-mode polling job(s) to skip their current post."""
+    skipped_any = False
+    cid_str = str(chat_id) if chat_id is not None else None
+    for ev in list(_poll_cancel_events):
+        ev_target = _poll_target_by_event.get(ev, "")
+        if cid_str is None or is_admin_caller or ev_target == cid_str:
+            if ev_target:
+                _polling_skip_chats.add(ev_target)
+            skipped_any = True
+    if _active_direct_job and _active_direct_job.get("kind") == "polling":
+        active_cid = str(_active_direct_job.get("chat_id") or "")
+        if active_cid and (cid_str is None or is_admin_caller or active_cid == cid_str):
+            _polling_skip_chats.add(active_cid)
+            skipped_any = True
+    return skipped_any
+
+
+def consume_skip_for_chat(chat_id: int | str) -> bool:
+    """Pop and return True if a post-skip was requested for the active job on chat_id."""
+    cid_str = str(chat_id)
+    if _active_direct_job and _active_direct_job.get("chat_id") == cid_str:
+        if _active_direct_job.get("kind") == "polling":
+            if cid_str in _polling_skip_chats:
+                _polling_skip_chats.discard(cid_str)
+                return True
+            return False
+        if cid_str in _manual_skip_chats:
+            _manual_skip_chats.discard(cid_str)
+            return True
+        return False
+    if cid_str in _manual_skip_chats:
+        _manual_skip_chats.discard(cid_str)
+        return True
+    if cid_str in _polling_skip_chats:
+        _polling_skip_chats.discard(cid_str)
+        return True
+    return False
+
+
+def clear_skip_for_chat(chat_id: int | str) -> None:
+    """Clear any pending skip flags for chat_id when a job finishes."""
+    cid_str = str(chat_id)
+    _manual_skip_chats.discard(cid_str)
+    _polling_skip_chats.discard(cid_str)
 
 
 @asynccontextmanager

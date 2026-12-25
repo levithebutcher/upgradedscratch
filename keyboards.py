@@ -135,8 +135,12 @@ def build_date_range_keyboard(forum_id: str) -> InlineKeyboardMarkup:
 
 
 def build_stop_keyboard(callback_data: str = "fstop") -> InlineKeyboardMarkup:
+    skip_cb = "pskip" if callback_data == "pstop" else "fskip"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🛑 Stop", callback_data=callback_data)],
+        [
+            InlineKeyboardButton("⏭ Skip", callback_data=skip_cb),
+            InlineKeyboardButton("🛑 Stop", callback_data=callback_data),
+        ],
     ])
 
 

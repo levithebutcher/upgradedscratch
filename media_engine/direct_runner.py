@@ -40,6 +40,7 @@ from media_engine.staging import (
     update_staging_post,
 )
 from scraper_common import download_image_bytes
+from transfer_coordinator import clear_skip_for_chat, consume_skip_for_chat
 
 logger = logging.getLogger(__name__)
 
@@ -1179,15 +1180,21 @@ async def run_direct_job(
         on_stage=on_status_update,
     )
     cancel_event = asyncio.Event()
+    post_cancel_event = asyncio.Event()
+    post_skip_event = asyncio.Event()
 
     async def _poll_cancel_watch():
         while not cancel_event.is_set():
             if cancel_check and cancel_check():
                 cancel_event.set()
+                post_cancel_event.set()
                 return
-            await asyncio.sleep(0.5)
+            if consume_skip_for_chat(chat_id):
+                post_skip_event.set()
+                post_cancel_event.set()
+            await asyncio.sleep(0.25)
 
-    watcher = asyncio.create_task(_poll_cancel_watch()) if cancel_check else None
+    watcher = asyncio.create_task(_poll_cancel_watch())
 
     posts_succeeded = 0
     posts_failed = 0
@@ -1244,9 +1251,12 @@ async def run_direct_job(
             )
 
         for p_idx, post in enumerate(posts):
-            if cancel_check and cancel_check():
+            if cancel_event.is_set() or (cancel_check and cancel_check()):
                 cancel_event.set()
                 break
+
+            post_skip_event.clear()
+            post_cancel_event.clear()
 
             post_num = post_offset + p_idx + 1
             title = post.get("title") or "Untitled"
@@ -1257,7 +1267,23 @@ async def run_direct_job(
                 # Promote background Post N+k prep into active foreground ProgressCard
                 prep_task, la_flag = lookahead_tasks.pop(p_idx)
                 la_flag[0] = True
-                prep = await prep_task
+                skip_wait = asyncio.create_task(post_cancel_event.wait())
+                await asyncio.wait({prep_task, skip_wait}, return_when=asyncio.FIRST_COMPLETED)
+                if not skip_wait.done():
+                    skip_wait.cancel()
+                    try:
+                        await skip_wait
+                    except BaseException:
+                        pass
+                if prep_task.done():
+                    prep = await prep_task
+                else:
+                    prep_task.cancel()
+                    try:
+                        await prep_task
+                    except BaseException:
+                        pass
+                    prep = {"has_groups": False, "cancelled": True}
             else:
                 ui_flag = [True]
                 prep = await _prepare_first_post_chunk(
@@ -1266,9 +1292,40 @@ async def run_direct_job(
                     post_dir,
                     post_num=post_num,
                     total_posts=disp_total,
-                    cancel_event=cancel_event,
+                    cancel_event=post_cancel_event,
                     ui_enabled=ui_flag,
                 )
+
+            if cancel_event.is_set():
+                remove_path(post_dir)
+                update_staging_post(job, p_idx, "cancelled")
+                break
+
+            if post_skip_event.is_set() or prep.get("cancelled"):
+                remove_path(post_dir)
+                if post_skip_event.is_set() and not cancel_event.is_set():
+                    update_staging_post(job, p_idx, "skipped")
+                    posts_failed += 1
+                    videos_skipped += 1
+                    p_url = post.get("post_url", "")
+                    permanently_failed_urls.append(p_url)
+                    if on_post_skip:
+                        res_skip = on_post_skip(p_url)
+                        if asyncio.iscoroutine(res_skip):
+                            await res_skip
+                    await _send_notice(
+                        bot,
+                        chat_id,
+                        build_skipped_card(post, reason="Skipped by user"),
+                        message_thread_id=message_thread_id,
+                    )
+                    if _should_yield_now(p_idx):
+                        yielded = True
+                        yield_next_idx = p_idx + 1
+                        break
+                    continue
+                update_staging_post(job, p_idx, "cancelled")
+                break
 
             comment_groups = post.get("comment_priority_groups") or []
             related_topics = post.get("related_topics") or []
@@ -1292,11 +1349,6 @@ async def run_direct_job(
                     yield_next_idx = p_idx + 1
                     break
                 continue
-
-            if prep.get("cancelled") or cancel_event.is_set():
-                remove_path(post_dir)
-                update_staging_post(job, p_idx, "cancelled")
-                break
 
             post_uploaded_count = 0
             post_cancelled = False
@@ -1347,8 +1399,11 @@ async def run_direct_job(
                     try:
                         idx = 0
                         while idx < len(c_items):
-                            if cancel_check and cancel_check():
+                            if cancel_event.is_set() or (cancel_check and cancel_check()):
                                 cancel_event.set()
+                                post_cancelled = True
+                                break
+                            if post_skip_event.is_set():
                                 post_cancelled = True
                                 break
                             sub_batch = c_items[idx : idx + 10]
@@ -1367,7 +1422,7 @@ async def run_direct_job(
                                 provider=cur_provider,
                                 album_num=cur_album,
                                 total_links=total_vids,
-                                cancel_event=cancel_event,
+                                cancel_event=post_cancel_event,
                                 skipped_notes=c_skips if is_final_sub else None,
                                 caption_badge=caption_badge,
                                 message_thread_id=message_thread_id,
@@ -1375,10 +1430,11 @@ async def run_direct_job(
                             uploaded_here += sent_n
                             videos_uploaded += sent_n
                             cur_album += 1
-                            if not is_final_sub and inter_video_delay > 0 and not cancel_event.is_set():
+                            if not is_final_sub and inter_video_delay > 0 and not post_cancel_event.is_set():
                                 await asyncio.sleep(inter_video_delay)
                     except asyncio.CancelledError:
-                        cancel_event.set()
+                        if not post_skip_event.is_set():
+                            cancel_event.set()
                         post_cancelled = True
                     except Exception as e:
                         err_msg = f"{cur_provider}: {_short_reason(e)}"
@@ -1402,8 +1458,11 @@ async def run_direct_job(
 
                 offset = target_prep["next_offset"]
                 while grp_uploaded > 0 and offset < more_total and not post_cancelled:
-                    if cancel_check and cancel_check():
+                    if cancel_event.is_set() or (cancel_check and cancel_check()):
                         cancel_event.set()
+                        post_cancelled = True
+                        break
+                    if post_skip_event.is_set():
                         post_cancelled = True
                         break
                     if is_slots_mode:
@@ -1423,7 +1482,7 @@ async def run_direct_job(
                             fb_tag="",
                             indexed_links=more_slice,
                             total_vids=total_vids,
-                            cancel_event=cancel_event,
+                            cancel_event=post_cancel_event,
                             ui_enabled=[True],
                             slot_fallbacks=more_fb or None,
                             slot_providers=more_sprov,
@@ -1451,7 +1510,7 @@ async def run_direct_job(
                             fb_tag=fb_tag,
                             indexed_links=more_slice,
                             total_vids=total_vids,
-                            cancel_event=cancel_event,
+                            cancel_event=post_cancel_event,
                             ui_enabled=[True],
                             slot_fallbacks=more_eq_fb or None,
                         )
@@ -1499,8 +1558,11 @@ async def run_direct_job(
                 if uploaded_total == 0 and has_fallback and not post_cancelled:
                     t_groups = target_post.get("priority_groups") or []
                     for g_idx2 in range(target_prep["g_idx"] + 1, len(t_groups)):
-                        if cancel_check and cancel_check():
+                        if cancel_event.is_set() or (cancel_check and cancel_check()):
                             cancel_event.set()
+                            post_cancelled = True
+                            break
+                        if post_skip_event.is_set():
                             post_cancelled = True
                             break
                         grp2 = t_groups[g_idx2]
@@ -1518,7 +1580,7 @@ async def run_direct_job(
                             fb_tag=" (fallback)",
                             indexed_links=list(enumerate(links2[:10], 1)),
                             total_vids=total_vids2,
-                            cancel_event=cancel_event,
+                            cancel_event=post_cancel_event,
                             ui_enabled=[True],
                         )
                         if res2["cancelled"]:
@@ -1569,10 +1631,10 @@ async def run_direct_job(
                     c_dir,
                     post_num=post_num,
                     total_posts=disp_total,
-                    cancel_event=cancel_event,
+                    cancel_event=post_cancel_event,
                     ui_enabled=[True],
                 )
-                if c_prep.get("cancelled") or cancel_event.is_set():
+                if c_prep.get("cancelled") or post_cancel_event.is_set():
                     post_cancelled = True
                 elif c_prep.get("has_groups"):
                     c_up, c_err = await _deliver_and_finish_prep(
@@ -1594,8 +1656,11 @@ async def run_direct_job(
                 parent_tid = _extract_topic_id(parent_url) or "post"
                 skipped_attached_notes: list[str] = []
                 for rt in related_topics[:_MAX_RELATED_TOPICS_PER_POST]:
-                    if cancel_check and cancel_check():
+                    if cancel_event.is_set() or (cancel_check and cancel_check()):
                         cancel_event.set()
+                        post_cancelled = True
+                        break
+                    if post_skip_event.is_set():
                         post_cancelled = True
                         break
                     rt_url = str(rt.get("url") or "").strip()
@@ -1652,10 +1717,10 @@ async def run_direct_job(
                         rt_dir,
                         post_num=post_num,
                         total_posts=disp_total,
-                        cancel_event=cancel_event,
+                        cancel_event=post_cancel_event,
                         ui_enabled=[True],
                     )
-                    if rt_prep.get("cancelled") or cancel_event.is_set():
+                    if rt_prep.get("cancelled") or post_cancel_event.is_set():
                         remove_path(rt_dir)
                         post_cancelled = True
                         break
@@ -1689,7 +1754,28 @@ async def run_direct_job(
 
             remove_path(post_dir)
 
-            if post_cancelled:
+            if post_cancelled or (post_skip_event.is_set() and not cancel_event.is_set()):
+                if post_skip_event.is_set() and not cancel_event.is_set():
+                    update_staging_post(job, p_idx, "skipped")
+                    posts_failed += 1
+                    videos_skipped += 1
+                    post_url = post.get("post_url", "")
+                    permanently_failed_urls.append(post_url)
+                    if on_post_skip:
+                        res_skip = on_post_skip(post_url)
+                        if asyncio.iscoroutine(res_skip):
+                            await res_skip
+                    await _send_notice(
+                        bot,
+                        chat_id,
+                        build_skipped_card(post, reason="Skipped by user"),
+                        message_thread_id=message_thread_id,
+                    )
+                    if _should_yield_now(p_idx):
+                        yielded = True
+                        yield_next_idx = p_idx + 1
+                        break
+                    continue
                 update_staging_post(job, p_idx, "cancelled")
                 break
 
@@ -1763,4 +1849,5 @@ async def run_direct_job(
                 await watcher
             except asyncio.CancelledError:
                 pass
+        clear_skip_for_chat(chat_id)
         await cleanup_staging_job(job)

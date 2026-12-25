@@ -76,6 +76,8 @@ from transfer_coordinator import (
     is_direct_busy,
     is_polling_pending,
     make_direct_stage_callback,
+    request_skip_manual,
+    request_skip_polling,
     request_stop_polling_jobs,
     start_manual_status,
     update_manual_status,
@@ -1357,6 +1359,22 @@ async def handle_forum_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if data == "pstop":
         poll_stopped = request_stop_polling_jobs(chat_id, is_admin_caller=is_admin(user.id))
         await _answer_query_safe(query, "Stopping polling..." if poll_stopped else "No active polling job")
+        return
+
+    if data == "fskip":
+        was_active = request_skip_manual(chat_id)
+        await _answer_query_safe(
+            query,
+            "Skipping current video/post..." if was_active else "No active manual scrape",
+        )
+        return
+
+    if data == "pskip":
+        poll_skipped = request_skip_polling(chat_id, is_admin_caller=is_admin(user.id))
+        await _answer_query_safe(
+            query,
+            "Skipping current video/post..." if poll_skipped else "No active polling job",
+        )
         return
 
     # Interrupted manual job resume / discard / fresh start
