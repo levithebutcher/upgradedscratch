@@ -888,6 +888,7 @@ async def _poll_single_site(
                             reply_markup=build_stop_keyboard("pstop"),
                             cancel_check=lambda: cancel_ev.is_set(),
                             on_post_done=_on_done,
+                            on_user_skip=lambda u: _on_done(u, 0, 0),
                             on_post_ignore=lambda u: mark_post_sent(u),
                             on_status_update=on_poll_stage,
                             skip_related_fn=is_post_sent,

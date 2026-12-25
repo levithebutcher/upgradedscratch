@@ -1148,6 +1148,7 @@ async def run_direct_job(
     cancel_check: Callable[[], bool] | None = None,
     on_post_done: Callable[[str, int, int], None] | None = None,
     on_post_skip: Callable[[str], None] | None = None,
+    on_user_skip: Callable[[str], None] | None = None,
     on_post_ignore: Callable[[str], None] | None = None,
     on_status_update: Callable[[str, str, int, int], None] | None = None,
     should_yield_fn: Callable[[], bool] | None = None,
@@ -1309,8 +1310,9 @@ async def run_direct_job(
                     videos_skipped += 1
                     p_url = post.get("post_url", "")
                     permanently_failed_urls.append(p_url)
-                    if on_post_skip:
-                        res_skip = on_post_skip(p_url)
+                    user_skip_cb = on_user_skip or on_post_skip
+                    if user_skip_cb:
+                        res_skip = user_skip_cb(p_url)
                         if asyncio.iscoroutine(res_skip):
                             await res_skip
                     await _send_notice(
@@ -1761,8 +1763,9 @@ async def run_direct_job(
                     videos_skipped += 1
                     post_url = post.get("post_url", "")
                     permanently_failed_urls.append(post_url)
-                    if on_post_skip:
-                        res_skip = on_post_skip(post_url)
+                    user_skip_cb = on_user_skip or on_post_skip
+                    if user_skip_cb:
+                        res_skip = user_skip_cb(post_url)
                         if asyncio.iscoroutine(res_skip):
                             await res_skip
                     await _send_notice(

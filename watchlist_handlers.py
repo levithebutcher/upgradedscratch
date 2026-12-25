@@ -483,8 +483,9 @@ async def _deliver_watchlist_posts(
                     status_msg=status_msg,
                     reply_markup=build_stop_keyboard("pstop" if is_polling else "fstop"),
                     cancel_check=cancel_fn,
-                    # Only record delivered posts — never block skipped/failed downloads permanently.
+                    # Only record delivered or user-skipped posts — never block transient failures permanently.
                     on_post_done=_mark_cb,
+                    on_user_skip=lambda u: _mark_cb(u, 0, 0),
                     message_thread_id=message_thread_id,
                 )
 
