@@ -996,15 +996,15 @@ async def poll_watchlist(
     thread_id = _resolve_watchlist_thread_id(target_chat_id)
     uid = int(OWNER_ID or 0)
 
-    # Parallel HTML fetch across followed models (4x concurrency, 12s timeout each)
-    sem = asyncio.Semaphore(4)
+    # Parallel HTML fetch across followed models (2x concurrency, 25s timeout each)
+    sem = asyncio.Semaphore(2)
 
     async def _fetch_one(it: dict) -> tuple[dict, list[dict] | None, str | None]:
         async with sem:
             try:
                 posts = await asyncio.wait_for(
                     asyncio.to_thread(get_watchlist_model_posts, it["site_key"], it["url"], 12, sort_key="newest"),
-                    timeout=12.0,
+                    timeout=25.0,
                 )
                 return it, posts, None
             except Exception as e:

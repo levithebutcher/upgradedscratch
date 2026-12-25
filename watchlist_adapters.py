@@ -432,7 +432,7 @@ def _fetch_cffi_fresh(url: str) -> tuple[str, str, int]:
     for attempt, profile in enumerate(("chrome120", "safari15_5", "chrome124"), 1):
         try:
             with cffi_requests.Session(impersonate=profile) as sess:
-                r = sess.get(url, headers=headers, timeout=15, allow_redirects=True)
+                r = sess.get(url, headers=headers, timeout=10, allow_redirects=True)
                 last_code = int(getattr(r, "status_code", 0) or 0)
                 if last_code == 200 and r.text:
                     return r.text, str(getattr(r, "url", None) or url), 200
@@ -441,11 +441,15 @@ def _fetch_cffi_fresh(url: str) -> tuple[str, str, int]:
         except Exception as e:
             logger.debug(f"Fresh curl_cffi ({profile}) failed for {url}: {e}")
         if attempt < 3:
-            _time.sleep(1.0 * attempt)
+            _time.sleep(0.5 * attempt)
     return "", url, last_code
 
 
 def _fetch_soup(url: str) -> tuple[BeautifulSoup, str, str]:
+    if "livecamrips." in url:
+        raw, resolved, cf_code = _fetch_cffi_fresh(url)
+        if cf_code == 200 and raw:
+            return BeautifulSoup(raw, _base._BS_PARSER), resolved, raw
     resp = _base._http_get(url)
     if resp is not None and resp.status_code < 400:
         raw = resp.text or ""
@@ -460,13 +464,13 @@ def _fetch_soup(url: str) -> tuple[BeautifulSoup, str, str]:
             code = cf_code
         if "livecamrips.to" in url:
             alt_url = url.replace("livecamrips.to", "livecamrips.com")
+            raw, resolved, alt_cf_code = _fetch_cffi_fresh(alt_url)
+            if alt_cf_code == 200 and raw:
+                return BeautifulSoup(raw, _base._BS_PARSER), resolved, raw
             alt_resp = _base._http_get(alt_url)
             if alt_resp is not None and alt_resp.status_code < 400:
                 raw = alt_resp.text or ""
                 return BeautifulSoup(raw, _base._BS_PARSER), str(alt_resp.url), raw
-            raw, resolved, alt_cf_code = _fetch_cffi_fresh(alt_url)
-            if alt_cf_code == 200 and raw:
-                return BeautifulSoup(raw, _base._BS_PARSER), resolved, raw
 
     raise RuntimeError(f"HTTP {code}: {url}")
 
@@ -550,6 +554,29 @@ def _search_livecamrips_via_post(query: str) -> tuple[BeautifulSoup | None, str]
         data = {"search": query}
         if token:
             data["_token"] = token
+        try:
+            from curl_cffi import requests as cffi_requests
+            with cffi_requests.Session(impersonate="chrome120") as csess:
+                home = csess.get(f"{base_u}/", timeout=10)
+                if home is not None and home.status_code < 400:
+                    hs = BeautifulSoup(home.text or "", _base._BS_PARSER)
+                    tok_el = hs.find("input", attrs={"name": "_token"})
+                    if tok_el and tok_el.get("value"):
+                        token = str(tok_el["value"])
+                data = {"search": query}
+                if token:
+                    data["_token"] = token
+                resp = csess.post(
+                    f"{base_u}/search",
+                    data=data,
+                    headers={"Referer": f"{base_u}/", "Origin": base_u},
+                    timeout=12,
+                    allow_redirects=True,
+                )
+                if resp is not None and resp.status_code < 400:
+                    return BeautifulSoup(resp.text or "", _base._BS_PARSER), str(resp.url)
+        except Exception as e:
+            logger.debug(f"LiveCamRips cffi POST search failed ({domain}): {e}")
         try:
             sess = _base._get_session() if hasattr(_base, "_get_session") else None
             if sess is not None:
