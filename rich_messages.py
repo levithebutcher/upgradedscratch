@@ -24,17 +24,17 @@ def _serialize_markup(reply_markup: Any) -> str | None:
     return None
 
 
-async def send_rich_message_safe(
+async def send_rich_message_with_id(
     bot: Bot,
     chat_id: int | str,
     markdown_text: str,
     *,
     reply_markup: Any = None,
     message_thread_id: int | None = None,
-) -> bool:
-    """Send a Bot API 10.5 Rich Message (GFM Markdown). Returns False on error for HTML fallback."""
+) -> tuple[bool, int | None]:
+    """Send a Bot API 10.5 Rich Message (GFM Markdown). Returns (ok, message_id)."""
     if not markdown_text:
-        return False
+        return False, None
     kwargs: dict[str, Any] = {
         "chat_id": chat_id,
         "rich_message": json.dumps({"markdown": markdown_text}, ensure_ascii=False),
@@ -45,11 +45,31 @@ async def send_rich_message_safe(
     if mk:
         kwargs["reply_markup"] = mk
     try:
-        await bot.do_api_request("sendRichMessage", api_kwargs=kwargs)
-        return True
+        res = await bot.do_api_request("sendRichMessage", api_kwargs=kwargs)
+        mid = res.get("message_id") if isinstance(res, dict) else getattr(res, "message_id", None)
+        return True, int(mid) if mid else None
     except Exception as e:
         logger.warning(f"sendRichMessage failed (falling back to HTML): {e}")
-        return False
+        return False, None
+
+
+async def send_rich_message_safe(
+    bot: Bot,
+    chat_id: int | str,
+    markdown_text: str,
+    *,
+    reply_markup: Any = None,
+    message_thread_id: int | None = None,
+) -> bool:
+    """Send a Bot API 10.5 Rich Message (GFM Markdown). Returns False on error for HTML fallback."""
+    ok, _ = await send_rich_message_with_id(
+        bot,
+        chat_id,
+        markdown_text,
+        reply_markup=reply_markup,
+        message_thread_id=message_thread_id,
+    )
+    return ok
 
 
 def format_status_rich_markdown(

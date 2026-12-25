@@ -862,6 +862,9 @@ def get_watchlist_post_details(
     elif sk == "leakedzone":
         # resolve_leakedzone() decrypts JWPlayer file: f("...") into signed HLS .m3u8
         grouped = {"leakedzone": [resolved]}
+    elif sk == "livecamrips":
+        # resolve_livecamrips() extracts embedded streamcash/uqload/abstream/m3u8 player
+        grouped = {"livecamrips": [resolved]}
     elif sk == "thotchicks":
         # ThotChicks embeds thotplay.com/e/<id> in iframe; resolve_thotplay() AES-decrypts index.m3u8
         embed_grp = _extract_embed_links(soup, resolved, ld_embeds)

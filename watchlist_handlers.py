@@ -30,7 +30,7 @@ from flood_guard import send_message_safe
 from forum_handlers import end_scrape, is_chat_busy, is_scrape_cancelled, start_scrape
 from keyboards import build_stop_keyboard
 from media_engine.direct_runner import run_direct_job
-from rich_messages import format_watchlist_rich_markdown, send_rich_message_safe
+from rich_messages import format_watchlist_rich_markdown, send_rich_message_with_id
 from storage import (
     add_watchlist_item,
     clear_watchlist_job_checkpoints,
@@ -292,7 +292,7 @@ async def _deliver_watchlist_posts(
     priority = list(settings.get("priority") or ["streamtape", "streamfiles", "vidara", "lplaygo"])
     # Ensure dedicated watchlist provider keys are always accepted by staging.order_priority_groups()
     # even when user_settings.json has an older saved priority list.
-    for _wl_prov in ("xvideotube", "leakedzone", "thotplay", "uqload", "embed", "direct_mp4"):
+    for _wl_prov in ("xvideotube", "leakedzone", "thotplay", "livecamrips", "uqload", "embed", "direct_mp4"):
         if _wl_prov not in priority:
             priority.append(_wl_prov)
     video_tkw = {"message_thread_id": message_thread_id} if message_thread_id else {}
@@ -383,6 +383,7 @@ async def _deliver_watchlist_posts(
     det_by_url = {str(d.get("post_url") or ""): d for d in details_list}
     delivered = 0
     link_only = 0
+    summary_text: str | None = None
 
     def _mark_cb(post_url: str, *_args) -> None:
         det_ref = det_by_url.get(str(post_url or ""))
@@ -479,22 +480,14 @@ async def _deliver_watchlist_posts(
                 except Exception:
                     pass
             if not suppress_summary:
-                try:
-                    head = "🛑 <b>Watchlist Upload Stopped</b>" if was_stopped else "✅ <b>Watchlist Upload Complete</b>"
-                    skip_part = f" • Skipped: <code>{skip_n}</code>" if skip_n else ""
-                    dup_part = f" • Dup: <code>{dups_skipped}</code>" if dups_skipped else ""
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        text=(
-                            f"<blockquote>{head}\n"
-                            f"📂 <b>{html.escape(site_label)}</b> • <code>{html.escape(title[:60])}</code>\n"
-                            f"📊 Posts: <code>{sent_n}/{len(details_list)}</code> • Videos: <code>{vids_n}</code>{skip_part}{dup_part}</blockquote>"
-                        ),
-                        parse_mode=ParseMode.HTML,
-                        **notif_tkw,
-                    )
-                except Exception as e:
-                    logger.debug(f"Watchlist completion card failed: {e}")
+                head = "🛑 <b>Watchlist Upload Stopped</b>" if was_stopped else "✅ <b>Watchlist Upload Complete</b>"
+                skip_part = f" • Skipped: <code>{skip_n}</code>" if skip_n else ""
+                dup_part = f" • Dup: <code>{dups_skipped}</code>" if dups_skipped else ""
+                summary_text = (
+                    f"<blockquote>{head}\n"
+                    f"📂 <b>{html.escape(site_label)}</b> • <code>{html.escape(title[:60])}</code>\n"
+                    f"📊 Posts: <code>{sent_n}/{len(details_list)}</code> • Videos: <code>{vids_n}</code>{skip_part}{dup_part}</blockquote>"
+                )
         else:
             # Lazy import avoids polling <-> watchlist_handlers circular import
             from polling import send_formatted_post
@@ -551,6 +544,18 @@ async def _deliver_watchlist_posts(
         except Exception as e:
             logger.warning(f"Watchlist fallback send failed: {e}")
 
+    if summary_text:
+        try:
+            await send_message_safe(
+                bot,
+                chat_id=chat_id,
+                text=summary_text,
+                parse_mode=ParseMode.HTML,
+                **notif_tkw,
+            )
+        except Exception as e:
+            logger.debug(f"Watchlist completion card failed: {e}")
+
     return {
         "delivered": delivered,
         "done_urls": done_urls,
@@ -572,13 +577,6 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
         filtered = [it for it in all_items if it["site_key"] == scope_sk]
         counts = [(f"{_site_emoji(scope_sk)} {_site_label(scope_sk)}", len(filtered))]
         title = f"{_site_label(scope_sk)} — Followed ({len(filtered)})"
-
-    if context is not None and getattr(context, "user_data", None) is not None and filtered:
-        context.user_data["awaiting_watch"] = {
-            "kind": "following_cmd",
-            "scope_sk": scope_sk,
-            "items": filtered,
-        }
 
     enriched = [
         {**it, "site_label": f"{_site_emoji(it['site_key'])} {_site_label(it['site_key'])}"}
@@ -602,14 +600,24 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
         fallback_lines.append("<i>No followed models yet.</i>")
     fallback_lines.append("</blockquote>")
 
-    sent_rich = await send_rich_message_safe(context.bot, chat_id, md)
+    sent_rich, card_msg_id = await send_rich_message_with_id(context.bot, chat_id, md)
     if not sent_rich:
-        await context.bot.send_message(
+        sent_msg = await context.bot.send_message(
             chat_id=chat_id,
             text="\n".join(fallback_lines),
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
+        card_msg_id = getattr(sent_msg, "message_id", None)
+
+    if context is not None and getattr(context, "user_data", None) is not None:
+        context.user_data["awaiting_watch"] = {
+            "kind": "following_cmd",
+            "scope_sk": scope_sk,
+            "items": filtered,
+            "card_chat_id": chat_id,
+            "card_msg_id": card_msg_id,
+        }
 
 
 def _model_cutoff_dt(it: dict):
@@ -784,6 +792,7 @@ async def poll_watchlist(
     total_found = 0
     dups_skipped = 0
     link_only = 0
+    summary_text: str | None = None
     for it, posts, ferr in fetched:
         r = await _poll_single_watchlist_item(
             bot,
@@ -1068,8 +1077,18 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
         scope_sk = pending.get("scope_sk", "all")
         low = text.lower().strip()
         if low in ("cancel", "done", "exit", "/cancel"):
+            card_chat_id = pending.get("card_chat_id")
+            card_msg_id = pending.get("card_msg_id")
             _clear_watch_input(context)
-            await msg.reply_text("<blockquote>✅ Closed watchlist prompt.</blockquote>", parse_mode=ParseMode.HTML)
+            if card_chat_id and card_msg_id:
+                try:
+                    await context.bot.delete_message(chat_id=card_chat_id, message_id=card_msg_id)
+                except Exception:
+                    pass
+            try:
+                await msg.delete()
+            except Exception:
+                pass
             return True
 
         if low in ("all", "check all", "poll all"):
