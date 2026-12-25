@@ -841,14 +841,13 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
 
 
 def _model_cutoff_dt(it: dict):
-    """Return cutoff IST datetime = max(last_new_dt, added_at) - 2m buffer (date-wise polling)."""
-    cands = []
-    for key in ("last_new_dt", "added_at"):
-        dt = parse_iso_to_ist(it.get(key) or "")
-        if dt is not None:
-            cands.append(dt)
-    if not cands:
-        return None
+    """Return cutoff IST datetime = max(today 00:00 IST, last_new_dt) - 2m buffer."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    today_floor = datetime.now(ist).replace(hour=0, minute=0, second=0, microsecond=0)
+    cands = [today_floor]
+    last_dt = parse_iso_to_ist(it.get("last_new_dt") or "")
+    if last_dt is not None:
+        cands.append(last_dt)
     return max(cands) - timedelta(minutes=2)
 
 
@@ -895,10 +894,8 @@ async def _poll_single_watchlist_item(
     dups_skipped = 0
     new_posts: list[dict] = []
     max_dt_seen = None
-
-    # Sites without listing-card dates (xvideo, leakedzone, thotchicks) need a quick detail dt check
-    needs_detail_dt = sk in ("xvideo", "leakedzone", "thotchicks")
     detail_checked = 0
+    undated_count = 0
 
     for p in posts:
         key = f"wl:{sk}:{p['url']}"
@@ -906,7 +903,7 @@ async def _poll_single_watchlist_item(
             continue
 
         p_dt = p.get("dt_ist")
-        if p_dt is None and needs_detail_dt and cutoff_dt is not None and detail_checked < 6:
+        if p_dt is None and detail_checked < 6:
             detail_checked += 1
             try:
                 det = await asyncio.to_thread(get_watchlist_post_details, p["url"])
@@ -918,13 +915,17 @@ async def _poll_single_watchlist_item(
             except Exception:
                 pass
 
-        if cutoff_dt is not None and p_dt is not None:
+        if p_dt is not None:
             if p_dt <= cutoff_dt:
-                # Date-wise early stop: older than Follow/last-new anchor
+                # Date-wise early stop: older than today's 00:00 IST / last-new anchor
                 break
-
-        if p_dt is not None and (max_dt_seen is None or p_dt > max_dt_seen):
-            max_dt_seen = p_dt
+            if max_dt_seen is None or p_dt > max_dt_seen:
+                max_dt_seen = p_dt
+        else:
+            undated_count += 1
+            if undated_count > 2:
+                # Safeguard for sites with no dates: first-time / fallback max 2 latest videos
+                break
 
         dup_layer = is_watchlist_duplicate(sk, p["url"], p.get("title", ""), model_name=mlabel)
         if dup_layer:
