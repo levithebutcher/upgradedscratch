@@ -410,18 +410,65 @@ def is_watchlist_model_url(site_key: str, url: str) -> bool:
     return bool(m and m.group(1).lower() not in _SKIP_SLUGS)
 
 
+def _fetch_cffi_fresh(url: str) -> tuple[str, str, int]:
+    """Retry blocked (403/429/5xx) URLs with a fresh curl_cffi session per browser profile."""
+    try:
+        from curl_cffi import requests as cffi_requests
+    except Exception:
+        return "", url, 0
+    import time as _time
+
+    parsed = urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    if origin:
+        headers["Referer"] = origin
+
+    last_code = 0
+    for attempt, profile in enumerate(("chrome120", "safari15_5", "chrome124"), 1):
+        try:
+            with cffi_requests.Session(impersonate=profile) as sess:
+                r = sess.get(url, headers=headers, timeout=15, allow_redirects=True)
+                last_code = int(getattr(r, "status_code", 0) or 0)
+                if last_code == 200 and r.text:
+                    return r.text, str(getattr(r, "url", None) or url), 200
+                if last_code in (404, 410):
+                    return "", url, last_code
+        except Exception as e:
+            logger.debug(f"Fresh curl_cffi ({profile}) failed for {url}: {e}")
+        if attempt < 3:
+            _time.sleep(1.0 * attempt)
+    return "", url, last_code
+
+
 def _fetch_soup(url: str) -> tuple[BeautifulSoup, str, str]:
     resp = _base._http_get(url)
-    if (resp is None or resp.status_code in (403, 429) or resp.status_code >= 500) and "livecamrips.to" in url:
-        alt_url = url.replace("livecamrips.to", "livecamrips.com")
-        alt_resp = _base._http_get(alt_url)
-        if alt_resp is not None and alt_resp.status_code < 400:
-            resp = alt_resp
-    if resp is None or resp.status_code >= 400:
-        code = getattr(resp, "status_code", 0)
-        raise RuntimeError(f"HTTP {code}: {url}")
-    raw = resp.text or ""
-    return BeautifulSoup(raw, _base._BS_PARSER), str(resp.url), raw
+    if resp is not None and resp.status_code < 400:
+        raw = resp.text or ""
+        return BeautifulSoup(raw, _base._BS_PARSER), str(resp.url), raw
+
+    code = int(getattr(resp, "status_code", 0) or 0)
+    if resp is None or code in (403, 429) or code >= 500:
+        raw, resolved, cf_code = _fetch_cffi_fresh(url)
+        if cf_code == 200 and raw:
+            return BeautifulSoup(raw, _base._BS_PARSER), resolved, raw
+        if cf_code:
+            code = cf_code
+        if "livecamrips.to" in url:
+            alt_url = url.replace("livecamrips.to", "livecamrips.com")
+            alt_resp = _base._http_get(alt_url)
+            if alt_resp is not None and alt_resp.status_code < 400:
+                raw = alt_resp.text or ""
+                return BeautifulSoup(raw, _base._BS_PARSER), str(alt_resp.url), raw
+            raw, resolved, alt_cf_code = _fetch_cffi_fresh(alt_url)
+            if alt_cf_code == 200 and raw:
+                return BeautifulSoup(raw, _base._BS_PARSER), resolved, raw
+
+    raise RuntimeError(f"HTTP {code}: {url}")
 
 
 def _parse_livecamrips_utc(raw_dt: str | None):

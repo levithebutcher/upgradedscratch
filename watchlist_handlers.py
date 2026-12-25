@@ -1046,15 +1046,22 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
             f"<blockquote>⏳ Fetching <b>{html.escape(entry['label'])}</b> ({html.escape(SORT_LABELS.get(skey, skey))})...</blockquote>",
             parse_mode=ParseMode.HTML,
         )
-        posts = await asyncio.to_thread(
-            get_watchlist_model_range,
-            sk_e,
-            entry["url"],
-            sort_key=skey,
-            start=start_i,
-            end=end_i,
-            page_only=page_only,
-        )
+        try:
+            posts = await asyncio.to_thread(
+                get_watchlist_model_range,
+                sk_e,
+                entry["url"],
+                sort_key=skey,
+                start=start_i,
+                end=end_i,
+                page_only=page_only,
+            )
+        except Exception as e:
+            await status.edit_text(
+                f"<blockquote>❌ Could not load posts: <code>{html.escape(str(e)[:180])}</code></blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
+            return True
         try:
             await status.delete()
         except Exception:
