@@ -7,6 +7,7 @@
 #   - leakedzone   (https://leakedzone.com)    [Model/Leak]
 #   - ripcams      (https://ripcams.com)       [Model/Cam]
 #   - thotchicks   (https://thotchicks.com)    [WP/Actor]
+#   - livecamrips  (https://livecamrips.to)    [Model/Cam]
 #
 # Supports:
 #   - Real model search (with direct slug probes for KVS/WP/LZ)
@@ -100,6 +101,18 @@ WATCHLIST_SITES: dict[str, dict] = {
         "model_path_re": re.compile(r"^/(?:actors?|models?)/([a-z0-9][a-z0-9._-]*)/?$", re.I),
         "video_path_re": re.compile(r"^/[a-z0-9][a-z0-9-]{6,}/?$", re.I),
     },
+    "livecamrips": {
+        "label": "LiveCamRips",
+        "emoji": "🎥",
+        "base": "https://livecamrips.to",
+        "domains": ("livecamrips.to", "livecamrips.com"),
+        "kind": "lc",
+        "model_search": "/search/{q}",
+        "model_direct_paths": (),
+        "video_search": "/search/{q}",
+        "model_path_re": re.compile(r"^/model/\d+/([a-z0-9][a-z0-9._-]*)(?:/\d+)?/?$", re.I),
+        "video_path_re": re.compile(r"^/video/\d+", re.I),
+    },
 }
 
 WATCHLIST_SITE_ORDER = (
@@ -109,6 +122,7 @@ WATCHLIST_SITE_ORDER = (
     "leakedzone",
     "ripcams",
     "thotchicks",
+    "livecamrips",
 )
 
 _SKIP_SLUGS = {
@@ -322,11 +336,112 @@ def is_watchlist_model_url(site_key: str, url: str) -> bool:
 
 def _fetch_soup(url: str) -> tuple[BeautifulSoup, str, str]:
     resp = _base._http_get(url)
+    if (resp is None or resp.status_code in (403, 429) or resp.status_code >= 500) and "livecamrips.to" in url:
+        alt_url = url.replace("livecamrips.to", "livecamrips.com")
+        alt_resp = _base._http_get(alt_url)
+        if alt_resp is not None and alt_resp.status_code < 400:
+            resp = alt_resp
     if resp is None or resp.status_code >= 400:
         code = getattr(resp, "status_code", 0)
         raise RuntimeError(f"HTTP {code}: {url}")
     raw = resp.text or ""
     return BeautifulSoup(raw, _base._BS_PARSER), str(resp.url), raw
+
+
+def _parse_livecamrips_utc(raw_dt: str | None):
+    if not raw_dt:
+        return None
+    m = re.search(r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})", str(raw_dt))
+    if not m:
+        return None
+    return parse_iso_to_ist(m.group(1).replace(" ", "T") + ":00+00:00")
+
+
+def _extract_livecamrips_cards(soup: BeautifulSoup, resolved: str, limit: int = 25) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+    figures = soup.find_all("figure", class_=re.compile(r"\btm-video-item\b", re.I))
+    if not figures:
+        figures = soup.find_all("figure", attrs={"video-id": True})
+    for fig in figures:
+        vid = str(fig.get("video-id") or "").strip()
+        a_tag = fig.find("a", href=True)
+        full = urljoin(resolved, a_tag["href"].strip()) if a_tag else (f"https://livecamrips.to/video/{vid}" if vid else "")
+        if not full or not is_watchlist_video_url("livecamrips", full):
+            continue
+        canon = full.split("?")[0].rstrip("/")
+        if canon.lower() in seen:
+            continue
+        seen.add(canon.lower())
+
+        img = fig.find("img")
+        thumb = ""
+        if img:
+            src = (img.get("data-src") or img.get("src") or "").strip()
+            if src and not src.startswith("data:"):
+                thumb = urljoin(resolved, src)
+        dur_tag = fig.find("span", class_=re.compile(r"\btm-bg-dark\b", re.I))
+        dur_s = _parse_duration_seconds(dur_tag.get_text(strip=True)) if dur_tag else 0
+
+        parent = fig.parent
+        dt_ist = None
+        model_name = None
+        if parent:
+            date_span = parent.find("span", string=re.compile(r"\d{4}-\d{2}-\d{2}"))
+            if date_span:
+                dt_ist = _parse_livecamrips_utc(date_span.get_text(strip=True))
+            m_tag = parent.find("span", class_=re.compile(r"\btm-text-gray-light\b", re.I))
+            if m_tag:
+                model_name = " ".join(m_tag.get_text(" ", strip=True).split())
+        if not model_name and a_tag:
+            model_name = " ".join((a_tag.get("title") or a_tag.get_text(" ", strip=True) or "").split())
+        title = re.sub(r"^livecamrips\.to\s*", "", model_name or "", flags=re.I).strip() or f"LiveCam {vid or 'Video'}"
+
+        items.append({
+            "title": title[:120],
+            "url": canon,
+            "card_thumb": thumb if thumb.startswith(("http://", "https://")) else "",
+            "forum_name": "LiveCamRips",
+            "dt_ist": dt_ist,
+            "duration_s": dur_s,
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _search_livecamrips_via_post(query: str) -> tuple[BeautifulSoup | None, str]:
+    """Submit LiveCamRips native POST /search with CSRF _token fallback."""
+    for domain in ("livecamrips.to", "livecamrips.com"):
+        base_u = f"https://{domain}"
+        token = None
+        try:
+            home = _base._http_get(f"{base_u}/")
+            if home is not None and home.status_code < 400:
+                hs = BeautifulSoup(home.text or "", _base._BS_PARSER)
+                tok_el = hs.find("input", attrs={"name": "_token"})
+                if tok_el and tok_el.get("value"):
+                    token = str(tok_el["value"])
+        except Exception:
+            pass
+        data = {"search": query}
+        if token:
+            data["_token"] = token
+        try:
+            sess = _base._get_session() if hasattr(_base, "_get_session") else None
+            if sess is not None:
+                resp = sess.post(
+                    f"{base_u}/search",
+                    data=data,
+                    headers={"Referer": f"{base_u}/", "Origin": base_u},
+                    timeout=15,
+                    allow_redirects=True,
+                )
+                if resp is not None and resp.status_code < 400:
+                    return BeautifulSoup(resp.text or "", _base._BS_PARSER), str(resp.url)
+        except Exception as e:
+            logger.debug(f"LiveCamRips POST search failed ({domain}): {e}")
+    return None, ""
 
 
 def _clean_slug_label(slug: str) -> str:
@@ -337,6 +452,8 @@ def _extract_video_cards(soup: BeautifulSoup, resolved: str, site_key: str, limi
     meta = WATCHLIST_SITES[site_key]
     items: list[dict] = []
     seen: set[str] = set()
+    if meta["kind"] == "lc":
+        return _extract_livecamrips_cards(soup, resolved, limit=limit)
     if meta["kind"] == "tc":
         anchors = []
         for art in soup.select("article"):
@@ -432,6 +549,29 @@ def search_watchlist_models(site_key: str, query: str, limit: int = 8) -> list[d
     seen: set[str] = set()
 
     # 1. Primary model search page
+    if meta["kind"] == "lc":
+        from urllib.parse import quote
+        for dom in ("livecamrips.to", "livecamrips.com"):
+            try:
+                soup, resolved, _ = _fetch_soup(f"https://{dom}/search/{quote(q)}")
+                _collect_models_from_soup(soup, resolved, site_key, q_tokens, seen, results, limit)
+                if results:
+                    break
+            except Exception:
+                continue
+        if not results:
+            psoup, pres = _search_livecamrips_via_post(q)
+            if psoup is not None:
+                if pres and "/model/" in pres:
+                    clean_m = pres.split("?")[0].split("#")[0].rstrip("/")
+                    slug_m = clean_m.split("/")[-1].lower()
+                    norm_m = re.sub(r"[^a-z0-9]", "", slug_m)
+                    if norm_m and norm_m not in seen:
+                        seen.add(norm_m)
+                        results.append({"site_key": site_key, "label": _clean_slug_label(slug_m)[:50], "url": clean_m})
+                _collect_models_from_soup(psoup, pres or meta["base"], site_key, q_tokens, seen, results, limit)
+        return results
+
     search_url = meta["base"] + meta["model_search"].format(q=quote_plus(q))
     try:
         soup, resolved, _ = _fetch_soup(search_url)
@@ -479,6 +619,18 @@ def search_watchlist_videos(site_key: str, query: str, limit: int = 30) -> list[
     q = " ".join((query or "").split())
     if not q:
         return []
+    if meta["kind"] == "lc":
+        from urllib.parse import quote
+        try:
+            soup, resolved, _ = _fetch_soup(f"{meta['base']}/search/{quote(q)}")
+            items = _extract_livecamrips_cards(soup, resolved, limit=limit)
+            if items:
+                return items
+        except Exception:
+            pass
+        psoup, pres = _search_livecamrips_via_post(q)
+        return _extract_livecamrips_cards(psoup, pres or meta["base"], limit=limit) if psoup is not None else []
+
     q_dash = re.sub(r"[^a-z0-9]+", "-", q.lower()).strip("-") or quote_plus(q)
     url = meta["base"] + meta["video_search"].format(q=quote_plus(q), q_dash=q_dash)
     soup, resolved, _ = _fetch_soup(url)
@@ -489,7 +641,11 @@ def get_watchlist_model_posts(site_key: str, model_url: str, limit: int = 12) ->
     """Fetch recent video post links from a followed model/creator profile URL."""
     if site_key not in WATCHLIST_SITES:
         return []
-    soup, resolved, _ = _fetch_soup(model_url)
+    target_u = model_url
+    if site_key == "livecamrips":
+        clean_base = re.sub(r"/\d+$", "", model_url.split("?")[0].split("#")[0].rstrip("/"))
+        target_u = f"{clean_base}?sort=newest"
+    soup, resolved, _ = _fetch_soup(target_u)
     return _extract_video_cards(soup, resolved, site_key, limit=limit)
 
 
@@ -511,9 +667,16 @@ def get_watchlist_post_details(
     title = (title or "Video")[:140]
 
     parsed_dt, duration_s, ld_embeds = _extract_post_datetime_and_duration(soup)
+    if sk == "livecamrips" and parsed_dt is None:
+        parsed_dt = _parse_livecamrips_utc(h1.get_text(" ", strip=True) if h1 else soup.get_text(" ", strip=True))
     final_dt = dt_ist or parsed_dt
 
     thumb_cands: list[str] = []
+    if sk == "livecamrips":
+        m_vid = re.search(r"/video/(\d+)", resolved)
+        if m_vid:
+            vid = m_vid.group(1)
+            thumb_cands.append(f"https://images.livecamrips.to/{vid[:4]}/{vid}.png")
     og = soup.select_one('meta[property="og:image"]')
     if og and og.get("content"):
         u = urljoin(resolved, str(og["content"]).strip())

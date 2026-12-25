@@ -625,7 +625,7 @@ _WL_NOISE_TOKENS = {
     "1080p", "720p", "480p", "360p", "4k", "watch", "free", "full", "new",
     "aka", "porn", "sex", "tape", "sextape", "clip", "clips", "mp4", "online",
     "viral", "exclusive", "premium", "ppv", "official", "real", "raw",
-    "leakedzone", "ripcams", "thotchicks", "hornysapiens", "viralxxxporn", "xvideo",
+    "leakedzone", "ripcams", "thotchicks", "hornysapiens", "viralxxxporn", "xvideo", "livecamrips",
     "in", "on", "at", "of", "to", "for", "and", "the", "a", "an", "with", "her", "his", "my",
 }
 _KVS_VID_ID_RE = re.compile(r"/videos?/(\d+)(?:/|$)", re.I)
