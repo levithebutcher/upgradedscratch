@@ -944,7 +944,7 @@ async def _poll_single_watchlist_item(
         )
         return {"sent": 0, "found": 0, "dups": dups_skipped, "links": 0, "error": ""}
 
-    batch = new_posts[:5]
+    batch = list(new_posts)
     batch.reverse()  # Oldest -> newest chronological order
     res = await _deliver_watchlist_posts(
         bot,

@@ -69,6 +69,7 @@ from storage import (
     has_sent_posts_file,
     get_polling_state,
     list_manual_jobs,
+    run_camrip_watchlist_reset_once,
     sync_env_polling_target,
 )
 from keyboards import build_resume_job_keyboard
@@ -676,6 +677,7 @@ async def post_init(app: Application) -> None:
         except Exception as e:
             logger.debug(f"Could not send resume notice to {cid_str}: {e}")
 
+    run_camrip_watchlist_reset_once()
     await send_erome_resume_prompts(app.bot)
     await send_watchlist_resume_prompts(app.bot)
 

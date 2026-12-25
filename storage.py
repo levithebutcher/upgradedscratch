@@ -986,6 +986,48 @@ def get_watchlist() -> list[dict]:
         return out
 
 
+def run_camrip_watchlist_reset_once() -> tuple[int, int]:
+    """One-time cleanup of wrongly title-deduped livecamrips/ripcams sent marks and anchors."""
+    global _sent_cache
+    with _lock:
+        state = _load_json(BOT_STATE_FILE, {})
+        if not isinstance(state, dict):
+            state = {}
+        if state.get("camrip_dedup_reset_v1"):
+            return (0, 0)
+
+        sent_cur, _ = _load_sent_cached()
+        sent = dict(sent_cur)
+        removed_keys = [
+            k for k in sent
+            if str(k).startswith(("wl:livecamrips:", "wl:ripcams:"))
+        ]
+        for k in removed_keys:
+            sent.pop(k, None)
+        if removed_keys:
+            _save_json(SENT_POSTS_FILE, sent)
+            _sent_cache = None
+
+        reset_models = 0
+        wl = state.get("watchlist")
+        if isinstance(wl, list):
+            for it in wl:
+                if isinstance(it, dict) and str(it.get("site_key") or "").lower() in ("livecamrips", "ripcams"):
+                    it["head_hash"] = ""
+                    it["last_new_dt"] = ""
+                    reset_models += 1
+
+        state["camrip_dedup_reset_v1"] = True
+        _save_json(BOT_STATE_FILE, state)
+        if removed_keys or reset_models:
+            logger.info(
+                "One-time cam-rip reset complete: cleared %d sent mark(s), reset %d model anchor(s).",
+                len(removed_keys),
+                reset_models,
+            )
+        return (len(removed_keys), reset_models)
+
+
 def update_watchlist_item_health(
     item_id: str,
     *,
