@@ -935,6 +935,13 @@ async def _poll_single_watchlist_item(
             continue
         new_posts.append(p)
 
+    if not new_posts and not it.get("head_hash") and not it.get("last_new_dt"):
+        # One-time first-poll fallback: if 0 posts today, deliver latest 2 unseen videos once
+        for p in posts[:2]:
+            key = f"wl:{sk}:{p['url']}"
+            if not is_post_sent(key):
+                new_posts.append(p)
+
     if not new_posts:
         update_watchlist_item_health(
             it["id"],
