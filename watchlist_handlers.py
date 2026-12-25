@@ -635,7 +635,111 @@ async def _deliver_watchlist_posts(
     }
 
 
+async def _send_ephemeral_toast(
+    bot,
+    chat_id: int | str,
+    text: str,
+    *,
+    delay_s: float = 4.0,
+    thread_id: int | None = None,
+) -> None:
+    """Send a temporary HTML toast message that auto-deletes after delay_s seconds."""
+    tkw = {"message_thread_id": thread_id} if thread_id else {}
+    try:
+        m = await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            **tkw,
+        )
+    except Exception:
+        return
+    mid = getattr(m, "message_id", None)
+    if not mid:
+        return
+
+    async def _del_later() -> None:
+        await asyncio.sleep(delay_s)
+        await _delete_msg_quiet(bot, chat_id, mid)
+
+    try:
+        asyncio.create_task(_del_later())
+    except Exception:
+        pass
+
+
+def _schedule_rich_card_autodelete(
+    bot,
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int | str,
+    card_msg_id: int | None,
+    *,
+    delay_s: float = 60.0,
+) -> None:
+    """Auto-delete a Rich Text /watch Following card after delay_s seconds if still active."""
+    if not card_msg_id:
+        return
+
+    async def _auto_del() -> None:
+        await asyncio.sleep(delay_s)
+        await _delete_msg_quiet(bot, chat_id, card_msg_id)
+        ud = getattr(context, "user_data", None)
+        if isinstance(ud, dict):
+            pend = ud.get("awaiting_watch")
+            if isinstance(pend, dict) and pend.get("kind") == "following_cmd" and pend.get("card_msg_id") == card_msg_id:
+                ud.pop("awaiting_watch", None)
+
+    try:
+        asyncio.create_task(_auto_del())
+    except Exception:
+        pass
+
+
+def _resolve_following_targets(arg: str, items_list: list[dict]) -> list[dict]:
+    """Parse single/multiple indices (1 3 5), ranges (1-3), 'all', or name fragments."""
+    raw = (arg or "").strip().lower()
+    if not raw or not items_list:
+        return []
+    if raw == "all":
+        return list(items_list)
+
+    chosen: list[dict] = []
+    seen_ids: set[str] = set()
+
+    def _add(it: dict) -> None:
+        wid = str(it.get("id") or it.get("url") or "")
+        if wid not in seen_ids:
+            seen_ids.add(wid)
+            chosen.append(it)
+
+    tokens = [t.strip() for t in re.split(r"[\s,]+", raw) if t.strip()]
+    for tok in tokens:
+        m_rng = re.fullmatch(r"(\d+)\s*[-:]\s*(\d+)", tok)
+        if m_rng:
+            a, b = int(m_rng.group(1)), int(m_rng.group(2))
+            lo, hi = min(a, b), max(a, b)
+            for idx in range(max(1, lo), min(len(items_list), hi) + 1):
+                _add(items_list[idx - 1])
+            continue
+        if tok.isdigit():
+            idx = int(tok)
+            if 1 <= idx <= len(items_list):
+                _add(items_list[idx - 1])
+            continue
+        for it in items_list:
+            if tok in str(it.get("label") or "").lower() or tok in _site_label(it.get("site_key", "")).lower():
+                _add(it)
+    return chosen
+
+
 async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT_TYPE, scope_sk: str) -> None:
+    ud = getattr(context, "user_data", None)
+    if isinstance(ud, dict):
+        old_p = ud.get("awaiting_watch")
+        if isinstance(old_p, dict) and old_p.get("kind") == "following_cmd":
+            await _delete_msg_quiet(context.bot, old_p.get("card_chat_id"), old_p.get("card_msg_id"))
+
     all_items = get_watchlist()
     if scope_sk == "all":
         filtered = all_items
@@ -665,7 +769,7 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
                 f" | <code>{html.escape(it['site_label'])}</code> | <b>{cnt_s}</b>"
             )
         fallback_lines.append(
-            "\n<i>Chat: <code>3</code>/name (poll one), <code>all</code> (poll all), <code>unfollow 3</code>, <code>cancel</code></i>"
+            "\n<i>Chat: <code>1 3</code>/<code>1-3</code>/name (poll), <code>all</code>, <code>del 1 3</code>, <code>cancel</code> (auto-closes 60s)</i>"
         )
     else:
         fallback_lines.append("<i>No followed models yet.</i>")
@@ -681,14 +785,15 @@ async def _show_following_rich(chat_id: int | str, context: ContextTypes.DEFAULT
         )
         card_msg_id = getattr(sent_msg, "message_id", None)
 
-    if context is not None and getattr(context, "user_data", None) is not None:
-        context.user_data["awaiting_watch"] = {
+    if isinstance(ud, dict):
+        ud["awaiting_watch"] = {
             "kind": "following_cmd",
             "scope_sk": scope_sk,
             "items": filtered,
             "card_chat_id": chat_id,
             "card_msg_id": card_msg_id,
         }
+    _schedule_rich_card_autodelete(context.bot, context, chat_id, card_msg_id, delay_s=60.0)
 
 
 def _model_cutoff_dt(it: dict):
@@ -1217,68 +1322,96 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
         items_list = pending.get("items") or get_watchlist()
         scope_sk = pending.get("scope_sk", "all")
         low = text.lower().strip()
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+
         if low in ("cancel", "done", "exit", "/cancel"):
-            card_chat_id = pending.get("card_chat_id")
-            card_msg_id = pending.get("card_msg_id")
             _clear_watch_input(context)
-            if card_chat_id and card_msg_id:
-                try:
-                    await context.bot.delete_message(chat_id=card_chat_id, message_id=card_msg_id)
-                except Exception:
-                    pass
-            try:
-                await msg.delete()
-            except Exception:
-                pass
+            await _delete_msg_quiet(context.bot, card_chat_id, card_msg_id)
             return True
 
         if low in ("all", "check all", "poll all"):
             _clear_watch_input(context)
-            status = await msg.reply_text("<blockquote>🔄 Polling all followed models...</blockquote>", parse_mode=ParseMode.HTML)
+            await _delete_msg_quiet(context.bot, card_chat_id, card_msg_id)
+            status = await context.bot.send_message(
+                chat_id=msg.chat_id,
+                text="<blockquote>🔄 Polling all followed models...</blockquote>",
+                parse_mode=ParseMode.HTML,
+            )
             res = await poll_watchlist(context.bot, msg.chat_id)
             try:
                 await status.delete()
             except Exception:
                 pass
             dup_txt = f" • <b>{res['dups_skipped']}</b> dup skipped" if res.get("dups_skipped") else ""
-            await msg.reply_text(
-                f"<blockquote>👁 Watchlist check complete: <b>{res['sent_count']}</b> new video(s){dup_txt}.</blockquote>",
-                parse_mode=ParseMode.HTML,
-            )
+            if int(res.get("sent_count", 0) or 0) == 0:
+                await _send_ephemeral_toast(
+                    context.bot,
+                    msg.chat_id,
+                    f"<blockquote>👁 Watchlist check complete: <b>0</b> new video(s){dup_txt}.</blockquote>",
+                    delay_s=6.0,
+                )
+            else:
+                await send_message_safe(
+                    context.bot,
+                    chat_id=msg.chat_id,
+                    text=f"<blockquote>👁 Watchlist check complete: <b>{res['sent_count']}</b> new video(s){dup_txt}.</blockquote>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("🏠 /watch", callback_data="wl:home"),
+                        InlineKeyboardButton("✖ Close", callback_data="wl:close"),
+                    ]]),
+                )
             return True
 
         if low.startswith(("unfollow ", "del ", "remove ")):
             arg = low.split(None, 1)[1].strip()
-            target_it = items_list[int(arg) - 1] if (arg.isdigit() and 1 <= int(arg) <= len(items_list)) else None
-            if target_it and remove_watchlist_item(target_it["id"]):
-                await msg.reply_text(f"<blockquote>🗑 Unfollowed <b>{html.escape(target_it['label'])}</b>.</blockquote>", parse_mode=ParseMode.HTML)
+            targets_del = _resolve_following_targets(arg, items_list)
+            removed_labels: list[str] = []
+            for it in targets_del:
+                if remove_watchlist_item(it["id"]):
+                    removed_labels.append(it.get("label") or "Model")
+            if removed_labels:
+                await _delete_msg_quiet(context.bot, card_chat_id, card_msg_id)
+                preview = ", ".join(html.escape(x) for x in removed_labels[:4])
+                more = f" (+{len(removed_labels) - 4})" if len(removed_labels) > 4 else ""
+                await _send_ephemeral_toast(
+                    context.bot,
+                    msg.chat_id,
+                    f"<blockquote>🗑 Unfollowed <b>{len(removed_labels)}</b>: {preview}{more}</blockquote>",
+                    delay_s=4.0,
+                )
                 await _show_following_rich(msg.chat_id, context, scope_sk)
                 return True
-            await msg.reply_text("<blockquote>⚠️ Invalid number to unfollow.</blockquote>", parse_mode=ParseMode.HTML)
+            context.user_data["awaiting_watch"] = pending
+            await _send_ephemeral_toast(
+                context.bot,
+                msg.chat_id,
+                "<blockquote>⚠️ No matching model to unfollow (e.g. <code>del 1 3</code> or <code>del 1-3</code>).</blockquote>",
+                delay_s=4.0,
+            )
             return True
 
-        targets: list[dict] = []
-        if low.isdigit():
-            idx = int(low)
-            if 1 <= idx <= len(items_list):
-                targets = [items_list[idx - 1]]
-        else:
-            targets = [
-                it for it in items_list
-                if low in it["label"].lower() or low in _site_label(it["site_key"]).lower()
-            ]
+        targets = _resolve_following_targets(low, items_list)
         if not targets:
-            await msg.reply_text(
-                "<blockquote>⚠️ No matching model. Type a number (e.g. <code>2</code>), <code>all</code>, <code>unfollow 2</code>, or <code>cancel</code>.</blockquote>",
-                parse_mode=ParseMode.HTML,
+            context.user_data["awaiting_watch"] = pending
+            await _send_ephemeral_toast(
+                context.bot,
+                msg.chat_id,
+                "<blockquote>⚠️ Type <code>1 3</code>, <code>1-3</code>, <code>all</code>, <code>del 1 3</code>, or <code>cancel</code>.</blockquote>",
+                delay_s=4.0,
             )
             return True
 
         _clear_watch_input(context)
+        await _delete_msg_quiet(context.bot, card_chat_id, card_msg_id)
         uid = int(user.id or OWNER_ID or 0)
         thread_id = _resolve_watchlist_thread_id(msg.chat_id)
-        status = await msg.reply_text(
-            f"<blockquote>🔄 Checking <b>{len(targets)}</b> selected model(s)...</blockquote>",
+        status = await context.bot.send_message(
+            chat_id=msg.chat_id,
+            text=f"<blockquote>🔄 Checking <b>{len(targets)}</b> selected model(s)...</blockquote>",
             parse_mode=ParseMode.HTML,
         )
         tot_sent, tot_dups = 0, 0
@@ -1289,7 +1422,7 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
                 it,
                 thread_id=thread_id,
                 uid=uid,
-                suppress_summary=False,
+                suppress_summary=True,
             )
             tot_sent += r["sent"]
             tot_dups += r["dups"]
@@ -1298,10 +1431,25 @@ async def try_handle_watchlist_input(update: Update, context: ContextTypes.DEFAU
         except Exception:
             pass
         dup_txt = f" • {tot_dups} dup skipped" if tot_dups else ""
-        await msg.reply_text(
-            f"<blockquote>✅ Manual poll done: <b>{tot_sent}</b> new video(s){dup_txt}.</blockquote>",
-            parse_mode=ParseMode.HTML,
-        )
+        if tot_sent == 0:
+            await _send_ephemeral_toast(
+                context.bot,
+                msg.chat_id,
+                f"<blockquote>✅ Manual poll done ({len(targets)} model): <b>0</b> new video(s){dup_txt}.</blockquote>",
+                delay_s=6.0,
+            )
+        else:
+            await send_message_safe(
+                context.bot,
+                chat_id=msg.chat_id,
+                text=f"<blockquote>✅ Manual poll done ({len(targets)} model): <b>{tot_sent}</b> new video(s){dup_txt}.</blockquote>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("📋 Following", callback_data="wl:list:all"),
+                    InlineKeyboardButton("🏠 /watch", callback_data="wl:home"),
+                    InlineKeyboardButton("✖ Close", callback_data="wl:close"),
+                ]]),
+            )
         return True
 
     if kind == "search_all_models":

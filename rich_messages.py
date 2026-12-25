@@ -150,10 +150,10 @@ def format_watchlist_rich_markdown(
         parts.extend([
             "",
             "**Chat Commands:**",
-            "- `3` or `name` → manually poll that model",
+            "- `3`, `1 3 5`, `1-3`, or `name` → manually poll model(s)",
             "- `all` → manually poll all models",
-            "- `unfollow 3` (or `del 3`) → remove #3",
-            "- `cancel` → exit",
+            "- `unfollow 1 3`, `del 1-3`, or `unfollow all` → remove model(s)",
+            "- `cancel` → exit _(auto-closes in 60s)_",
         ])
     else:
         parts.append("")
