@@ -380,7 +380,7 @@ async def _deliver_watchlist_posts(
                 p.get("forum_name") or site_label,
                 p.get("dt_ist"),
             )
-            dur_s = int(det.get("duration_s") or 0)
+            dur_s = int(det.get("duration_s") or p.get("duration_s") or 0)
             eff_title = det.get("title") or p.get("title") or ""
             if is_polling:
                 dup_layer = is_watchlist_duplicate(
@@ -982,9 +982,14 @@ async def poll_watchlist(
     target_chat_id: int | str,
     *,
     suppress_summary: bool = False,
+    respect_site_toggles: bool = False,
 ) -> dict:
     """Check all followed models/creators in parallel (4x) using date-wise anchors & 3-layer dedup."""
     items = get_watchlist()
+    if respect_site_toggles and items:
+        from storage import get_polling_state, is_site_polling_enabled
+        pstate = get_polling_state()
+        items = [it for it in items if is_site_polling_enabled(f"wl_{it['site_key']}", pstate)]
     if not items:
         return {"sent_count": 0, "total_found": 0, "dups_skipped": 0, "link_only": 0}
     thread_id = _resolve_watchlist_thread_id(target_chat_id)

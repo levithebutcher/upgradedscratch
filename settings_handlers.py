@@ -37,6 +37,7 @@ from keyboards import (
     build_priority_keyboard,
     build_resume_job_keyboard,
     build_settings_keyboard,
+    build_watchlist_polling_keyboard,
 )
 from polling import poll_new_posts, resolve_polling_chat_id
 from site_router import SITE_LABELS
@@ -48,10 +49,12 @@ from storage import (
     is_site_polling_enabled,
     set_polling_scope,
     set_polling_state,
+    set_site_polling_enabled,
     set_user_mode,
     set_user_priority,
     toggle_site_polling,
 )
+from watchlist_adapters import WATCHLIST_SITE_ORDER, WATCHLIST_SITES
 from time_filters import IST, now_ist, parse_iso_to_ist
 from transfer_coordinator import (
     get_active_direct_info,
@@ -141,6 +144,30 @@ def _polling_site_states() -> list[tuple[str, str, bool]]:
         env_on = _polling_site_env_enabled(sk)
         rows.append((sk, label, env_on and is_site_polling_enabled(sk, state)))
     return rows
+
+
+def _wl_polling_site_states() -> list[tuple[str, str, bool]]:
+    state = get_polling_state()
+    rows: list[tuple[str, str, bool]] = []
+    for sk in WATCHLIST_SITE_ORDER:
+        meta = WATCHLIST_SITES.get(sk, {})
+        label = f"{meta.get('emoji', '')} {meta.get('label', sk)}".strip()
+        rows.append((sk, label, is_site_polling_enabled(f"wl_{sk}", state)))
+    return rows
+
+
+def _wl_polling_summary() -> tuple[int, int]:
+    rows = _wl_polling_site_states()
+    return sum(1 for _, _, on in rows if on), len(rows)
+
+
+def _format_wl_polling_text() -> str:
+    on_cnt, tot_cnt = _wl_polling_summary()
+    return (
+        f"<blockquote>👁 <b>Watchlist Polling Sites</b>\n"
+        f"• Active Sites: <b>{on_cnt}/{tot_cnt} ON</b>\n"
+        f"<i>Toggle which /watch sites run during auto-polling:</i></blockquote>"
+    )
 
 
 def _format_polling_text(context: ContextTypes.DEFAULT_TYPE) -> str:
@@ -637,6 +664,7 @@ async def cmd_polling(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             poll_on,
             scope=_polling_scope(),
             site_states=_polling_site_states(),
+            wl_summary=_wl_polling_summary(),
         ),
     )
 
@@ -728,6 +756,51 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
         )
         return
 
+    if data == "stg:wl_sites":
+        if not is_admin(user.id):
+            await _answer_query_safe(query, "Admin only", show_alert=True)
+            return
+        await _answer_query_safe(query)
+        await _edit_message_safe(
+            query,
+            _format_wl_polling_text(),
+            reply_markup=build_watchlist_polling_keyboard(_wl_polling_site_states()),
+        )
+        return
+
+    if data.startswith("stg:wlsite:"):
+        if not is_admin(user.id):
+            await _answer_query_safe(query, "Admin only", show_alert=True)
+            return
+        sk = data.split(":", 2)[2].strip().lower()
+        if sk not in WATCHLIST_SITES:
+            await _answer_query_safe(query, "Unknown site", show_alert=True)
+            return
+        new_val = toggle_site_polling(f"wl_{sk}")
+        lbl = WATCHLIST_SITES[sk].get("label", sk)
+        await _answer_query_safe(query, f"{lbl} auto-poll → {'ON' if new_val else 'OFF'}")
+        await _edit_message_safe(
+            query,
+            _format_wl_polling_text(),
+            reply_markup=build_watchlist_polling_keyboard(_wl_polling_site_states()),
+        )
+        return
+
+    if data.startswith("stg:wlall:"):
+        if not is_admin(user.id):
+            await _answer_query_safe(query, "Admin only", show_alert=True)
+            return
+        enable_all = data.endswith(":1")
+        for sk in WATCHLIST_SITE_ORDER:
+            set_site_polling_enabled(f"wl_{sk}", enable_all)
+        await _answer_query_safe(query, f"All watchlist sites → {'ON' if enable_all else 'OFF'}")
+        await _edit_message_safe(
+            query,
+            _format_wl_polling_text(),
+            reply_markup=build_watchlist_polling_keyboard(_wl_polling_site_states()),
+        )
+        return
+
     if data.startswith("stg:psite:"):
         if not is_admin(user.id):
             await _answer_query_safe(query, "Admin only", show_alert=True)
@@ -750,6 +823,7 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
                 poll_on,
                 scope=_polling_scope(),
                 site_states=_polling_site_states(),
+                wl_summary=_wl_polling_summary(),
             ),
         )
         return
@@ -792,10 +866,11 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
                 query,
                 _format_polling_text(context),
                 reply_markup=build_polling_keyboard(
-            poll_on,
-            scope=_polling_scope(),
-            site_states=_polling_site_states(),
-        ),
+                    poll_on,
+                    scope=_polling_scope(),
+                    site_states=_polling_site_states(),
+                    wl_summary=_wl_polling_summary(),
+                ),
             )
             return
 
@@ -812,6 +887,7 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
                     poll_on,
                     scope=new_scope,
                     site_states=_polling_site_states(),
+                    wl_summary=_wl_polling_summary(),
                 ),
             )
             return
@@ -864,6 +940,7 @@ async def handle_settings_callback(update: Update, context: ContextTypes.DEFAULT
                 new_poll_on,
                 scope=_polling_scope(),
                 site_states=_polling_site_states(),
+                wl_summary=_wl_polling_summary(),
             ),
         )
         return
@@ -965,6 +1042,7 @@ async def try_handle_poll_target_input(update: Update, context: ContextTypes.DEF
             poll_on,
             scope=_polling_scope(),
             site_states=_polling_site_states(),
+            wl_summary=_wl_polling_summary(),
         ),
     )
     return True

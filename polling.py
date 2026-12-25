@@ -1156,7 +1156,12 @@ async def poll_new_posts(context) -> None:
             logger.info("Polling [watchlist]: checking %d followed model(s)...", len(watchlist_items))
             try:
                 from watchlist_handlers import poll_watchlist
-                wl_res = await poll_watchlist(bot, target_chat_id, suppress_summary=True)
+                wl_res = await poll_watchlist(
+                    bot,
+                    target_chat_id,
+                    suppress_summary=True,
+                    respect_site_toggles=True,
+                )
                 wl_sent = int(wl_res.get("sent_count") or 0)
                 wl_total = int(wl_res.get("total_found") or wl_sent)
                 wl_dups = int(wl_res.get("dups_skipped") or 0)

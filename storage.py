@@ -676,6 +676,14 @@ def extract_wl_media_id(site_key: str, url: str) -> str:
         m = _RC_VID_ID_RE.search(path)
         if m:
             return f"ripcams:{m.group(1)}"
+    elif sk == "livecamrips":
+        m = re.search(r"/video/(\d+)", path, re.I)
+        if m:
+            return f"livecamrips:{m.group(1)}"
+    elif sk == "thotchicks":
+        slug = path.strip("/").split("/")[-1].lower()
+        if slug:
+            return f"thotchicks:{slug}"
     return ""
 
 
@@ -723,7 +731,13 @@ def is_watchlist_duplicate(
         if norm_t and et and len(norm_t) >= 10 and len(et) >= 10:
             if norm_t == et or SequenceMatcher(None, norm_t, et).ratio() >= 0.85:
                 return "title"
-        if dur > 0 and ed > 0 and norm_m and em == norm_m and abs(dur - ed) <= 2:
+        model_match = bool(
+            norm_m and em and (
+                em == norm_m
+                or (len(norm_m) >= 5 and len(em) >= 5 and (norm_m in em or em in norm_m))
+            )
+        )
+        if dur > 0 and ed > 0 and model_match and abs(dur - ed) <= 2:
             # Long videos (>=3m) with identical duration for the same model are duplicates
             # even when another site rewrote the SEO title completely (e.g. 1894s x3).
             if dur >= 180:

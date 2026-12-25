@@ -229,6 +229,7 @@ def build_polling_keyboard(
     *,
     scope: str = "site",
     site_states: list[tuple[str, str, bool]] | None = None,
+    wl_summary: tuple[int, int] | None = None,
 ) -> InlineKeyboardMarkup:
     on_label = "✅ Polling ON" if polling_on else "🟢 Turn ON"
     off_label = "✅ Polling OFF" if not polling_on else "🔴 Turn OFF"
@@ -250,6 +251,14 @@ def build_polling_keyboard(
         ]
         for i in range(0, len(site_btns), 2):
             rows.append(site_btns[i : i + 2])
+    if wl_summary is not None:
+        wl_on, wl_tot = wl_summary
+        rows.append([
+            InlineKeyboardButton(
+                f"⚙️ Watchlist Sites ({wl_on}/{wl_tot})",
+                callback_data="stg:wl_sites",
+            )
+        ])
     rows.extend([
         [
             InlineKeyboardButton("📍 This Chat", callback_data="stg:poll_here"),
@@ -259,6 +268,27 @@ def build_polling_keyboard(
             InlineKeyboardButton("🔙 Settings", callback_data="stg:main"),
             InlineKeyboardButton("❌ Close", callback_data="stg:close"),
         ],
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_watchlist_polling_keyboard(
+    wl_states: list[tuple[str, str, bool]],
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    btns = [
+        InlineKeyboardButton(f"{'🟢' if is_on else '🔴'} {label}", callback_data=f"stg:wlsite:{sk}")
+        for sk, label, is_on in wl_states
+    ]
+    for i in range(0, len(btns), 2):
+        rows.append(btns[i : i + 2])
+    rows.append([
+        InlineKeyboardButton("✅ All ON", callback_data="stg:wlall:1"),
+        InlineKeyboardButton("❌ All OFF", callback_data="stg:wlall:0"),
+    ])
+    rows.append([
+        InlineKeyboardButton("🔙 Back", callback_data="stg:poll_menu"),
+        InlineKeyboardButton("❌ Close", callback_data="stg:close"),
     ])
     return InlineKeyboardMarkup(rows)
 
