@@ -701,6 +701,9 @@ def normalize_wl_title(title: str, model_name: str = "") -> str:
     return " ".join(tokens)
 
 
+_WL_DEDUP_EXEMPT_SITES = frozenset({"livecamrips", "ripcams"})
+
+
 def is_watchlist_duplicate(
     site_key: str,
     url: str,
@@ -714,7 +717,10 @@ def is_watchlist_duplicate(
     """
     Check isolated watchlist_fingerprints.json (+ optional in-memory batch seen sets).
     Returns matched layer name ('media_id' | 'title' | 'duration' | 'duration+title') or None.
+    Cam-rip sites (livecamrips, ripcams) are exempt so identical stream titles aren't skipped.
     """
+    if str(site_key or "").strip().lower() in _WL_DEDUP_EXEMPT_SITES:
+        return None
     from difflib import SequenceMatcher
     mid = extract_wl_media_id(site_key, url)
     norm_t = normalize_wl_title(title, model_name)
@@ -780,6 +786,8 @@ def record_watchlist_fingerprint(
     duration_s: int = 0,
 ) -> None:
     """Persist a delivered watchlist video's fingerprint in watchlist_fingerprints.json."""
+    if str(site_key or "").strip().lower() in _WL_DEDUP_EXEMPT_SITES:
+        return
     global _wl_fp_sig
     mid = extract_wl_media_id(site_key, url)
     norm_t = normalize_wl_title(title, model_name)
