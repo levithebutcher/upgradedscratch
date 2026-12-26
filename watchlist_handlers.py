@@ -892,19 +892,24 @@ async def _poll_single_watchlist_item(
         return {"sent": 0, "found": 0, "dups": 0, "links": 0, "error": ""}
 
     cutoff_dt = _model_cutoff_dt(it)
+    is_first_poll = not it.get("head_hash") and not it.get("last_new_dt")
     dups_skipped = 0
     new_posts: list[dict] = []
     max_dt_seen = None
     detail_checked = 0
     undated_count = 0
+    saw_unseen_undated = False
 
     for p in posts:
         key = f"wl:{sk}:{p['url']}"
         if is_post_sent(key):
+            if saw_unseen_undated:
+                # Reached previously sent watermark on an undated feed; stop before old backlog
+                break
             continue
 
         p_dt = p.get("dt_ist")
-        if p_dt is None and detail_checked < 6:
+        if p_dt is None and detail_checked < 12:
             detail_checked += 1
             try:
                 det = await asyncio.to_thread(get_watchlist_post_details, p["url"])
@@ -924,9 +929,10 @@ async def _poll_single_watchlist_item(
                 max_dt_seen = p_dt
         else:
             undated_count += 1
-            if undated_count > 2:
-                # Safeguard for sites with no dates: first-time / fallback max 2 latest videos
+            if is_first_poll and undated_count > 2:
+                # One-time first-poll cap for sites with no dates: max 2 latest videos once
                 break
+            saw_unseen_undated = True
 
         dup_layer = is_watchlist_duplicate(sk, p["url"], p.get("title", ""), model_name=mlabel)
         if dup_layer:
