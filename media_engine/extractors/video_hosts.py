@@ -203,6 +203,15 @@ LEAKEDZONE_DOMAINS = {
     "leakedzone.com", "www.leakedzone.com"
 }
 
+DATARAID_DOMAINS = {
+    "dataraid.cc", "www.dataraid.cc"
+}
+
+
+def is_dataraid_host(netloc: str) -> bool:
+    netloc = netloc.lower().split(":")[0]
+    return is_matching_host(netloc, DATARAID_DOMAINS) or "dataraid.cc" in netloc
+
 
 def is_leakedzone_host(netloc: str) -> bool:
     netloc = netloc.lower().split(":")[0]
@@ -2197,7 +2206,60 @@ async def resolve_thotplay(url: str, custom_title: str = None) -> dict:
     return None
 
 
-def get_stream_resolution_score(text: str) -> int:
+async def resolve_dataraid(url: str, custom_title: str = None) -> dict | None:
+    """Direct PeerTube API + embed fallback extractor for DataRaid (Lexotic player)."""
+    parsed = urlparse(url)
+    m_uuid = re.search(
+        r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+        parsed.path or url,
+        re.I,
+    )
+    base_origin = f"{parsed.scheme or 'https'}://{parsed.netloc}"
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Referer": f"{base_origin}/",
+        "Origin": base_origin,
+    }
+    title = (custom_title or f"dataraid_{m_uuid.group(1)[:8] if m_uuid else 'video'}").strip()
+    if not title.endswith(".mp4"):
+        title = f"{title}.mp4"
+
+    if m_uuid:
+        api_url = f"{base_origin}/api/v1/videos/{m_uuid.group(1)}"
+        try:
+            async with aiohttp.ClientSession(headers={"User-Agent": DEFAULT_USER_AGENT}) as sess:
+                async with sess.get(api_url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        if not custom_title and data.get("name"):
+                            raw_n = re.sub(r'[\\/*?:"<>|]', "", str(data["name"])).strip()
+                            if raw_n:
+                                title = f"{raw_n}.mp4"
+                        files = data.get("files") or []
+                        if files:
+                            best = max(files, key=lambda f: int((f.get("resolution") or {}).get("id") or 0))
+                            f_url = best.get("fileUrl")
+                            if f_url:
+                                logger.info(f"DataRaid direct MP4 resolved via PeerTube API: {title}")
+                                return {"type": "mp4", "url": f_url, "title": title, "headers": headers}
+                        for sp in data.get("streamingPlaylists") or []:
+                            pl_url = sp.get("playlistUrl")
+                            if pl_url:
+                                logger.info(f"DataRaid HLS resolved via PeerTube API: {title}")
+                                return {"type": "m3u8", "url": pl_url, "title": title, "headers": headers}
+        except Exception as e:
+            logger.debug(f"DataRaid PeerTube API failed ({api_url}): {e}")
+
+    html = await _fetch_html_with_cffi(url, headers={"Referer": "https://lexotic.com/"})
+    if html:
+        m3u8_m = re.findall(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', html)
+        if m3u8_m:
+            return {"type": "m3u8", "url": m3u8_m[0], "title": title, "headers": headers}
+        mp4_m = re.findall(r'https?://[^\s"\'<>]+\.mp4[^\s"\'<>]*', html)
+        if mp4_m:
+            return {"type": "mp4", "url": mp4_m[0], "title": title, "headers": headers}
+
+    return None
     """Computes a numerical score for video resolution string/URL to pick highest quality."""
     t = text.lower()
     if any(k in t for k in ("2160p", "4k", "uhd")):
@@ -2473,6 +2535,10 @@ async def _dispatch_video_host(url: str, netloc: str) -> dict | None:
     if is_leakedzone_host(netloc):
         logger.info(f"Target recognized as Leakedzone: {url}")
         return await resolve_leakedzone(url)
+
+    if is_dataraid_host(netloc):
+        logger.info(f"Target recognized as DataRaid: {url}")
+        return await resolve_dataraid(url)
 
     return None
 

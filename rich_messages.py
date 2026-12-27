@@ -135,6 +135,7 @@ SITE_SHORT_CODES: dict[str, tuple[str, str]] = {
     "ripcams": ("📹RC", "rc"),
     "thotchicks": ("🎀TC", "tc"),
     "livecamrips": ("🎥LC", "lc"),
+    "lexotic": ("💎LX", "lx"),
 }
 
 SHORT_TO_SITE_KEY: dict[str, str] = {code: sk for sk, (_, code) in SITE_SHORT_CODES.items()}

@@ -298,6 +298,7 @@ def _provider_display_name(provider_key: str) -> str:
         "uqload": "⚡ Uqload",
         "thotplay": "🎀 Thotplay",
         "livecamrips": "🎥 LiveCamRips",
+        "dataraid": "💎 DataRaid",
         "erome": "🔥 Erome",
         "xvideotube": "🎬 X-Video.tube",
         "leakedzone": "💧 LeakedZone",

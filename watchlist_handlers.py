@@ -343,7 +343,7 @@ async def _deliver_watchlist_posts(
     priority = list(settings.get("priority") or ["streamtape", "streamfiles", "vidara", "lplaygo"])
     # Ensure dedicated watchlist provider keys are always accepted by staging.order_priority_groups()
     # even when user_settings.json has an older saved priority list.
-    for _wl_prov in ("xvideotube", "leakedzone", "thotplay", "livecamrips", "uqload", "embed", "direct_mp4"):
+    for _wl_prov in ("xvideotube", "leakedzone", "thotplay", "livecamrips", "dataraid", "uqload", "embed", "direct_mp4"):
         if _wl_prov not in priority:
             priority.append(_wl_prov)
     video_tkw = {"message_thread_id": message_thread_id} if message_thread_id else {}
@@ -1154,7 +1154,13 @@ async def handle_direct_watchlist_url(
                 parse_mode=ParseMode.HTML,
             )
         return
-    label = url.rstrip("/").split("/")[-1].replace("-", " ").replace("_", " ").title()[:50] or "Model"
+    if site_key == "lexotic":
+        from urllib.parse import urlparse as _up
+        _host = (_up(url).netloc or "").split(":")[0]
+        _slug = _host[:-len(".lexotic.com")] if _host.endswith(".lexotic.com") else _host
+        label = _slug.replace("-", " ").replace("_", " ").title()[:50] or "Model"
+    else:
+        label = url.rstrip("/").split("/")[-1].replace("-", " ").replace("_", " ").title()[:50] or "Model"
     ck = _stable_key("u", f"{site_key}:{url}")
     _put_cache(context, "wl_cache", ck, {"site_key": site_key, "label": label, "url": url})
     await _edit_card_or_reply(

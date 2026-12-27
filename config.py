@@ -382,6 +382,7 @@ DEFAULT_PRIORITY = [
     "leakedzone",
     "thotplay",
     "livecamrips",
+    "dataraid",
     "erome",
     "embed",
     "direct_mp4",

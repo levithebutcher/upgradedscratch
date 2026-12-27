@@ -115,6 +115,18 @@ WATCHLIST_SITES: dict[str, dict] = {
         "model_path_re": re.compile(r"^/model/\d+/([a-z0-9][a-z0-9._-]*)(?:/\d+)?/?$", re.I),
         "video_path_re": re.compile(r"^/video/\d+", re.I),
     },
+    "lexotic": {
+        "label": "Lexotic",
+        "emoji": "💎",
+        "base": "https://lexotic.com",
+        "domains": ("lexotic.com",),
+        "kind": "lx",
+        "model_search": "/search/{q_dash}/",
+        "model_direct_paths": (),
+        "video_search": "/search/{q_dash}/",
+        "model_path_re": re.compile(r"^/(?:page/\d+/?)?$", re.I),
+        "video_path_re": re.compile(r"^/video/\d+", re.I),
+    },
 }
 
 WATCHLIST_SITE_ORDER = (
@@ -125,6 +137,7 @@ WATCHLIST_SITE_ORDER = (
     "ripcams",
     "thotchicks",
     "livecamrips",
+    "lexotic",
 )
 
 _SKIP_SLUGS = {
@@ -213,6 +226,12 @@ def build_sorted_model_url(site_key: str, model_url: str, sort_key: str = "newes
         if p > 1:
             return f"{base_m}?page={p}&sort={sort_map[skey]}"
         return f"{base_m}?sort={sort_map[skey]}"
+
+    if sk == "lexotic":
+        base_m = re.sub(r"/page/\d+$", "", clean)
+        lx_map = {"newest": "", "views": "?sort=viewed", "longest": "?sort=longest", "oldest": "?sort=liked"}
+        page_part = f"/page/{p}/" if p > 1 else "/"
+        return f"{base_m}{page_part}{lx_map[skey]}"
 
     return clean
 
@@ -321,6 +340,8 @@ def _classify_embed_provider(url: str) -> str:
     low = (url or "").lower()
     if "thotplay" in low:
         return "thotplay"
+    if "dataraid" in low:
+        return "dataraid"
     if "uqload" in low:
         return "uqload"
     if "streamtape" in low or "strtape" in low or "shavetape" in low or "tpead" in low:
@@ -401,10 +422,23 @@ def is_watchlist_video_url(site_key: str, url: str) -> bool:
     return bool(meta["video_path_re"].search(path))
 
 
+def _extract_lexotic_model_slug(url: str) -> str:
+    host = _base._extract_hostname(str(url or ""))
+    if host.endswith(".lexotic.com"):
+        sub = host[: -len(".lexotic.com")].strip(".")
+        if sub and "." not in sub and sub not in ("www", "static", "images", "cdn"):
+            return sub
+    return ""
+
+
 def is_watchlist_model_url(site_key: str, url: str) -> bool:
     meta = WATCHLIST_SITES.get(site_key)
     if not meta or detect_watchlist_site_key(url) != site_key:
         return False
+    if site_key == "lexotic":
+        slug = _extract_lexotic_model_slug(url)
+        path = urlparse(url).path or "/"
+        return bool(slug and slug not in _SKIP_SLUGS and meta["model_path_re"].fullmatch(path))
     path = urlparse(url).path or ""
     m = meta["model_path_re"].fullmatch(path)
     return bool(m and m.group(1).lower() not in _SKIP_SLUGS)
@@ -598,12 +632,64 @@ def _clean_slug_label(slug: str) -> str:
     return " ".join(re.sub(r"[-_.]+", " ", (slug or "").strip()).split()).title()
 
 
+def _extract_lexotic_cards(soup: BeautifulSoup, resolved: str, limit: int = 25) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+    cards = soup.select("section.grid a.card[href*='/video/']") or soup.select("a.card[href*='/video/']")
+    for a in cards:
+        full = urljoin(resolved, (a.get("href") or "").strip()).split("#")[0]
+        clean_u = full.split("?")[0]
+        if not is_watchlist_video_url("lexotic", clean_u):
+            continue
+        canon = clean_u.rstrip("/").lower()
+        if canon in seen:
+            continue
+        seen.add(canon)
+
+        t_el = a.select_one(".card-title")
+        title = " ".join((t_el.get("title") or t_el.get_text(" ", strip=True) if t_el else "").split())
+        if not title:
+            title = _clean_slug_label(urlparse(clean_u).path.rstrip("/").split("/")[-1])
+        img = a.select_one("img")
+        thumb = ""
+        if img:
+            src = (img.get("data-src") or img.get("src") or "").strip()
+            if src and not src.startswith("data:"):
+                thumb = urljoin(resolved, src)
+        dur_el = a.select_one(".card-duration")
+        dur_s = _parse_duration_seconds(dur_el.get_text(strip=True)) if dur_el else 0
+
+        dt_ist = None
+        time_el = a.select_one("time.card-time[datetime]")
+        if time_el and time_el.get("datetime"):
+            raw_dt = str(time_el["datetime"]).strip().replace(" ", "T")
+            if raw_dt and not re.search(r"(?:Z|[+-]\d{2}:?\d{2})$", raw_dt, re.I):
+                raw_dt += "+00:00"
+            dt_ist = parse_iso_to_ist(raw_dt)
+        if dt_ist is None and time_el:
+            dt_ist = parse_relative_date_to_ist(time_el.get_text(" ", strip=True))
+
+        items.append({
+            "title": title[:120] or "Video",
+            "url": clean_u,
+            "card_thumb": thumb if thumb.startswith(("http://", "https://")) else "",
+            "forum_name": "Lexotic",
+            "dt_ist": dt_ist,
+            "duration_s": dur_s,
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
 def _extract_video_cards(soup: BeautifulSoup, resolved: str, site_key: str, limit: int = 25) -> list[dict]:
     meta = WATCHLIST_SITES[site_key]
     items: list[dict] = []
     seen: set[str] = set()
     if meta["kind"] == "lc":
         return _extract_livecamrips_cards(soup, resolved, limit=limit)
+    if meta["kind"] == "lx":
+        return _extract_lexotic_cards(soup, resolved, limit=limit)
     if meta["kind"] == "tc":
         anchors = []
         for art in soup.select("article"):
@@ -670,11 +756,17 @@ def _collect_models_from_soup(
         full = urljoin(resolved, (a.get("href") or "").strip()).split("?")[0].split("#")[0]
         if detect_watchlist_site_key(full) != site_key:
             continue
-        path = urlparse(full).path or ""
-        m = meta["model_path_re"].fullmatch(path)
-        if not m:
-            continue
-        slug = m.group(1).lower()
+        if meta["kind"] == "lx":
+            slug = _extract_lexotic_model_slug(full).lower()
+            path = urlparse(full).path or "/"
+            if not slug or slug in _SKIP_SLUGS or not meta["model_path_re"].fullmatch(path):
+                continue
+        else:
+            path = urlparse(full).path or ""
+            m = meta["model_path_re"].fullmatch(path)
+            if not m:
+                continue
+            slug = m.group(1).lower()
         norm = re.sub(r"[^a-z0-9]", "", slug)
         if slug in _SKIP_SLUGS or not norm or norm in seen:
             continue
@@ -683,9 +775,10 @@ def _collect_models_from_soup(
         if q_tokens and not any(t in hay for t in q_tokens):
             continue
         seen.add(norm)
+        lbl = _clean_slug_label(slug) if meta["kind"] == "lx" else (txt or _clean_slug_label(slug))
         results.append({
             "site_key": site_key,
-            "label": (txt or _clean_slug_label(slug))[:50],
+            "label": lbl[:50],
             "url": full,
         })
         if len(results) >= limit:
@@ -707,6 +800,33 @@ def search_watchlist_models(site_key: str, query: str, limit: int = 8) -> list[d
     seen: set[str] = set()
 
     # 1. Primary model search page
+    if meta["kind"] == "lx":
+        from urllib.parse import quote
+        try:
+            soup, resolved, _ = _fetch_soup(f"{meta['base']}/search/{quote(q)}/")
+            _collect_models_from_soup(soup, resolved, site_key, q_tokens, seen, results, limit)
+        except Exception as e:
+            logger.debug(f"Lexotic model search failed: {e}")
+        if len(results) < limit and slug_hyphen:
+            for cand_slug in dict.fromkeys([slug_hyphen, slug_compact]):
+                norm = re.sub(r"[^a-z0-9]", "", cand_slug)
+                if not norm or norm in seen:
+                    continue
+                cand_url = f"https://{cand_slug}.lexotic.com/"
+                try:
+                    resp = _base._http_get(cand_url)
+                    if resp is not None and resp.status_code == 200 and "/video/" in (resp.text or ""):
+                        seen.add(norm)
+                        results.append({
+                            "site_key": site_key,
+                            "label": _clean_slug_label(cand_slug)[:50],
+                            "url": str(resp.url).split("?")[0],
+                        })
+                        break
+                except Exception:
+                    continue
+        return results
+
     if meta["kind"] == "lc":
         from urllib.parse import quote
         for dom in ("livecamrips.to", "livecamrips.com"):
@@ -954,6 +1074,16 @@ def get_watchlist_post_details(
         embed_grp = _extract_embed_links(soup, resolved, ld_embeds)
         if "uqload" in embed_grp:
             grouped = {"uqload": embed_grp["uqload"][:1]}
+        elif embed_grp:
+            first_k = next(iter(embed_grp))
+            grouped = {first_k: embed_grp[first_k][:1]}
+        else:
+            grouped, _secs, _cgrp, _rel = _base._extract_streaming_links(soup, resolved)
+    elif sk == "lexotic":
+        # Lexotic puts dataraid.cc PeerTube embedUrl in JSON-LD
+        embed_grp = _extract_embed_links(soup, resolved, ld_embeds)
+        if "dataraid" in embed_grp:
+            grouped = {"dataraid": embed_grp["dataraid"][:1]}
         elif embed_grp:
             first_k = next(iter(embed_grp))
             grouped = {first_k: embed_grp[first_k][:1]}
