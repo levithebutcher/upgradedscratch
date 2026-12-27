@@ -2260,6 +2260,9 @@ async def resolve_dataraid(url: str, custom_title: str = None) -> dict | None:
             return {"type": "mp4", "url": mp4_m[0], "title": title, "headers": headers}
 
     return None
+
+
+def get_stream_resolution_score(text: str) -> int:
     """Computes a numerical score for video resolution string/URL to pick highest quality."""
     t = text.lower()
     if any(k in t for k in ("2160p", "4k", "uhd")):
