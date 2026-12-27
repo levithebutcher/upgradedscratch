@@ -955,7 +955,7 @@ def get_watchlist_model_inventory(
         return {"sorted_url": model_url, "total_pages": 1, "per_page": 0, "est_total": 0, "page1_items": []}
     target_u = build_sorted_model_url(site_key, model_url, sort_key=sort_key, page=1)
     soup, resolved, _ = _fetch_soup(target_u)
-    p1_items = _extract_video_cards(soup, resolved, site_key, limit=60)
+    p1_items = _extract_video_cards(soup, resolved, site_key, limit=120)
     per_page = len(p1_items)
     total_pages = _extract_max_page(soup) if per_page else 1
     return {
@@ -980,7 +980,7 @@ def get_watchlist_model_range(
     if site_key not in WATCHLIST_SITES:
         return []
     if page_only is not None and page_only >= 1:
-        return get_watchlist_model_posts(site_key, model_url, limit=60, sort_key=sort_key, page=page_only)
+        return get_watchlist_model_posts(site_key, model_url, limit=120, sort_key=sort_key, page=page_only)
 
     start_i = max(1, int(start))
     end_i = max(start_i, int(end))
@@ -995,7 +995,7 @@ def get_watchlist_model_range(
     last_page = min(total_pages, ((end_i - 1) // per_page) + 1)
 
     for pg in range(first_page, last_page + 1):
-        items = p1 if pg == 1 else get_watchlist_model_posts(site_key, model_url, limit=60, sort_key=sort_key, page=pg)
+        items = p1 if pg == 1 else get_watchlist_model_posts(site_key, model_url, limit=120, sort_key=sort_key, page=pg)
         if not items:
             break
         for it in items:

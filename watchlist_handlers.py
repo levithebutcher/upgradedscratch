@@ -1863,7 +1863,7 @@ async def handle_watchlist_callback(update: Update, context: ContextTypes.DEFAUL
         await query.message.edit_text(
             (
                 f"<blockquote>👤 <b>{html.escape(entry['label'])}</b> • <b>{html.escape(SORT_LABELS.get(skey, skey))}</b>\n"
-                f"📄 Pages Available: <b>{inv['total_pages']}</b>  •  🎬 Posts Available: <b>~{inv['est_total']}</b>\n\n"
+                f"📄 Pages: <b>{inv['total_pages']}</b> (<b>{inv['per_page']}/page</b>)  •  🎬 Posts: <b>~{inv['est_total']}</b>\n\n"
                 f"✍️ Type in chat:\n"
                 f"• Number: <code>10</code> (top 10 posts)\n"
                 f"• Range: <code>11-25</code> (posts 11 to 25)\n"

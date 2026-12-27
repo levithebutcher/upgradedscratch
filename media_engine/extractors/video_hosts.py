@@ -2236,6 +2236,12 @@ async def resolve_dataraid(url: str, custom_title: str = None) -> dict | None:
                             if raw_n:
                                 title = f"{raw_n}.mp4"
                         files = data.get("files") or []
+                        if not files:
+                            for sp in data.get("streamingPlaylists") or []:
+                                sp_files = sp.get("files") or []
+                                if sp_files:
+                                    files = sp_files
+                                    break
                         if files:
                             best = max(files, key=lambda f: int((f.get("resolution") or {}).get("id") or 0))
                             f_url = best.get("fileUrl")
