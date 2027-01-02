@@ -130,7 +130,8 @@ LULUSTREAM_DOMAINS = {
 }
 
 STREAMFILES_DOMAINS = {
-    "streamfiles.net", "streamfile.net", "streamfiles.com", "streamfiles.to", "streamfiles.org", "streamfiles.site"
+    "streamfiles.net", "streamfile.net", "streamfile.cc", "streamfiles.com",
+    "streamfiles.to", "streamfiles.org", "streamfiles.site"
 }
 
 VIDARA_DOMAINS = {
@@ -1171,38 +1172,39 @@ async def resolve_streamfiles(url: str) -> dict:
 
     # Fast API check for Streamfiles if API key is configured
     if file_id and STREAMFILE_KEY:
-        try:
-            api_url = f"https://streamfile.net/api/file/direct_link?key={STREAMFILE_KEY}&file_code={file_id}"
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
-                async with session.get(api_url) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if data.get("status") == 200 and data.get("result", {}).get("url"):
-                            direct_u = data["result"]["url"]
-                            logger.info(f"StreamFiles direct link resolved via official API: {file_id}")
-                            return {
-                                "type": "m3u8" if ".m3u8" in direct_u else "direct",
-                                "url": direct_u,
-                                "title": f"{file_id}.mp4",
-                                "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": "https://streamfile.net/"}
-                            }
-        except Exception as e:
-            logger.debug(f"StreamFiles API direct link lookup failed: {e}")
+        for api_host in ("https://streamfile.cc", "https://streamfiles.net"):
+            try:
+                api_url = f"{api_host}/api/file/direct_link?key={STREAMFILE_KEY}&file_code={file_id}"
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+                    async with session.get(api_url) as resp:
+                        if resp.status == 200:
+                            data = await resp.json(content_type=None)
+                            if data.get("status") == 200 and data.get("result", {}).get("url"):
+                                direct_u = data["result"]["url"]
+                                logger.info(f"StreamFiles direct link resolved via official API ({api_host}): {file_id}")
+                                return {
+                                    "type": "m3u8" if ".m3u8" in direct_u else "direct",
+                                    "url": direct_u,
+                                    "title": f"{file_id}.mp4",
+                                    "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"{api_host}/"}
+                                }
+            except Exception as e:
+                logger.debug(f"StreamFiles API direct link lookup failed ({api_host}): {e}")
 
-    # Build candidate URLs prioritizing direct embed formats (which contain the master m3u8 playlist)
+    # Build candidate URLs prioritizing direct embed formats (avoid dead streamfile.net)
     candidate_urls = []
     if file_id:
-        candidate_urls.append(f"{base_origin}/embed-{file_id}.html")
-        candidate_urls.append(f"https://streamfile.net/embed-{file_id}.html")
-        candidate_urls.append(f"https://streamfiles.net/embed-{file_id}.html")
-        candidate_urls.append(f"{base_origin}/e/{file_id}")
-        candidate_urls.append(f"{base_origin}/{file_id}")
+        candidate_urls.append(f"https://streamfile.cc/embed-{file_id}.html")
+        if "streamfile.net" not in base_origin.lower():
+            candidate_urls.append(f"{base_origin}/embed-{file_id}.html")
+        candidate_urls.append(f"https://streamfile.cc/{file_id}.html")
     if url not in candidate_urls:
         candidate_urls.append(url)
     candidate_urls = list(dict.fromkeys(candidate_urls))
 
     title = "streamfiles_video.mp4"
     probe_status: dict[str, int] = {}
+    saw_adb_gate = False
 
     def _extract_streamfiles_html(html_text: str):
         if not html_text:
@@ -1225,7 +1227,7 @@ async def resolve_streamfiles(url: str) -> dict:
 
     # 1. Fast static fetch via aiohttp
     try:
-        timeout = aiohttp.ClientTimeout(total=15)
+        timeout = aiohttp.ClientTimeout(total=6)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
             for target_u in candidate_urls:
                 try:
@@ -1244,11 +1246,14 @@ async def resolve_streamfiles(url: str) -> dict:
                                     "type": "m3u8",
                                     "url": m3u8_url,
                                     "title": title,
-                                    "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": "https://streamfile.net/"}
+                                    "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": "https://streamfile.cc/"}
                                 }
                             if _is_dead_file_page(html):
                                 logger.warning(f"StreamFiles file deleted / expired ({target_u})")
                                 raise MediaUnavailableError("File deleted / Not Found on host (HTTP 404)")
+                            if "token_verify_js" in html or "AdbDomVerify" in html:
+                                saw_adb_gate = True
+                                break
                 except MediaUnavailableError:
                     raise
                 except Exception:
@@ -1262,6 +1267,10 @@ async def resolve_streamfiles(url: str) -> dict:
     if dead_code:
         logger.warning(f"StreamFiles file unavailable HTTP {dead_code} ({url})")
         raise MediaUnavailableError(f"File deleted / Not Found on host (HTTP {dead_code})")
+
+    if saw_adb_gate:
+        logger.warning(f"StreamFiles/streamfile.cc gated by Adscore/AdbDomVerify ({url}); failing fast")
+        raise MediaUnavailableError("StreamFiles/streamfile.cc requires Adscore verification (update STREAMFILE_KEY)")
 
     # 2. Stealth TLS fetch via curl_cffi
     pending_urls = [u for u in candidate_urls if probe_status.get(u) not in (404, 410)]
