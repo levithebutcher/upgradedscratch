@@ -9,12 +9,13 @@
 # warna local folder mein files ban jayengi.
 # ---------------------------------------------------------------
 
+import atexit
 import os
 import re
 import copy
 import json
 import logging
-from threading import Lock
+from threading import Event, Lock, Thread
 from urllib.parse import urlparse
 from datetime import datetime, timezone, timedelta
 
@@ -148,6 +149,10 @@ _mongo_client = None
 _mongo_coll = None
 _mongo_init_attempted = False
 _mongo_hydrated: set[str] = set()
+_mongo_pending_lock = Lock()
+_mongo_pending: dict[str, str] = {}
+_mongo_wake = Event()
+_mongo_worker_started = False
 
 
 def _get_mongo_collection():
@@ -179,12 +184,11 @@ def _write_local_json_atomic(path: str, data) -> None:
     os.replace(tmp_path, path)
 
 
-def _mongo_upsert(filename: str, data) -> bool:
+def _mongo_upsert_payload(filename: str, payload: str) -> bool:
     coll = _get_mongo_collection()
     if coll is None:
         return False
     try:
-        payload = json.dumps(data, ensure_ascii=False)
         coll.update_one(
             {"_id": filename},
             {"$set": {"json_str": payload, "updated_at": datetime.now(timezone.utc).isoformat()}},
@@ -194,6 +198,43 @@ def _mongo_upsert(filename: str, data) -> bool:
     except Exception as e:
         logger.warning("MongoDB save failed for %s: %s", filename, e)
         return False
+
+
+def _mongo_upsert(filename: str, data) -> bool:
+    return _mongo_upsert_payload(filename, json.dumps(data, ensure_ascii=False))
+
+
+def _flush_mongo_pending() -> None:
+    with _mongo_pending_lock:
+        if not _mongo_pending:
+            return
+        batch = dict(_mongo_pending)
+        _mongo_pending.clear()
+    for fname, payload in batch.items():
+        _mongo_upsert_payload(fname, payload)
+
+
+def _mongo_sync_worker() -> None:
+    import time as _time
+    while True:
+        _mongo_wake.wait(timeout=5.0)
+        _mongo_wake.clear()
+        # Coalesce rapid bursts (e.g., 57 watchlist health updates) into 1 upload
+        _time.sleep(1.5)
+        _flush_mongo_pending()
+
+
+def _schedule_mongo_upsert(filename: str, data) -> None:
+    global _mongo_worker_started
+    payload = json.dumps(data, ensure_ascii=False)
+    with _mongo_pending_lock:
+        _mongo_pending[filename] = payload
+        if not _mongo_worker_started:
+            _mongo_worker_started = True
+            t = Thread(target=_mongo_sync_worker, name="mongo-sync", daemon=True)
+            t.start()
+            atexit.register(_flush_mongo_pending)
+    _mongo_wake.set()
 
 
 def _load_json(filename: str, default):
@@ -263,7 +304,7 @@ def _save_json(filename: str, data) -> None:
             pass
     if MONGODB_URI:
         _mongo_hydrated.add(filename)
-        _mongo_upsert(filename, data)
+        _schedule_mongo_upsert(filename, data)
 
 
 def _is_videmms_url(url: str) -> bool:
