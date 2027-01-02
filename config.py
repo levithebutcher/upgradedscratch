@@ -429,6 +429,8 @@ POLL_WATCHLIST_THREAD_ID = _parse_int(os.environ.get("POLL_WATCHLIST_THREAD_ID")
 # 6. STORAGE (Colab + Google Drive)
 # ===============================================================
 DATA_DIR = os.environ.get("DATA_DIR", "").strip()   # Khali = current folder
+MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
+MONGODB_DB_NAME = os.environ.get("MONGODB_DB_NAME", "butcherscraper").strip() or "butcherscraper"
 
 SENT_POSTS_FILE = "sent_posts.json"
 SENT_FINGERPRINTS_FILE = "sent_fingerprints.json"

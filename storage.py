@@ -20,6 +20,8 @@ from datetime import datetime, timezone, timedelta
 
 from config import (
     DATA_DIR,
+    MONGODB_URI,
+    MONGODB_DB_NAME,
     SENT_POSTS_FILE,
     SENT_FINGERPRINTS_FILE,
     WATCHLIST_FINGERPRINTS_FILE,
@@ -142,9 +144,96 @@ def _file_path(filename: str) -> str:
     return os.path.join(_get_data_dir(), filename)
 
 
+_mongo_client = None
+_mongo_coll = None
+_mongo_init_attempted = False
+_mongo_hydrated: set[str] = set()
+
+
+def _get_mongo_collection():
+    """Lazily initialize MongoDB kv_store collection when MONGODB_URI is configured."""
+    global _mongo_client, _mongo_coll, _mongo_init_attempted
+    if _mongo_coll is not None:
+        return _mongo_coll
+    if _mongo_init_attempted or not MONGODB_URI:
+        return None
+    _mongo_init_attempted = True
+    try:
+        from pymongo import MongoClient
+        _mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=8000)
+        _mongo_client.admin.command("ping")
+        _mongo_coll = _mongo_client[MONGODB_DB_NAME]["kv_store"]
+        logger.info("MongoDB connected (%s.kv_store).", MONGODB_DB_NAME)
+        return _mongo_coll
+    except Exception as e:
+        logger.warning("MongoDB unavailable, falling back to local JSON: %s", e)
+        _mongo_client = None
+        _mongo_coll = None
+        return None
+
+
+def _write_local_json_atomic(path: str, data) -> None:
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
+
+
+def _mongo_upsert(filename: str, data) -> bool:
+    coll = _get_mongo_collection()
+    if coll is None:
+        return False
+    try:
+        payload = json.dumps(data, ensure_ascii=False)
+        coll.update_one(
+            {"_id": filename},
+            {"$set": {"json_str": payload, "updated_at": datetime.now(timezone.utc).isoformat()}},
+            upsert=True,
+        )
+        return True
+    except Exception as e:
+        logger.warning("MongoDB save failed for %s: %s", filename, e)
+        return False
+
+
 def _load_json(filename: str, default):
-    """JSON file load karein. Agar file nahi hai ya corrupt hai toh default return karein."""
+    """JSON file load karein (MongoDB-backed jab MONGODB_URI set ho, local mirror cache ke saath)."""
     path = _file_path(filename)
+    coll = _get_mongo_collection()
+    if coll is not None and filename not in _mongo_hydrated:
+        try:
+            doc = coll.find_one({"_id": filename})
+            if doc is not None:
+                if isinstance(doc.get("json_str"), str):
+                    data = json.loads(doc["json_str"])
+                elif "data" in doc:
+                    data = doc["data"]
+                else:
+                    data = copy.deepcopy(default)
+                if isinstance(default, dict) and not isinstance(data, dict):
+                    data = copy.deepcopy(default)
+                try:
+                    _write_local_json_atomic(path, data)
+                except OSError:
+                    pass
+                _mongo_hydrated.add(filename)
+                return data
+            # Not in MongoDB yet -> auto-migrate local JSON file if present
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    local_data = json.load(f)
+                if isinstance(default, dict) and not isinstance(local_data, dict):
+                    local_data = copy.deepcopy(default)
+                if local_data:
+                    _mongo_upsert(filename, local_data)
+                    logger.info("Auto-migrated %s -> MongoDB.", filename)
+                _mongo_hydrated.add(filename)
+                return local_data
+            _mongo_hydrated.add(filename)
+            return copy.deepcopy(default)
+        except Exception as e:
+            logger.warning("MongoDB load failed for %s, using local file: %s", filename, e)
+
     if not os.path.exists(path):
         return copy.deepcopy(default)
     try:
@@ -160,20 +249,21 @@ def _load_json(filename: str, default):
 
 
 def _save_json(filename: str, data) -> None:
-    """JSON file save karein (atomic write ke saath)."""
+    """JSON file save karein (atomic local write + MongoDB sync jab configured ho)."""
     path = _file_path(filename)
-    tmp_path = path + ".tmp"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)
+        _write_local_json_atomic(path, data)
     except OSError as e:
         logger.error(f"Could not save {filename}: {e}")
+        tmp_path = path + ".tmp"
         try:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
         except OSError:
             pass
+    if MONGODB_URI:
+        _mongo_hydrated.add(filename)
+        _mongo_upsert(filename, data)
 
 
 def _is_videmms_url(url: str) -> bool:

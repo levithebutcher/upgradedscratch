@@ -23,3 +23,4 @@ cryptg>=0.4.0; platform_system != "Windows"
 uvloop>=0.20.0; sys_platform != "win32"
 playwright>=1.48.0
 pycryptodomex>=3.20.0
+pymongo[srv]>=4.8.0
