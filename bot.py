@@ -53,12 +53,6 @@ from erome_handlers import (
     send_erome_resume_prompts,
     try_handle_erome_text,
 )
-from torrent_leecher import (
-    cmd_leech,
-    handle_leech_callback,
-    handle_torrent_document,
-    try_handle_leech_text,
-)
 from scraper_common import has_post_actionable_content
 from site_router import (
     detect_site_key,
@@ -285,10 +279,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # 0c. Active /erome prompt (add profile URL or custom Latest N count)
     if await try_handle_erome_text(update, context):
-        return
-
-    # 0d. Testing-phase torrent / magnet leecher
-    if await try_handle_leech_text(update, context):
         return
 
     if not message.text:
@@ -741,7 +731,6 @@ def main():
     app.add_handler(CommandHandler("polling", cmd_polling))
     app.add_handler(CommandHandler("watch", cmd_watch))
     app.add_handler(CommandHandler("erome", cmd_erome))
-    app.add_handler(CommandHandler("leech", cmd_leech))
     app.add_handler(CommandHandler("testsite", cmd_testsite))
 
     # Inline button callbacks (settings, advanced search, testsite sandbox, then forum/filter)
@@ -749,17 +738,8 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_search_callback, pattern=r"^srch:"))
     app.add_handler(CallbackQueryHandler(handle_watchlist_callback, pattern=r"^wl:"))
     app.add_handler(CallbackQueryHandler(handle_erome_callback, pattern=r"^er:"))
-    app.add_handler(CallbackQueryHandler(handle_leech_callback, pattern=r"^tl:"))
     app.add_handler(CallbackQueryHandler(handle_testsite_callback, pattern=r"^ts:"))
     app.add_handler(CallbackQueryHandler(handle_forum_callback))
-
-    # Torrent document handler (.torrent files)
-    app.add_handler(
-        MessageHandler(
-            filters.Document.FileExtension("torrent") & ~filters.UpdateType.EDITED_MESSAGE,
-            handle_torrent_document,
-        )
-    )
 
     # Message handler (text, URLs, or forwarded channel/group messages; ignore edited messages)
     app.add_handler(
