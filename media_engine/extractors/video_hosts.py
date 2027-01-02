@@ -1,13 +1,15 @@
 import re
 import json
 import base64
+import html as _html_lib
+import secrets
 import time
 import asyncio
 from contextvars import ContextVar
 import random
 import string
 import logging
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlunparse
 import aiohttp
 from media_engine.config_bridge import (
     DEFAULT_USER_AGENT,
@@ -1153,6 +1155,239 @@ async def resolve_luluvid(url: str) -> dict:
     return None
 
 
+def _solve_streamfiles_adb_sync(file_id: str, host_origin: str = "https://streamfile.cc") -> tuple[str | None, str | None]:
+    """Pure-HTTP AdbDomVerify solver for streamfile.cc / streamfiles.net (zero browser overhead)."""
+    try:
+        from curl_cffi import requests as cffi_requests
+        from bs4 import BeautifulSoup
+    except Exception:
+        return None, None
+
+    def _b64u_enc(b: bytes) -> str:
+        return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+    def _b64u_dec(s: str) -> bytes:
+        s = s.replace("-", "+").replace("_", "/")
+        s += "=" * (-len(s) % 4)
+        return base64.b64decode(s)
+
+    def _stream_crypt(data: bytes, key_hex: str) -> bytes:
+        k = bytes.fromhex(key_hex)
+        return bytes(b ^ k[i % len(k)] ^ ((i * 31 + 17) & 255) for i, b in enumerate(data))
+
+    def _calc_tag(b64_str: str, key_hex: str) -> str:
+        s = f"{b64_str}|{key_hex}"
+        h1, h2 = 0x811c9dc5, 0x9e3779b9
+        for i, ch in enumerate(s):
+            c = ord(ch)
+            h1 = ((h1 ^ c) * 0x01000193) & 0xffffffff
+            h2 = ((h2 ^ ((c + i) & 255)) * 0x85ebca6b) & 0xffffffff
+        return f"{h1:08x}{h2:08x}"
+
+    def _enc_env(obj: dict, ctx: dict) -> dict:
+        if not ctx.get("sk") or not ctx.get("st") or not ctx.get("ep"):
+            return obj
+        plain = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        ct = _b64u_enc(_stream_crypt(plain, ctx["sk"]))
+        return {"_e": 1, "s": ctx["st"], "d": ct, "t": _calc_tag(ct, ctx["sk"])}
+
+    def _dec_env(resp, ctx: dict):
+        if not isinstance(resp, dict) or resp.get("_e") != 1 or not resp.get("d"):
+            return resp
+        if not ctx.get("sk"):
+            return resp
+        pt = _stream_crypt(_b64u_dec(resp["d"]), ctx["sk"])
+        return json.loads(pt.decode("utf-8"))
+
+    watch_url = f"{host_origin.rstrip('/')}/{file_id}.html?nc=1"
+    sess = cffi_requests.Session(impersonate="chrome124")
+    try:
+        r_watch = sess.get(watch_url, timeout=12)
+        if r_watch.status_code in (404, 410):
+            return "DEAD", None
+        if r_watch.status_code != 200 or not r_watch.text:
+            return None, None
+        html_text = r_watch.text
+        if _is_dead_file_page(html_text):
+            return "DEAD", None
+
+        title = None
+        t_match = re.search(r"<title>(.*?)</title>", html_text, re.IGNORECASE | re.DOTALL)
+        if t_match:
+            clean_t = re.sub(r"^(Watch|Download)\s+", "", t_match.group(1).strip(), flags=re.IGNORECASE).strip()
+            if clean_t:
+                title = clean_t if clean_t.lower().endswith(".mp4") else f"{clean_t}.mp4"
+
+        direct_m = re.findall(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', html_text)
+        if not direct_m:
+            unpacked = unpack_dean_edwards(html_text)
+            if unpacked:
+                direct_m = re.findall(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', unpacked)
+        if direct_m:
+            return direct_m[0], title
+
+        m_tv = re.search(r'(/dl\?op=token_verify_js[^"\']+)', html_text)
+        if not m_tv:
+            return None, title
+        tv_url = urljoin(watch_url, _html_lib.unescape(m_tv.group(1)))
+        js_text = sess.get(tv_url, headers={"Referer": watch_url}, timeout=12).text
+
+        m_arr = re.search(r"=\s*\[(.*?)\]\s*\.join\(", js_text, re.S)
+        m_key = re.search(r"='([0-9a-f]{16,64})'", js_text)
+        if not m_arr or not m_key:
+            return None, title
+        raw_js = _b64u_dec("".join(re.findall(r"'([^']*)'", m_arr.group(1))))
+        decoded_js = _stream_crypt(raw_js, m_key.group(1)).decode("utf-8", errors="replace")
+        m_ctx = re.search(r"window\.__ADBV_CTX=(\{.*?\});", decoded_js)
+        if not m_ctx:
+            return None, title
+        ctx = json.loads(m_ctx.group(1))
+
+        page_type = "embed" if ctx.get("embed") else "watch"
+        cfg_url = f"{host_origin.rstrip('/')}/dl?op=token_verify_cfg&page_type={page_type}&file_code={ctx['file_code']}"
+        if ctx.get("st") and ctx.get("ep"):
+            cfg_url += f"&s={ctx['st']}"
+        cfg = _dec_env(sess.get(cfg_url, headers={"Referer": watch_url}, timeout=12).json(), ctx)
+        if not isinstance(cfg, dict):
+            return None, title
+        plan = cfg.get("collect") or {}
+
+        soup = BeautifulSoup(html_text, "html.parser")
+        all_tags = list(dict.fromkeys(
+            ["div", "iframe", "script", "style", "img", "link", "video", "ins", "vli"] + (plan.get("tags") or [])
+        ))
+        el_cnt = len(soup.find_all(True))
+        counts = {"html_elements": el_cnt, "dom_nodes": el_cnt + 40}
+        for tg in all_tags:
+            counts[tg.lower()] = len(soup.find_all(tg.lower()))
+
+        html_strings = [
+            {
+                "id": rule.get("id", 0),
+                "needle": str(rule["needle"])[:200],
+                "found": True,
+                "count": max(1, html_text.lower().count(str(rule["needle"]).lower())),
+            }
+            for rule in (plan.get("strings") or [])
+            if rule.get("needle")
+        ]
+        selectors = {
+            sel: {"count": max(len(soup.select(sel)), 1), "hidden": 0}
+            for sel in (plan.get("selectors") or [])
+        }
+        script_els = soup.find_all("script")
+        script_urls = [urljoin(watch_url, sc["src"]) for sc in script_els if sc.get("src")]
+        res_patterns = plan.get("resources") or []
+        dyn_urls = []
+        for pat in res_patterns:
+            u = f"https://{pat}" if "." in pat.split("/")[0] else f"{host_origin.rstrip('/')}/player/{pat}.js"
+            dyn_urls.append(u)
+            if pat.endswith(".js") or "." in pat.split("/")[0]:
+                script_urls.append(u if "." in pat.split("/")[0] and "/" in pat else f"{u}/tag.min.js")
+        style_links = soup.find_all("link", rel=lambda v: v and "stylesheet" in v)
+        style_urls = [urljoin(watch_url, lk["href"]) for lk in style_links if lk.get("href")]
+        img_els = soup.find_all("img")
+        img_srcs = [
+            urljoin(watch_url, im.get("src") or im.get("data-src") or "")
+            for im in img_els
+            if (im.get("src") or im.get("data-src"))
+        ]
+        globals_map = {
+            g: (
+                {"exists": False, "enumerable": False, "non_enumerable": False, "type": "undefined", "value": ""}
+                if any(bad in g.lower() for bad in ("block", "adblock"))
+                else {"exists": True, "enumerable": True, "non_enumerable": False, "type": "object", "value": "[object]"}
+            )
+            for g in (plan.get("globals") or [])
+        }
+        funcs_map = {
+            fn["name"]: {
+                "exists": True,
+                "type": "function",
+                "signature": f"function {fn['name'].split('.')[-1]}() {{ [native code] }}" if fn.get("check_sig") else "",
+            }
+            for fn in (plan.get("functions") or [])
+            if fn.get("name")
+        }
+        script_urls = list(dict.fromkeys(script_urls))
+        res_urls = list(dict.fromkeys(script_urls + style_urls + img_srcs + dyn_urls))[:60]
+        res_matches = {pat: {"count": 1, "failed": 0, "opaque": 0} for pat in res_patterns}
+        ad_sels = list(dict.fromkeys([
+            ".adsbygoogle", 'div[id^="div-gpt-ad-"]', ".GoogleActiveViewElement",
+            ".ad-container", ".ad-wrapper", ".pa_main_wrapper", ".ps-pulse", ".ps-font-sans",
+        ] + (plan.get("ad_selectors") or [])))
+        ad_elements = {
+            sel: {
+                "count": 1,
+                "hidden_count": 0,
+                "samples": [{"id": "", "cls": "", "w": 300, "h": 250, "display": "block", "visibility": "visible", "hidden": False}],
+            }
+            for sel in ad_sels
+        }
+        payload = {
+            "check_token": secrets.token_hex(12),
+            "session_nonce": cfg.get("session_nonce", ""),
+            "video_code": ctx.get("file_code", file_id),
+            "file_id": ctx.get("file_id", 0),
+            "view_id": ctx.get("view_id", 0),
+            "page_type": page_type,
+            "page_url": watch_url,
+            "trigger_phase": "play_click",
+            "ready_state": "complete",
+            "counts": counts,
+            "html_strings": html_strings,
+            "selectors": selectors,
+            "css_checks": {},
+            "attr_checks": {},
+            "parent_child": {},
+            "iframes": {"total": 1, "hidden_count": 0, "external_count": 0, "src_list": [], "external_urls": [], "items": []},
+            "images": {"total": len(img_els), "broken_count": 0, "onerror_count": 0, "external_count": 0, "sample_srcs": img_srcs[:100], "external_urls": [], "items": []},
+            "scripts": {
+                "external_count": len(script_urls),
+                "inline_count": max(0, len(script_els) - len([sc for sc in script_els if sc.get("src")])),
+                "failed_count": 0,
+                "failed_urls": [],
+                "urls": script_urls[:60],
+            },
+            "styles": {"inline_count": len(soup.find_all("style")), "external_count": len(style_urls), "failed_count": 0, "failed_urls": [], "urls": style_urls[:50]},
+            "globals": globals_map,
+            "symbols": {},
+            "functions": funcs_map,
+            "resources": {"total": len(res_urls), "urls": res_urls, "matches": res_matches},
+            "ad_elements": ad_elements,
+            "duration_ms": 18,
+            "request_play_token": 1,
+            "hash": ctx.get("ophash2", ""),
+        }
+        chk_url = f"{host_origin.rstrip('/')}/dl?op=token_verify_check"
+        chk = _dec_env(
+            sess.post(chk_url, json=_enc_env(payload, ctx), headers={"Referer": watch_url}, timeout=12).json(),
+            ctx,
+        )
+        if not isinstance(chk, dict):
+            return None, title
+        src = chk.get("src")
+        if not src and chk.get("play_token"):
+            play_url = f"{host_origin.rstrip('/')}/dl?op=token_verify_play"
+            play_body = {
+                "file_code": ctx.get("file_code", file_id),
+                "hash": ctx.get("ophash2", ""),
+                "play_token": chk["play_token"],
+                "view_id": ctx.get("view_id", 0),
+                "page_type": page_type,
+            }
+            play = _dec_env(
+                sess.post(play_url, json=_enc_env(play_body, ctx), headers={"Referer": watch_url}, timeout=12).json(),
+                ctx,
+            )
+            if isinstance(play, dict):
+                src = play.get("src")
+        return (src if isinstance(src, str) and src.startswith("http") else None), title
+    except Exception as e:
+        logger.debug(f"StreamFiles AdbDomVerify solver error ({file_id}): {e}")
+        return None, None
+
+
 async def resolve_streamfiles(url: str) -> dict:
     """Extracts direct m3u8 stream from StreamFiles via API, static parsing, stealth curl_cffi, or Playwright fallback."""
     parsed = urlparse(url)
@@ -1175,7 +1410,7 @@ async def resolve_streamfiles(url: str) -> dict:
         for api_host in ("https://streamfile.cc", "https://streamfiles.net"):
             try:
                 api_url = f"{api_host}/api/file/direct_link?key={STREAMFILE_KEY}&file_code={file_id}"
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3.5)) as session:
                     async with session.get(api_url) as resp:
                         if resp.status == 200:
                             data = await resp.json(content_type=None)
@@ -1188,6 +1423,8 @@ async def resolve_streamfiles(url: str) -> dict:
                                     "title": f"{file_id}.mp4",
                                     "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"{api_host}/"}
                                 }
+                            if data.get("status") in (401, 403):
+                                break
             except Exception as e:
                 logger.debug(f"StreamFiles API direct link lookup failed ({api_host}): {e}")
 
@@ -1269,6 +1506,19 @@ async def resolve_streamfiles(url: str) -> dict:
         raise MediaUnavailableError(f"File deleted / Not Found on host (HTTP {dead_code})")
 
     if saw_adb_gate:
+        solved_url, solved_title = await asyncio.to_thread(_solve_streamfiles_adb_sync, file_id, "https://streamfile.cc")
+        if solved_url == "DEAD":
+            logger.warning(f"StreamFiles file unavailable ({url})")
+            raise MediaUnavailableError("File deleted / Not Found on host (HTTP 404)")
+        if solved_url:
+            final_t = solved_title or title
+            logger.info(f"StreamFiles stream resolved via AdbDomVerify solver: {final_t}")
+            return {
+                "type": "m3u8" if ".m3u8" in solved_url else "direct",
+                "url": solved_url,
+                "title": final_t,
+                "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": "https://streamfile.cc/"},
+            }
         logger.warning(f"StreamFiles/streamfile.cc gated by Adscore/AdbDomVerify ({url}); failing fast")
         raise MediaUnavailableError("StreamFiles/streamfile.cc requires Adscore verification (update STREAMFILE_KEY)")
 
@@ -1304,7 +1554,21 @@ async def resolve_streamfiles(url: str) -> dict:
         logger.warning(f"StreamFiles file unavailable HTTP {dead_code} ({url})")
         raise MediaUnavailableError(f"File deleted / Not Found on host (HTTP {dead_code})")
 
-    # 3. Playwright Fallback
+    # 3. Direct pure-HTTP AdbDomVerify solver fallback if embed failed without triggering saw_adb_gate
+    solved_url, solved_title = await asyncio.to_thread(_solve_streamfiles_adb_sync, file_id, "https://streamfile.cc")
+    if solved_url == "DEAD":
+        raise MediaUnavailableError("File deleted / Not Found on host (HTTP 404)")
+    if solved_url:
+        final_t = solved_title or title
+        logger.info(f"StreamFiles stream resolved via AdbDomVerify fallback: {final_t}")
+        return {
+            "type": "m3u8" if ".m3u8" in solved_url else "direct",
+            "url": solved_url,
+            "title": final_t,
+            "headers": {"User-Agent": DEFAULT_USER_AGENT, "Referer": "https://streamfile.cc/"},
+        }
+
+    # 4. Playwright Fallback
     res = await _playwright_fallback(url, label="StreamFiles")
     if res and res.get("url"):
         if not res.get("title") or res.get("title") in ("streamfiles_video.mp4", "extracted_media.mp4"):
